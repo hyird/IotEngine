@@ -646,6 +646,13 @@ async function repairSnapshots(legacy: bigint) {
         await current.heartbeat(repaired.revision, 4);
         const rejected = current.commits[0];
         assert(rejected.revision > repaired.revision);
+        const [sent] = await db`SELECT delivery_generation FROM edge_config_revision
+            WHERE node_id=${node} AND revision=${rejected.revision.toString()}::bigint`;
+        current.send(26, Buffer.concat([field(4, 1), field(8, 1), field(6, field(2, 'v2'))]));
+        await current.projectThrough('unrelated capabilities');
+        const [afterReport] = await db`SELECT delivery_generation FROM edge_config_revision
+            WHERE node_id=${node} AND revision=${rejected.revision.toString()}::bigint`;
+        assert.deepEqual(afterReport, sent, 'terminal, serial or VPN report restarted delivery');
         current.send(
             34,
             Buffer.concat([field(1, rejected.revision), field(2, 'fixture'), field(3, 'rejected')])
@@ -661,6 +668,9 @@ async function repairSnapshots(legacy: bigint) {
         assert.deepEqual(await configuration(rejected.revision), rejection);
 
         const retry = await connect(repaired.revision);
+        retry.send(33, Buffer.concat([field(1, rejected.revision), field(2, rejected.digest)]));
+        await retry.projectThrough('receipt from a different delivery session');
+        assert.deepEqual(await configuration(rejected.revision), rejection);
         await retry.heartbeat(repaired.revision, 5);
         assert.deepEqual(
             retry.commits,

@@ -142,6 +142,7 @@ struct DeviceWrite final {
     bool configuration{};
     bool statusChanged{};
     bool codeChanged{};
+    bool groupChanged{};
     bool retiredDebug{};
     std::string links;
     std::string ioNodes;
@@ -159,6 +160,9 @@ struct DeviceWrite final {
 
     void notify(middleware::RequestContext& c, std::string_view id) const {
         namespace topic = message::live::topic;
+        if (groupChanged) {
+            common::changed(c, topic::kDeviceAccess, id);
+        }
         if (statusChanged || codeChanged) {
             common::policiesChanged(c, statusChanged ? topic::kDevice : topic::kAlertRule, id);
         }
@@ -191,20 +195,67 @@ struct DeviceWrite final {
     }
 };
 
-ruvia::task<entities::DeviceConnection> currentConnection(ruvia::db_transaction& transaction, std::string_view id) {
+// MQTT 改标识会从模型回写设备；设备写入也必须先共享锁定所有新旧模型，再锁设备、节点、链路。
+ruvia::task<std::vector<std::string>> lockModels(ruvia::db_transaction& transaction, std::string_view id, std::string_view next, std::string_view nextIo) {
+    using Device = entities::DeviceEntity;
+    using Source = entities::ExternalIoSourceEntity;
+    using Model = service::protocol::entities::ProtocolConfigEntity;
+    const auto modelId = Model::column<"id">();
+    ruvia::db_predicate required;
+    if (!id.empty()) {
+        ruvia::db_query primary;
+        primary.select(Device::column<"protocol_config_id">().to_expr()).from(Device::table_name()).where(sql::activeId<Device>(id));
+        ruvia::db_query io;
+        io.select(Source::column<"protocol_config_id">().to_expr()).from(Source::table_name()).where(Source::column<"device_id">() == id);
+        required = modelId.in(primary) || modelId.in(io);
+    }
+    if (!next.empty()) {
+        required.or_where(modelId == next);
+    }
+    if (!nextIo.empty()) {
+        required.or_where(modelId == nextIo);
+    }
+    auto models = transaction.repository<Model>().query_builder();
+    models.select({ modelId.select() }).where(std::move(required)).order_by(modelId.asc()).lock({ .mode_ = ruvia::db_row_lock::share });
+    co_return co_await models.get_scalars<std::string>();
+}
+
+std::string_view ioModel(const auto& body) {
+    const auto& io = body.template get<"externalIo">();
+    return io ? io->template get<"protocolConfigId">().view() : std::string_view{};
+}
+
+ruvia::task<entities::DeviceConnection> currentConnection(ruvia::db_transaction& transaction, std::string_view id, bool configuration, std::string_view next = {}, std::string_view nextIo = {}) {
     using Device = entities::DeviceEntity;
     using Link = service::link::entities::LinkEntity;
     using Source = entities::ExternalIoSourceEntity;
+    std::vector<std::string> models;
+    if (configuration) {
+        models = co_await lockModels(transaction, id, next, nextIo);
+    }
+    auto lock = transaction.repository<Device>().query_builder();
+    lock.select({ Device::column<"id">().select() }).where(sql::activeId<Device>(id)).lock({ .mode_ = ruvia::db_row_lock::update });
+    if (!co_await lock.get_scalar<std::string>()) {
+        service::common::fail(18001, "设备不存在", 404);
+    }
+    // 等待期间同一设备可能已经换绑。用锁后的快照读关联，不能按旧方案进行校验或追加逆序锁。
     ruvia::db_query io;
-    io.select(sql::integer(1)).from(Source::table_name()).where(Source::column<"device_id">() == id);
+    io.select(sql::text(Source::column<"protocol_config_id">().to_expr())).from(Source::table_name()).where(Source::column<"device_id">() == id);
     auto query = transaction.repository<Device>().query_builder("d");
     const auto code = ruvia::pg_expr::json_get_text(Device::column<"protocol_params">("d").to_expr(), "device_code");
-    query.select({ { "link_id", sql::text(Device::column<"link_id">("d").to_expr()) }, Link::column<"edge_node_id">("l").coalesce_text(), { "protocol_config_id", sql::text(Device::column<"protocol_config_id">("d").to_expr()) }, Link::column<"execution">("l").select(), { "has_io", ruvia::db_predicate::exists(io) }, Device::column<"status">("d").select(), { "device_code", ruvia::db_expr::coalesce({ code, sql::text("") }) }, Device::column<"debug_enabled">("d").select() })
+    query.select({ { "link_id", sql::text(Device::column<"link_id">("d").to_expr()) }, Link::column<"edge_node_id">("l").coalesce_text(), { "protocol_config_id", sql::text(Device::column<"protocol_config_id">("d").to_expr()) }, Link::column<"execution">("l").select(), { "io_config_id", ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(io), sql::text("") }) }, Device::column<"group_id">("d").coalesce_text(), Device::column<"status">("d").select(), { "device_code", ruvia::db_expr::coalesce({ code, sql::text("") }) }, Device::column<"debug_enabled">("d").select() })
         .join<Link>(ruvia::db_join_type::inner, "l", Link::column<"id">("l") == Device::column<"link_id">("d"))
         .where(Device::column<"id">("d") == id && Device::column<"deleted_at">("d").is_null());
     auto current = co_await query.get_first<entities::DeviceConnection>();
     if (!current) {
         service::common::fail(18001, "设备不存在", 404);
+    }
+    if (configuration) {
+        const auto& ioId = current->get<"io_config_id">();
+        if (std::ranges::find(models, current->get<"protocol_config_id">()) == models.end() ||
+            (!ioId.empty() && std::ranges::find(models, ioId) == models.end())) {
+            service::common::fail(18006, "设备关联方案已变更，请刷新后重试", 409);
+        }
     }
     co_return std::move(*current);
 }
@@ -218,21 +269,54 @@ auto linkProtocolQuery(ruvia::db_transaction& transaction, std::string_view link
     return query;
 }
 
-ruvia::task<void> lockConnectionNodes(ruvia::db_transaction& transaction, std::string_view prior, std::string_view next) {
-    std::set<std::string> nodes;
+ruvia::task<void> lockConnectionNodes(ruvia::db_transaction& transaction, std::string_view prior, std::string_view next, std::string_view linkId, bool changingLink) {
+    using Node = service::edge_node::entities::EdgeNodeEntity;
+    using Link = service::link::entities::LinkEntity;
+    if (!next.empty() && !ruvia::uuid::try_parse(next)) {
+        service::common::fail(18002, "边缘节点 ID 无效", 400);
+    }
+    if (prior.empty() && next.empty() && linkId.empty()) {
+        co_return;
+    }
+    const auto node = Node::column<"id">();
+    ruvia::db_predicate required;
     if (!prior.empty()) {
-        nodes.emplace(prior);
+        required.or_where(node == prior);
     }
     if (!next.empty()) {
-        nodes.emplace(next);
+        required.or_where(node == next);
     }
-    for (const auto& id : nodes) {
-        if (!ruvia::uuid::try_parse(id)) {
-            service::common::fail(18002, "边缘节点 ID 无效", 400);
-        }
-        auto queryBuilder = transaction.repository<service::edge_node::entities::EdgeNodeEntity>().query_builder();
-        queryBuilder.select({ service::edge_node::entities::EdgeNodeEntity::column<"id">().select() }).where(service::edge_node::entities::EdgeNodeEntity::column<"id">() == id).lock({ .mode_ = ruvia::db_row_lock::update });
-        (void)co_await queryBuilder.get_scalar<std::string>();
+    if (!linkId.empty()) {
+        ruvia::db_query linked;
+        linked.select(Link::column<"edge_node_id">().to_expr()).from(Link::table_name()).where(sql::activeId<Link>(linkId));
+        required.or_where(node.in(linked));
+    }
+    auto query = transaction.repository<Node>().query_builder();
+    query.select({ node.select() }).where(std::move(required)).order_by(node.asc()).lock({ .mode_ = changingLink ? ruvia::db_row_lock::update : ruvia::db_row_lock::share });
+    (void)co_await query.get_scalars<std::string>();
+}
+
+ruvia::task<void> lockLinks(ruvia::db_transaction& transaction, std::string_view prior, std::string_view next, bool changingIdentity) {
+    using Link = service::link::entities::LinkEntity;
+    const auto id = Link::column<"id">();
+    auto query = transaction.repository<Link>().query_builder();
+    query.select({ id.select() }).where(id == next);
+    if (!prior.empty() && prior != next) {
+        query.or_where(id == prior);
+    }
+    query.order_by(id.asc()).lock({ .mode_ = changingIdentity ? ruvia::db_row_lock::update : ruvia::db_row_lock::share });
+    (void)co_await query.get_scalars<std::string>();
+}
+
+ruvia::task<void> validateGroup(ruvia::db_transaction& transaction, const std::optional<ruvia::model_string>& group) {
+    if (!group || group->view().empty()) {
+        co_return;
+    }
+    using Group = entities::DeviceGroupEntity;
+    auto query = transaction.repository<Group>().query_builder();
+    query.select({ Group::column<"id">().select() }).where(sql::activeId<Group>(group->view())).lock({ .mode_ = ruvia::db_row_lock::share });
+    if (!co_await query.get_scalar<std::string>()) {
+        service::common::fail(18003, "设备分组不存在", 400);
     }
 }
 
@@ -280,13 +364,6 @@ ruvia::task<void> validate(service::middleware::RequestContext& c, ruvia::db_tra
             if (!std::isalnum(static_cast<unsigned char>(character)) && character != '-' && character != '_') {
                 service::common::fail(18002, "设备编码只能包含字母、数字、连字符和下划线", 400);
             }
-        }
-    }
-    if (body.template get<"groupId">() && !body.template get<"groupId">()->view().empty()) {
-        auto groupQueryBuilder = transaction.repository<entities::DeviceGroupEntity>().query_builder();
-        groupQueryBuilder.select({ { "value0", sql::integer(1) } }).where((ruvia::db_expr::column(entities::DeviceGroupEntity::column_name<"id">()) == sql::uuid(body.template get<"groupId">()->view())) && ruvia::db_expr::column(entities::DeviceGroupEntity::column_name<"deleted_at">()).is_null());
-        if (!co_await groupQueryBuilder.get_exists()) {
-            service::common::fail(18003, "设备分组不存在", 400);
         }
     }
     if (configId.empty() || linkId.empty()) {
@@ -350,7 +427,7 @@ ruvia::task<void> validate(service::middleware::RequestContext& c, ruvia::db_tra
 }
 
 template <typename Body>
-ruvia::task<void> validateRuntimeIdentity(ruvia::db_transaction& transaction, std::string_view resolvedLinkId, const Body& body, std::optional<std::string> excludedId) {
+ruvia::task<void> validateRuntimeIdentity(ruvia::db_transaction& transaction, std::string_view resolvedLinkId, const Body& body, std::optional<std::string> excludedId, bool clearTarget = false) {
     const std::string excluded = excludedId.value_or(std::string(kNilUuid));
     const std::string inLinkId = std::string(resolvedLinkId);
     const std::string inTargetId = str(body.template get<"targetId">());
@@ -371,7 +448,9 @@ ruvia::task<void> validateRuntimeIdentity(ruvia::db_transaction& transaction, st
         .where((ruvia::db_expr::column(entities::DeviceEntity::column_name<"id">()) == sql::uuid(excluded)) && ruvia::db_expr::column(entities::DeviceEntity::column_name<"deleted_at">()).is_null());
     const auto currentParams = entities::DeviceEntity::column<"protocol_params">("current").to_expr();
     const auto candidateLink = ruvia::db_expr::coalesce({ sql::nullableUuid(inLinkId), entities::DeviceEntity::column<"link_id">("current").to_expr() });
-    const auto candidateTarget = ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(sql::text(ruvia::db_expr::value(inTargetId)), ruvia::db_expr::value("")), ruvia::pg_expr::json_get_text(currentParams, "target_id"), ruvia::db_expr::value("") });
+    const auto candidateTarget = clearTarget || body.template get<"targetId">()
+        ? sql::text(inTargetId)
+        : ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(currentParams, "target_id"), ruvia::db_expr::value("") });
     const auto candidateConfig = ruvia::db_expr::coalesce({ sql::nullableUuid(inConfigId), entities::DeviceEntity::column<"protocol_config_id">("current").to_expr() });
     const auto inputSlave = ruvia::db_expr::null_if(sql::text(ruvia::db_expr::value(inSlaveId)), ruvia::db_expr::value(""));
     const auto storedSlave = ruvia::pg_expr::json_get_text(currentParams, "slave_id");
@@ -423,10 +502,8 @@ ruvia::task<void> validateRuntimeIdentity(ruvia::db_transaction& transaction, st
     siblingsQueryBuilder.select({ entities::DeviceEntity::column<"name">("device").select(), { "slave", siblingSlave }, { "target", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(siblingParams, "target_id"), ruvia::db_expr::value("") }) }, { "registration_mode", siblingMode }, { "registration_key", siblingKey } }).template join<service::protocol::entities::ProtocolConfigEntity>(ruvia::db_join_type::inner, "config", (service::protocol::entities::ProtocolConfigEntity::column<"id">("config") == entities::DeviceEntity::column<"protocol_config_id">("device")) && service::protocol::entities::ProtocolConfigEntity::column<"deleted_at">("config").is_null()).where((entities::DeviceEntity::column<"link_id">("device").to_expr() == sql::uuid(linkId)) && (entities::DeviceEntity::column<"id">("device").to_expr() != sql::uuid(excluded)) && entities::DeviceEntity::column<"deleted_at">("device").is_null() && (service::protocol::entities::ProtocolConfigEntity::column<"protocol">("config").to_expr() == ruvia::db_expr::value(protocol))).order_by(entities::DeviceEntity::column<"id">("device").asc());
     const ruvia::entity_rows<entities::DeviceRuntimeIdentity> siblings = co_await siblingsQueryBuilder.template get_many<entities::DeviceRuntimeIdentity>();
 
-    if (linkMode == "TCP Client") {
-        if (targetId.empty()) {
-            co_return;
-        }
+    // 边缘串口和单目标 TCP 连接没有 target_id，空目标也占用协议地址。
+    if (linkMode == "TCP Client" || linkMode.empty()) {
         for (const auto& sibling : siblings) {
             if (sibling.get<"target">() != targetId) {
                 continue;
@@ -486,28 +563,22 @@ ruvia::task<void> validateRuntimeIdentity(ruvia::db_transaction& transaction, st
     }
 }
 
-template <typename Body>
-ruvia::task<void> ensureUnique(ruvia::db_transaction& transaction, std::string_view resolvedLinkId, const Body& body, std::optional<std::string> excludedId) {
-    const auto& name = body.template get<"name">();
-    const auto& code = body.template get<"deviceCode">();
-    if constexpr (std::is_same_v<Body, UpdateDeviceBody>) {
-        if (!name && !code) {
-            co_return;
-        }
+ruvia::task<void> ensureUnique(ruvia::db_transaction& transaction, std::string_view linkId, std::string_view name, std::string_view code, std::string_view excluded = kNilUuid) {
+    if (name.empty() && code.empty()) {
+        co_return;
     }
-    const std::string nameValue = str(name);
-    const std::string codeValue = str(code);
-    const std::string_view excluded = excludedId ? std::string_view(*excludedId) : kNilUuid;
-    ruvia::db_query currentLink;
-    currentLink.select(ruvia::db_expr::column(entities::DeviceEntity::column_name<"link_id">()))
-        .from(entities::DeviceEntity::table_name())
-        .where(ruvia::db_expr::column(entities::DeviceEntity::column_name<"id">()) == sql::uuid(excluded))
-        .limit(1);
-    const auto nameMatch = (sql::text(nameValue) != sql::text("")) && (ruvia::db_expr::column(entities::DeviceEntity::column_name<"name">()) == ruvia::db_expr::value(nameValue));
-    const auto codeMatch = (sql::text(codeValue) != sql::text("")) && ruvia::pg_column<entities::DeviceEntity, "protocol_params">().json_text_equals("device_code", codeValue) && (entities::DeviceEntity::column<"link_id">().to_expr() == ruvia::db_expr::coalesce({ sql::nullableUuid(resolvedLinkId), ruvia::db_expr::subquery(currentLink) }));
-    auto queryBuilder = transaction.repository<entities::DeviceEntity>().query_builder();
-    queryBuilder.where(entities::DeviceEntity::column<"deleted_at">().is_null() && entities::DeviceEntity::column<"id">() != excluded && (nameMatch || codeMatch));
-    if (co_await queryBuilder.get_exists()) {
+    using Device = entities::DeviceEntity;
+    ruvia::db_predicate conflict;
+    if (!name.empty()) {
+        co_await ruvia::pg_transaction(transaction).advisory_lock(name, message::lock::kDeviceNameSeed);
+        conflict.or_where(Device::column<"name">() == name);
+    }
+    if (!code.empty()) {
+        conflict.or_where(Device::column<"link_id">() == linkId && ruvia::pg_column<Device, "protocol_params">().json_text_equals("device_code", code));
+    }
+    auto query = transaction.repository<Device>().query_builder();
+    query.where(Device::column<"deleted_at">().is_null() && Device::column<"id">() != excluded && std::move(conflict));
+    if (co_await query.get_exists()) {
         service::common::fail(18004, "设备名称已存在或同一链路的设备编码重复", 409);
     }
 }
@@ -516,11 +587,13 @@ ruvia::task<void> ensureUnique(ruvia::db_transaction& transaction, std::string_v
 
 ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, const CreateDeviceBody& input) {
     const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
-    const auto result = co_await infra::database::commitAndNotify(db(c), [&c, &input, &id](ruvia::db_transaction& transaction) -> ruvia::task<DeviceWrite> {
+    const auto result = co_await infra::database::commitAndNotify(infra::database::onRow<service::protocol::entities::ProtocolConfigEntity>(c, input.get<"protocolConfigId">().view()), [&c, &input, &id](ruvia::db_transaction& transaction) -> ruvia::task<DeviceWrite> {
         DeviceWrite write;
-        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         const auto& body = input;
+        co_await validateGroup(transaction, body.get<"groupId">());
         std::string resolvedLinkId = str(body.get<"linkId">());
+        (void)co_await lockModels(transaction, {}, body.get<"protocolConfigId">().view(), ioModel(body));
+        co_await lockConnectionNodes(transaction, {}, body.get<"edgeConnection">() ? str(body.get<"edgeConnection">()->get<"edgeNodeId">()) : std::string{}, resolvedLinkId, true);
         if (body.get<"edgeConnection">()) {
             if (!resolvedLinkId.empty()) {
                 service::common::fail(18002, "本地链路和边缘连接不能同时配置", 400);
@@ -532,8 +605,11 @@ ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, 
             }
         }
 
+        if (!resolvedLinkId.empty()) {
+            co_await lockLinks(transaction, {}, resolvedLinkId, true);
+        }
         co_await validate(c, transaction, resolvedLinkId, body, true);
-        co_await ensureUnique(transaction, resolvedLinkId, body, std::nullopt);
+        co_await ensureUnique(transaction, resolvedLinkId, body.get<"name">().view(), body.get<"deviceCode">().view());
         co_await validateRuntimeIdentity(transaction, resolvedLinkId, body, std::nullopt);
         const auto& linkId = resolvedLinkId;
         auto channelQueryBuilder = transaction.repository<service::link::entities::LinkEntity>().query_builder();
@@ -605,81 +681,102 @@ ruvia::task<void> DeviceService::reorder(service::middleware::RequestContext& c,
     using Group = entities::DeviceGroupEntity;
     using Expr = ruvia::db_expr;
     const auto groupId = body.get<"groupId">() ? body.get<"groupId">()->view() : std::string_view{};
-    auto devices = db(c).repository<Device>();
-    auto result = devices.query_builder();
-    ruvia::db_query incoming;
-    for (std::size_t i = 0; i < ids.size(); ++i) {
-        incoming.values({ sql::uuid(ids[i]), sql::integer(static_cast<std::int64_t>(i)) });
-    }
-    const std::array<ruvia::borrowed_text, 2> columns{ { "id", "position" } };
-    result.with("incoming", incoming, { .columns_ = columns });
+    (void)co_await infra::database::commitAndNotify(infra::database::onRow<Device>(c, ids.front()), [&](ruvia::db_transaction& transaction) -> ruvia::task<entities::DeviceOrderResult> {
+        auto devices = transaction.repository<Device>();
+        auto result = devices.query_builder();
+        ruvia::db_query incoming;
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            incoming.values({ sql::uuid(ids[i]), sql::integer(static_cast<std::int64_t>(i)) });
+        }
+        const std::array<ruvia::borrowed_text, 2> columns{ { "id", "position" } };
+        result.with("incoming", incoming, { .columns_ = columns });
 
-    // Check the complete set under ordered row locks before applying any changes.
-    ruvia::db_query locked;
-    const auto id = Device::column<"id">("d").to_expr();
-    locked.select({ id, Expr::table_column("incoming", "position") })
-        .from(Device::table_name(), "d")
-        .join(ruvia::db_join_type::inner, "incoming", "incoming", id == Expr::table_column("incoming", "id"))
-        .where(Device::column<"deleted_at">("d").is_null())
-        .order_by(id)
-        .lock({ .mode_ = ruvia::db_row_lock::update });
-    result.with("locked", locked);
-    ruvia::db_query count;
-    count.select(Expr::count()).from("locked");
-    const auto complete = Expr::subquery(count) == Expr::value(static_cast<std::int64_t>(ids.size()));
-    auto update = devices.update_builder("target");
-    ruvia::pg_write_query_builder(update).update_from_cte("locked");
-    const auto params = Device::column<"protocol_params">("target").to_expr();
-    const auto position = Expr::call("to_jsonb", { Expr::table_column("locked", "position") });
-    auto changed = ruvia::pg_expr::json_get(params, "sort_order").is_distinct_from(position);
-    update.set(Device::column<"protocol_params">().set(ruvia::pg_expr::jsonb_set(params, { "sort_order" }, position)))
-        .set(Device::column<"updated_at">().set_now())
-        .where(Device::column<"id">("target").to_expr() == Expr::table_column("locked", "id"))
-        .and_where(complete);
-    if (body.is_present<"groupId">()) {
-        update.set(Device::column<"group_id">().set_null_if_empty(groupId));
-        changed = changed || Device::column<"group_id">("target").to_expr().is_distinct_from(sql::nullableUuid(groupId));
-    }
-    auto validGroup = sql::boolean(true).is_true();
-    if (!groupId.empty()) {
-        ruvia::db_query group;
-        group.select(Group::column<"id">("g").to_expr())
-            .from(Group::table_name(), "g")
-            .where(Group::column<"id">("g") == groupId && Group::column<"deleted_at">("g").is_null())
-            .lock({ .mode_ = ruvia::db_row_lock::share });
-        result.with("valid_group", group);
-        ruvia::db_query valid;
-        valid.select(sql::integer(1)).from("valid_group");
-        validGroup = ruvia::db_predicate::exists(valid);
-        update.and_where(validGroup);
-    }
-    update.and_where(changed).returning({ Device::column<"id">("target").select() });
-    result.with("updated", update.query()).from_nothing();
-    ruvia::db_query updated;
-    updated.select(Expr::call("string_agg", { sql::text(Expr::table_column("updated", "id")), sql::text(",") })).from("updated");
-    result.select({ { "complete", complete }, { "valid_group", validGroup }, { "updated_ids", Expr::coalesce({ Expr::subquery(updated), sql::text("") }) } });
-    const auto outcome = (co_await result.get_first<entities::DeviceOrderResult>()).value();
-    if (!outcome.get<"complete">()) {
-        service::common::fail(18001, "设备不存在", 404);
-    }
-    if (!outcome.get<"valid_group">()) {
-        service::common::fail(18003, "设备分组不存在", 400);
-    }
-    if (const auto& updatedIds = outcome.get<"updated_ids">(); !updatedIds.empty()) {
-        common::changed(c, message::live::topic::kDevice, updatedIds);
-    }
+        // 与单设备写入同序：先验证并锁定目标组，再按 ID 锁设备。
+        auto validGroup = sql::boolean(true).is_true();
+        if (!groupId.empty()) {
+            ruvia::db_query group;
+            group.select(Group::column<"id">("g").to_expr())
+                .from(Group::table_name(), "g")
+                .where(Group::column<"id">("g") == groupId && Group::column<"deleted_at">("g").is_null())
+                .lock({ .mode_ = ruvia::db_row_lock::share });
+            result.with("valid_group", group);
+            ruvia::db_query valid;
+            valid.select(sql::integer(1)).from("valid_group");
+            validGroup = ruvia::db_predicate::exists(valid);
+        }
+
+        // Check the complete set under ordered row locks before applying any changes.
+        ruvia::db_query locked;
+        const auto id = Device::column<"id">("d").to_expr();
+        locked.select({ id, Expr::table_column("incoming", "position"), Device::column<"group_id">("d").to_expr(), Expr(ruvia::pg_expr::json_get(Device::column<"protocol_params">("d").to_expr(), "sort_order")).as("old_position") })
+            .from(Device::table_name(), "d")
+            .join(ruvia::db_join_type::inner, "incoming", "incoming", id == Expr::table_column("incoming", "id"))
+            .where(Device::column<"deleted_at">("d").is_null() && validGroup)
+            .order_by(id)
+            .lock({ .mode_ = ruvia::db_row_lock::update });
+        result.with("locked", locked);
+        ruvia::db_query count;
+        count.select(Expr::count()).from("locked");
+        const auto complete = Expr::subquery(count) == Expr::value(static_cast<std::int64_t>(ids.size()));
+        auto update = devices.update_builder("target");
+        ruvia::pg_write_query_builder(update).update_from_cte("locked");
+        const auto params = Device::column<"protocol_params">("target").to_expr();
+        const auto position = Expr::call("to_jsonb", { Expr::table_column("locked", "position") });
+        auto changed = Expr::table_column("locked", "old_position").is_distinct_from(position);
+        const auto moved = Expr::table_column("locked", "group_id").is_distinct_from(sql::nullableUuid(groupId));
+        update.set(Device::column<"protocol_params">().set(ruvia::pg_expr::jsonb_set(params, { "sort_order" }, position)))
+            .set(Device::column<"updated_at">().set_now())
+            .where(Device::column<"id">("target").to_expr() == Expr::table_column("locked", "id"))
+            .and_where(complete);
+        if (body.is_present<"groupId">()) {
+            update.set(Device::column<"group_id">().set_null_if_empty(groupId));
+            changed = changed || moved;
+        }
+        update.and_where(changed).returning({ Device::column<"id">("target").select() });
+        result.with("updated", update.query()).from_nothing();
+        ruvia::db_query updated;
+        updated.select(Expr::call("string_agg", { sql::text(Expr::table_column("updated", "id")), sql::text(",") })).from("updated");
+        auto movedIds = sql::text("");
+        if (body.is_present<"groupId">()) {
+            ruvia::db_query members;
+            members.select(Expr::call("string_agg", { sql::text(Expr::table_column("locked", "id")), sql::text(",") })).from("locked").where(moved);
+            movedIds = Expr::coalesce({ Expr::subquery(members), sql::text("") });
+        }
+        result.select({ { "complete", complete }, { "valid_group", validGroup }, { "updated_ids", Expr::coalesce({ Expr::subquery(updated), sql::text("") }) }, { "moved_ids", movedIds } });
+        auto outcome = (co_await result.get_first<entities::DeviceOrderResult>()).value();
+        if (!outcome.get<"valid_group">()) {
+            service::common::fail(18003, "设备分组不存在", 400);
+        }
+        if (!outcome.get<"complete">()) {
+            service::common::fail(18001, "设备不存在", 404);
+        }
+        co_return outcome;
+    },
+                                                    [&c](const entities::DeviceOrderResult& outcome) {
+                                                        if (const auto& movedIds = outcome.get<"moved_ids">(); !movedIds.empty()) {
+                                                            common::changed(c, message::live::topic::kDeviceAccess, movedIds);
+                                                        }
+                                                        if (const auto& updatedIds = outcome.get<"updated_ids">(); !updatedIds.empty()) {
+                                                            common::changed(c, message::live::topic::kDevice, updatedIds);
+                                                        }
+                                                    });
 }
 
 ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, std::string_view id, const UpdateDeviceBody& input) {
     const auto& body = input;
     co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner);
-    const auto result = co_await infra::database::commitAndNotify(db(c), [&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<DeviceWrite> {
+    const auto result = co_await infra::database::commitAndNotify(infra::database::onRow<entities::DeviceEntity>(c, id), [&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<DeviceWrite> {
         DeviceWrite write;
         std::string resolvedLinkId = str(body.get<"linkId">());
-        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        const auto current = co_await currentConnection(transaction, id);
+        const bool changingLink = !resolvedLinkId.empty() || body.get<"edgeConnection">();
+        const bool identity = changingLink || body.get<"protocolConfigId">() || body.get<"deviceCode">() || body.get<"slaveId">() || body.get<"targetId">() || body.get<"registration">() || body.get<"parameters">();
+        const bool configuration = identity || body.is_present<"externalIo">() || body.get<"heartbeat">() || body.get<"timezone">() || body.get<"modbusMode">() || body.get<"remoteControl">() || body.get<"onlineTimeout">();
+        co_await validateGroup(transaction, body.get<"groupId">());
+        const auto current = co_await currentConnection(transaction, id, configuration, str(body.get<"protocolConfigId">()), ioModel(body));
         const auto& currentEdgeNodeId = current.get<"edge_node_id">();
-        co_await lockConnectionNodes(transaction, currentEdgeNodeId, body.get<"edgeConnection">() ? str(body.get<"edgeConnection">()->get<"edgeNodeId">()) : std::string{});
+        if (configuration) {
+            co_await lockConnectionNodes(transaction, currentEdgeNodeId, body.get<"edgeConnection">() ? str(body.get<"edgeConnection">()->get<"edgeNodeId">()) : std::string{}, resolvedLinkId, changingLink);
+        }
         if (body.get<"edgeConnection">()) {
             if (!resolvedLinkId.empty()) {
                 service::common::fail(18002, "本地链路和边缘连接不能同时配置", 400);
@@ -694,20 +791,24 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
         const auto& currentProtocolConfigId = current.get<"protocol_config_id">();
         const auto& currentExecution = current.get<"execution">();
         const auto& targetLinkId = resolvedLinkId.empty() ? currentLinkId : resolvedLinkId;
-        co_await validate(c, transaction, targetLinkId, body, false, currentProtocolConfigId);
         const std::string_view targetProtocolConfigId = body.get<"protocolConfigId">() ? body.get<"protocolConfigId">()->view() : std::string_view(currentProtocolConfigId);
-        using Link = service::link::entities::LinkEntity;
-        auto targetQueryBuilder = linkProtocolQuery(transaction, targetLinkId, targetProtocolConfigId);
-        targetQueryBuilder.select({ Link::column<"edge_node_id">("l").coalesce_text(), Link::column<"protocol">("l").select() });
-        const auto target = co_await targetQueryBuilder.get_first();
-        if (!target) {
-            service::common::fail(18003, "通道或设备类型不存在，或协议不一致", 400);
-        }
-        const auto& targetEdgeNodeId = target->get<"edge_node_id">();
-        const bool targetEdge = !targetEdgeNodeId.empty();
         const bool connectionChanged = targetLinkId != currentLinkId || targetProtocolConfigId != currentProtocolConfigId;
-        const bool hadIo = current.get<"has_io">();
-        const bool standaloneIo = target->get<"protocol">() == "ExternalIO";
+        const bool hadIo = !current.get<"io_config_id">().empty();
+        using Link = service::link::entities::LinkEntity;
+        std::optional<Link> target;
+        if (configuration) {
+            co_await lockLinks(transaction, currentLinkId, targetLinkId, identity);
+            co_await validate(c, transaction, targetLinkId, body, false, currentProtocolConfigId);
+            auto targetQueryBuilder = linkProtocolQuery(transaction, targetLinkId, targetProtocolConfigId);
+            targetQueryBuilder.select({ Link::column<"edge_node_id">("l").coalesce_text(), Link::column<"protocol">("l").select() });
+            target = co_await targetQueryBuilder.get_first();
+            if (!target) {
+                service::common::fail(18003, "通道或设备类型不存在，或协议不一致", 400);
+            }
+        }
+        const auto& targetEdgeNodeId = target ? target->get<"edge_node_id">() : currentEdgeNodeId;
+        const bool targetEdge = !targetEdgeNodeId.empty();
+        const bool standaloneIo = target && target->get<"protocol">() == "ExternalIO";
         const bool ioChanged = connectionChanged || body.is_present<"externalIo">() || (standaloneIo && !hadIo);
         std::optional<DeviceExternalIoBody> retainedIo;
         const DeviceExternalIoBody* ioConfiguration = nullptr;
@@ -726,8 +827,13 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
             co_await DeviceExternalIoService::clear(transaction, id);
             write.ioNodes = currentEdgeNodeId;
         }
-        co_await ensureUnique(transaction, resolvedLinkId, body, std::string(id));
-        co_await validateRuntimeIdentity(transaction, resolvedLinkId, body, std::string(id));
+        const auto name = body.get<"name">() ? body.get<"name">()->view() : std::string_view{};
+        const auto code = body.get<"deviceCode">() ? body.get<"deviceCode">()->view() : (targetLinkId != currentLinkId ? std::string_view(current.get<"device_code">()) : std::string_view{});
+        co_await ensureUnique(transaction, targetLinkId, name, code, id);
+        const bool clearTarget = connectionChanged && !body.get<"targetId">();
+        if (identity || body.get<"heartbeat">()) {
+            co_await validateRuntimeIdentity(transaction, targetLinkId, body, std::string(id), clearTarget);
+        }
 
         using Device = entities::DeviceEntity;
         Device changes;
@@ -743,10 +849,10 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
         }
 
         const auto& group = body.get<"groupId">();
+        write.groupChanged = group && (group->view().empty() ? !current.get<"group_id">().empty() : ruvia::uuid::try_parse(group->view())->to_string() != current.get<"group_id">());
         const auto patch = ruvia::to_json(protocolParameters(body, targetEdge));
         const bool hasPatch = patch != "{}";
         const auto sort = body.get<"sortOrder">();
-        const bool clearTarget = connectionChanged && !body.get<"targetId">();
         write.statusChanged = body.get<"status">() && body.get<"status">()->view() != current.get<"status">();
         write.codeChanged = body.get<"deviceCode">() && body.get<"deviceCode">()->view() != current.get<"device_code">();
         write.configuration = connectionChanged || ioChanged || hasPatch || write.statusChanged || body.get<"name">() || !write.links.empty();
@@ -804,19 +910,19 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
 
 ruvia::task<void> DeviceService::remove(service::middleware::RequestContext& c, std::string_view id) {
     co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner);
-    const auto result = co_await infra::database::commitAndNotify(db(c), [&c, id](ruvia::db_transaction& transaction) -> ruvia::task<DeviceWrite> {
+    const auto result = co_await infra::database::commitAndNotify(infra::database::onRow<entities::DeviceEntity>(c, id), [&c, id](ruvia::db_transaction& transaction) -> ruvia::task<DeviceWrite> {
         DeviceWrite write;
-        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        const auto current = co_await currentConnection(transaction, id);
+        const auto current = co_await currentConnection(transaction, id, true);
         const auto& edgeNodeId = current.get<"edge_node_id">();
-        co_await lockConnectionNodes(transaction, edgeNodeId, {});
+        co_await lockConnectionNodes(transaction, edgeNodeId, {}, {}, true);
+        co_await lockLinks(transaction, {}, current.get<"link_id">(), true);
         auto removeQueryBuilder = transaction.repository<entities::DeviceEntity>().update_builder();
         removeQueryBuilder.set(entities::DeviceEntity::column<"deleted_at">().set_now()).set(entities::DeviceEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::DeviceEntity::column_name<"id">()) == sql::uuid(id));
         write.device = (co_await removeQueryBuilder.execute()).affected_rows() != 0;
         write.configuration = write.device;
         write.statusChanged = write.device;
         write.retiredDebug = write.device && current.get<"debug_enabled">();
-        if (current.get<"has_io">()) {
+        if (!current.get<"io_config_id">().empty()) {
             write.ioNodes = edgeNodeId;
         }
         if (!edgeNodeId.empty() && co_await service::link::LinkEndpointService::retireUnused(transaction, current.get<"link_id">())) {

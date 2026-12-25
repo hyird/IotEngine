@@ -6,6 +6,30 @@
 #include "service/utils/hex.h"
 
 namespace service::collector::sl651 {
+namespace {
+
+// 只允许标准查询，不能从 command.kind、用户配置或是否期待响应推断幂等性。
+constexpr bool queryFunction(std::uint8_t code) noexcept {
+    switch (code) {
+        case 0x36: // 图片采集信息
+        case 0x37: // 实时数据
+        case 0x38: // 时段数据
+        case 0x39: // 人工置数
+        case 0x3A: // 指定要素
+        case 0x41: // 基本配置
+        case 0x43: // 运行参数
+        case 0x44: // 水泵电机实时数据
+        case 0x45: // 软件版本
+        case 0x46: // 状态和报警
+        case 0x50: // 事件记录
+        case 0x51: // 时钟
+            return true;
+        default:
+            return false;
+    }
+}
+
+} // namespace
 
 Session::Session(LinkDefinition link, std::string connectionId, std::shared_ptr<const RuntimeSnapshot> snapshot, std::vector<const DeviceDefinition*> devices)
     : link_(std::move(link)), connectionId_(std::move(connectionId)),
@@ -190,8 +214,11 @@ auto Session::execute(ProtocolCommand command) -> std::vector<ProtocolAction> {
 
     const auto token = nextDeadlineToken_++;
     const auto timeout = std::clamp(command.timeout, std::chrono::milliseconds(100), std::chrono::milliseconds(60000));
-    pendingCommands_[remoteCode] =
-        PendingCommand{ .id = command.id, .deviceCode = remoteCode, .functionCode = request->functionCode, .deadlineToken = token, .timeout = timeout, .retryFrame = command.payload };
+    auto& pending = pendingCommands_[remoteCode];
+    pending = PendingCommand{ .id = command.id, .deviceCode = remoteCode, .functionCode = request->functionCode, .deadlineToken = token, .timeout = timeout };
+    if (queryFunction(request->functionCode)) {
+        pending.retryFrame = command.payload;
+    }
     return { { .kind = ProtocolActionKind::Send,
                .connectionId = connectionId_,
                .commandId = command.id,
@@ -201,6 +228,23 @@ auto Session::execute(ProtocolCommand command) -> std::vector<ProtocolAction> {
                .commandId = command.id,
                .deadlineToken = token,
                .deadlineAfter = timeout } };
+}
+
+auto Session::cancelSend(std::string_view commandId) -> std::vector<ProtocolAction> {
+    const auto found = std::ranges::find_if(pendingCommands_, [&](const auto& item) {
+        return item.second.id == commandId;
+    });
+    if (found == pendingCommands_.end()) {
+        return {};
+    }
+    const auto& pending = found->second;
+    if (pending.retries || pending.latestPublication) {
+        // 只拒绝续帧时，先前请求的迟到回复仍可能到达。
+        ambiguousDevices_.insert(pending.deviceCode);
+    }
+    const auto token = pending.deadlineToken;
+    pendingCommands_.erase(found);
+    return { { .kind = ProtocolActionKind::CancelDeadline, .connectionId = connectionId_, .deadlineToken = token } };
 }
 
 auto Session::deadline(std::uint64_t token) -> std::vector<ProtocolAction> {
@@ -219,9 +263,10 @@ auto Session::deadline(std::uint64_t token) -> std::vector<ProtocolAction> {
                 return { { .kind = ProtocolActionKind::ScheduleDeadline, .connectionId = connectionId_, .commandId = pending.id, .deadlineToken = pending.deadlineToken, .deadlineAfter = *budget } };
             }
         }
-        if (pending.retries++ < 2) {
+        // ETB 提交后 retryFrame 仅含 ACK；控制和扩展功能的原帧从不保留。
+        if (!pending.retryFrame.empty() && pending.retries++ < 2) {
             pending.deadlineToken = nextDeadlineToken_++;
-            return { { .kind = ProtocolActionKind::Send, .connectionId = connectionId_, .commandId = pending.id, .bytes = pending.retryFrame },
+            return { { .kind = ProtocolActionKind::Send, .connectionId = connectionId_, .commandId = pending.id, .bytes = pending.retryFrame, .commandStep = CommandStep::Continuation },
                      { .kind = ProtocolActionKind::ScheduleDeadline, .connectionId = connectionId_, .commandId = pending.id, .deadlineToken = pending.deadlineToken, .deadlineAfter = pending.timeout } };
         }
         auto command = std::move(pending);
@@ -232,7 +277,7 @@ auto Session::deadline(std::uint64_t token) -> std::vector<ProtocolAction> {
         return { { .kind = ProtocolActionKind::FailCommand,
                    .connectionId = connectionId_,
                    .commandId = std::move(command.id),
-                   .reason = "sl651_command_timeout" } };
+                   .reason = queryFunction(command.functionCode) ? "sl651_command_timeout" : "sl651_command_result_unknown" } };
     }
     for (auto current = multiPackets_.begin(); current != multiPackets_.end(); ++current) {
         if (current->second.deadlineToken != token) {
@@ -380,7 +425,7 @@ auto Session::failAssemblyCommand(std::vector<ProtocolAction>& actions, const Pa
         return;
     }
     actions.push_back({ .kind = ProtocolActionKind::CancelDeadline, .connectionId = connectionId_, .deadlineToken = pending->second.deadlineToken });
-    actions.push_back({ .kind = ProtocolActionKind::FailCommand, .connectionId = connectionId_, .commandId = pending->second.id, .reason = "sl651_packet_timeout" });
+    actions.push_back({ .kind = ProtocolActionKind::FailCommand, .connectionId = connectionId_, .commandId = pending->second.id, .reason = queryFunction(frame.functionCode) ? "sl651_packet_timeout" : "sl651_command_result_unknown" });
     ambiguousDevices_.insert(frame.deviceCode);
     pendingCommands_.erase(pending);
 }

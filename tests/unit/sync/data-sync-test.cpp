@@ -1,3 +1,4 @@
+#include <chrono>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -130,6 +131,69 @@ void testLatestSource() {
     values.forget();
     sample("25", "waiting-for-lock");
     require(values.pending() && values.take().frameId == "waiting-for-lock", "a return during lock acquisition bypassed the database baseline");
+}
+
+void testRecordedSource() {
+    using service::sync::sourceValueFromText;
+    service::sync::SourceQueue values;
+    const auto sample = [&](std::string_view text, const std::string& frame) {
+        values.compare(sourceValueFromText(text), frame, 5);
+    };
+    require(!values.recorded(""), "an empty string was mistaken for an existing snapshot");
+    sample("20", "start");
+    auto first = values.take();
+    values.confirm(std::move(first.source.text), 5);
+    sample("23", "inside");
+    require(!values.pending() && values.recorded("23") && !values.recorded("20"), "deadband replaced the snapshot with the command baseline");
+    sample("26", "outside");
+    sample("26.0", "duplicate");
+    auto pending = values.take();
+    require(pending.frameId == "outside", "an equal pending sample replaced its idempotency key");
+    sample("26", "in-flight");
+    require(!values.pending() && values.recorded("26"), "an equal in-flight sample queued a second submission");
+    values.retry(std::move(pending));
+    sample("+26", "backoff");
+    pending = values.take();
+    require(pending.frameId == "outside", "retry lost the original source frame");
+    sample("20", "return");
+    values.confirm(std::move(pending.source.text), 5);
+    require(values.recorded("20") && values.pending() && values.take().frameId == "return", "a later confirmation erased the return snapshot");
+}
+
+void testSubmissionWindow() {
+    using namespace std::chrono_literals;
+    using service::sync::Rule;
+    using Window = service::sync::SubmissionWindow;
+    const Rule first{ "a", "source", "in", "busy", "one" };
+    const Rule sibling{ "b", "source", "in", "busy", "two" };
+    const Rule independent{ "c", "source", "in", "free", "one" };
+    const Rule newcomer{ "d", "source", "in", "new", "one" };
+    Window::Slot a{ first }, b{ sibling }, c{ independent }, d{ newcomer };
+    Window window;
+    const Window::Time now{};
+    window.update(b, true, now);
+    window.update(a, true, now);
+    window.update(c, true, now);
+    require(window.take(now).rule == &first, "same-target submission order changed");
+    require(window.take(now).rule == &independent, "a busy sibling prevented an independent submission");
+    window.update(d, true, now + 1ms);
+    require(!window.take(now + 1ms).rule, "waiting transactions were not counted against capacity");
+    window.finish(c, true, false, now + 2ms);
+    require(window.take(now + 2ms).rule == &newcomer, "a hot rule starved a new target while another lock was held");
+    window.finish(a, true, true, now + 3ms);
+    require(window.take(now + 3ms).rule == &independent, "one retry blocked an independent ready rule");
+    window.finish(c, false, false, now + 4ms);
+    const auto delayed = window.take(now + 4ms);
+    require(!delayed.rule && delayed.deadline && *delayed.deadline > now + 4ms, "a sibling bypassed the target's delayed head");
+    window.update(a, true, now + 5ms);
+    require(window.take(now + 5ms).deadline == delayed.deadline, "an update moved the retry deadline");
+    require(window.take(*delayed.deadline).rule == &first, "a retry missed its own deadline");
+    window.finish(a, true, true, *delayed.deadline);
+    window.update(a, false, *delayed.deadline);
+    require(window.take(*delayed.deadline).rule == &sibling, "removing a delayed rule left the target reserved");
+    window.finish(b, false, false, *delayed.deadline);
+    window.finish(d, false, false, *delayed.deadline);
+    require(!window.take(*delayed.deadline).deadline, "an idle window retained a retry timer");
 }
 
 void testConversion() {
@@ -335,6 +399,8 @@ int main() {
         testSourceValues();
         testDeadband();
         testLatestSource();
+        testRecordedSource();
+        testSubmissionWindow();
         testConversion();
         testLimits();
         testIdentity();

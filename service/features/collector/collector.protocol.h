@@ -143,6 +143,8 @@ class CommandCapabilitySession {
   public:
     virtual ~CommandCapabilitySession() = default;
     [[nodiscard]] virtual std::vector<ProtocolAction> execute(ProtocolCommand command) = 0;
+    // 运行层已结算被拒绝的命令；协议撤销为该帧预留的状态，继续其他请求。
+    [[nodiscard]] virtual std::vector<ProtocolAction> cancelSend(std::string_view commandId) = 0;
 };
 
 class DeadlineCapabilitySession {

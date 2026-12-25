@@ -23,16 +23,20 @@ void CollectorCommandProcessor::track(message::ProtocolTask&& task) {
     pending_.try_emplace(task.messageId, std::move(task));
 }
 
-bool CollectorCommandProcessor::startSend(std::string_view commandId, std::int64_t nowMs) {
+bool CollectorCommandProcessor::startSend(std::string_view commandId, std::int64_t nowMs, CommandStep step) {
     auto current = pending_.find(commandId);
     if (current == pending_.end()) {
-        return broadcastParents_.contains(commandId);
+        const auto* broadcast = taskForCausation(commandId);
+        return broadcast && !broadcast->expired(nowMs);
     }
     auto& pending = current->second;
-    if (!pending.started && pending.task.expired(nowMs)) {
+    if (step == CommandStep::Continuation) {
+        return pending.started;
+    }
+    if (pending.started || pending.task.expired(nowMs)) {
         return false;
     }
-    pending.started = true;
+    pending.started = step == CommandStep::Request;
     return true;
 }
 
@@ -110,8 +114,13 @@ void CollectorCommandProcessor::finish(std::string_view commandId, bool success,
         return;
     }
     auto& task = current->second.task;
-    if (current->second.started && reason == "stale_session_epoch") {
-        reason = "connection_lost_after_send";
+    if (current->second.started && !success) {
+        // 拒绝的是后续确认或回读，不代表最初的写入没有生效。
+        if (reason == "stale_session_epoch") {
+            reason = "connection_lost_after_send";
+        } else if (reason == "queue_capacity_exceeded" || reason == "dispatch_deadline_expired") {
+            reason = "response_incomplete_after_send";
+        }
     }
     service::packet_log::write(
         success ? service::packet_log::Level::Info : service::packet_log::Level::Warn,

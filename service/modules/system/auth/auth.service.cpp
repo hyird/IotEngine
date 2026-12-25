@@ -733,7 +733,7 @@ ruvia::task<LoginResultDto> AuthService::refresh(ruvia::context& c, const Refres
 
     // Return rejections rather than throwing so any revocation commits before the 401.
     bool revoked = false;
-    auto rotation = co_await infra::database::commitAndNotify(ruvia::db(c), [&c, &payload, &presentedHash, &revoked](ruvia::db_transaction& tx) -> ruvia::task<RefreshResult> {
+    auto rotation = co_await infra::database::commitAndNotify(infra::database::onRow<Session>(c, payload.sessionId), [&c, &payload, &presentedHash, &revoked](ruvia::db_transaction& tx) -> ruvia::task<RefreshResult> {
         const auto user = co_await identity::lockSessionOwner(tx, payload.userId, payload.tokenVersion);
         auto sessionBuilder = tx.repository<Session>().query_builder("s");
         sessionBuilder.select({
@@ -823,7 +823,7 @@ ruvia::task<void> AuthService::logout(ruvia::context& c) {
         co_return;
     }
     (void)co_await infra::database::commitAndNotify(
-        ruvia::db(c),
+        infra::database::onRow<entities::AuthSessionEntity>(c, payload.sessionId),
         [&c, &payload](ruvia::db_transaction& tx) {
             return revokeSession(tx, c.worker_state<service::common::UuidV7State>(), payload);
         },

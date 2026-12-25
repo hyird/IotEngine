@@ -32,7 +32,7 @@ class DeviceLiveQuery final {
     std::unique_ptr<common::LiveSubscription> subscription_;
     std::string debugDeviceId_;
     std::string commandIds_;
-    bool debugAuthorized_{};
+    service::message::live::ChangeSet::Ids commandDevices_;
 };
 
 class ModbusDeviceLiveQuery final {

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -42,6 +43,13 @@ class GatewayProtocol final {
 
         std::deque<OutboundFrame> outbound;
         std::deque<TelemetryReceipt> telemetryReceipts;
+
+        struct PendingControl {
+            pb::Envelope::PayloadCase reply;
+            std::uint64_t deadline;
+        };
+
+        std::map<std::string, PendingControl, std::less<>> controls;
         gateway::FirmwareTransfer firmwareTransfer;
         bool capabilitySeen{};
         bool deviceStatusSeen{};
@@ -54,7 +62,8 @@ class GatewayProtocol final {
                            Acknowledge, // 已提交，确认可能丢失，重新确认
                            Ignore };    // 仍在提交，或刚确认过
 
-    // 只登记遥测记录；其他报文总是处理。
+    // 短控制只有交给本连接发送后才能接收一次相应类型的结果。
+    static void trackControl(Session& session, const pb::Envelope& request, std::uint64_t now);
     static Admission admit(Session& session, const pb::Envelope& input, std::uint64_t now);
     // 记录已提交，此后重传直接重新确认。
     static void commitTelemetry(Session& session, std::string_view recordId, std::uint64_t now);

@@ -1,11 +1,16 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
@@ -15,13 +20,54 @@
 
 namespace service::vpn {
 
-// Edge peers demanded by live desktop sessions, and when that demand may shrink.
+// 一个 Peer 的最后一条连接决定需求。只取出已到期的 Peer 复核 Redis，
+// 续租不会改变其余截止，也不会触发 SQL、内核写入或 Edge 投递。
+class HubDeadlines final {
+  public:
+    using Time = std::chrono::steady_clock::time_point;
+
+    Time reconcileAt{ Time::max() };
+    Time reservationAt{ Time::max() };
+
+    [[nodiscard]] Time next() const noexcept {
+        const auto scheduled = std::min(reconcileAt, reservationAt);
+        return leases_.empty() ? scheduled : std::min(scheduled, leases_.front().until);
+    }
+
+    void addLease(std::string id, Time until) {
+        leases_.push_back({ std::move(id), until });
+        std::ranges::push_heap(leases_, std::greater{}, &Lease::until);
+    }
+
+    [[nodiscard]] std::vector<std::string> takeDueLeases(Time now) {
+        constexpr std::size_t kBatch = 256;
+        std::vector<std::string> due;
+        while (!leases_.empty() && leases_.front().until <= now && due.size() < kBatch) {
+            std::ranges::pop_heap(leases_, std::greater{}, &Lease::until);
+            due.push_back(std::move(leases_.back().id));
+            leases_.pop_back();
+        }
+        return due;
+    }
+
+  private:
+    struct Lease final {
+        std::string id;
+        Time until;
+    };
+
+    std::vector<Lease> leases_;
+};
+
 struct DesktopDemand final {
     std::unordered_set<std::string> edgePeers;
-    std::optional<std::chrono::steady_clock::time_point> nextExpiry;
+    HubDeadlines deadlines;
 };
 
 namespace peers {
+
+template <typename Context>
+ruvia::task<bool> needsReconciliation(Context& context, HubDeadlines& deadlines);
 
 // Derive demand and idle candidates from the same batch of Redis leases.
 // Idle times are revalidated at the conditional revocation write.

@@ -48,11 +48,19 @@ std::string LiveCollection::assignPage(std::vector<Row> rows, std::int64_t total
         const auto [page, pageSize] = *pagination;
         data.set<"page">(page).set<"pageSize">(pageSize).set<"totalPages">(total / pageSize + (total % pageSize != 0));
     }
-    return encodeSnapshot(rows, visible_, response, data.ensure<"list">());
+    auto payload = encodeSnapshot(rows, visible_, response, data.ensure<"list">());
+    hasOffPageRows_ = std::cmp_greater(total, visible_.size());
+    return payload;
 }
 
 bool LiveCollection::contains(std::string_view id) const {
     return visible_.contains(id);
+}
+
+void LiveCollection::appendIds(std::set<std::string, std::less<>>& ids) const {
+    for (const auto& [id, _] : visible_) {
+        ids.insert(id);
+    }
 }
 
 LiveCollection::Answer LiveCollection::answer(const std::set<std::string, std::less<>>& requested, std::vector<Row> rows) {
@@ -71,7 +79,15 @@ LiveCollection::Answer LiveCollection::answer(const std::set<std::string, std::l
     auto& delta = response.ensure<"delta">();
     auto& removed = delta.ensure<"remove">();
     for (const auto& id : requested) {
-        if (!present.contains(id) && contains(id)) {
+        if (present.contains(id)) {
+            continue;
+        }
+        // A removal outside the window can shift this page or change its total.
+        // If all matches fit here, an unknown id was never part of the result.
+        if (paginated_ && hasOffPageRows_) {
+            return { Outcome::Snapshot, {} };
+        }
+        if (contains(id)) {
             if (paginated_) {
                 return { Outcome::Snapshot, {} };
             }

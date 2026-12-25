@@ -72,6 +72,8 @@ class ProtocolEngine final {
 
     [[nodiscard]] std::vector<ProtocolAction> execute(std::string_view connectionId, ProtocolCommand command);
 
+    [[nodiscard]] std::vector<ProtocolAction> cancelSend(std::string_view connectionId, std::string_view commandId);
+
     [[nodiscard]] std::vector<ProtocolAction> deadline(std::string_view connectionId, std::uint64_t token);
 
     [[nodiscard]] std::vector<ProtocolAction> parsedPublished(std::string_view connectionId, std::uint64_t publicationToken);

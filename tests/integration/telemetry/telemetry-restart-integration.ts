@@ -291,7 +291,7 @@ try {
         ],
     });
 
-    const stationModel = await createProtocol('SL651', 'station', {
+    const stationConfig = {
         responseMode: 'M2',
         storagePolicy: 'report',
         funcs: [
@@ -319,6 +319,25 @@ try {
                 ],
             },
         ],
+    };
+    const stationModel = await createProtocol('SL651', 'station', stationConfig);
+    const latePoint = crypto.randomUUID();
+    const lateModel = await createProtocol('SL651', 'late', {
+        ...stationConfig,
+        derivedPoints: [
+            {
+                id: latePoint,
+                name: 'twice level',
+                kind: 'expression',
+                valueType: 'number',
+                expression: 'x * 2',
+                inputs: [{ alias: 'x', pointId: levelPoint }],
+                unit: '',
+                unitMode: 'fixed',
+                maxAgeSeconds: 2,
+                visible: true,
+            },
+        ],
     });
     const stationLink = await createLink('SL651', {
         transport: 'tcp',
@@ -328,25 +347,28 @@ try {
         targets: [],
     });
     const stations: string[] = [];
-    for (const code of [1, 2])
+    for (const code of [1, 2, 3])
         stations.push(
             await createDevice(`station-${code}`, {
                 device_code: `000000000${code}`,
                 link_id: stationLink,
-                protocol_config_id: stationModel,
+                protocol_config_id: code === 3 ? lateModel : stationModel,
                 online_timeout: 3600,
                 heartbeat: { mode: 'OFF' },
                 registration: { mode: 'OFF' },
             })
         );
-    const [stationDevice, interruptedDevice] = stations;
+    const [stationDevice, interruptedDevice, lateDevice] = stations;
 
     let sequence = 0;
     let spacedFrames = 0;
     const observed = Math.floor(Date.now() / 60000) * 60000 - 3600000;
     // 采集端应用新设备配置之前收到的上报不会确认，测站重连后重发。
-    for (const code of [1, 2]) {
-        const first = stationFrame(code, ++sequence, observed - 60000, levelField('0001'));
+    for (const code of [1, 2, 3]) {
+        const first =
+            code === 3
+                ? stationFrame(code, ++sequence, observed, Buffer.alloc(0))
+                : stationFrame(code, ++sequence, observed - 60000, levelField('0001'));
         await until(async () => {
             await connectStation(stationPort);
             station?.write(first);
@@ -354,6 +376,24 @@ try {
             return acknowledgements === 1;
         }, `station ${code} was not accepted`);
     }
+    // 已在本 Worker 收到独立的空活动。后到的上一分钟有效帧不能刷新活动，
+    // 但新开的派生窗口即使已经过期，也必须自行推进，不能靠重启或下一条上报。
+    assert.equal(Date.parse((await view(lateDevice)).reportTime ?? ''), observed);
+    await report(stationFrame(3, ++sequence, observed - 60000, levelField('0250')));
+    await until(
+        async () => (await view(lateDevice)).points[latePoint]?.quality === 'stale',
+        'late SL651 input after empty activity lost its window deadline',
+        5000
+    );
+    assert.equal(Date.parse((await view(lateDevice)).reportTime ?? ''), observed);
+    assert.deepEqual(
+        (await historyFrames(db, lateDevice)).map((frame) => [frame.at, frame.values[latePoint]]),
+        [
+            [observed - 60000, 5],
+            [observed - 58000, null],
+        ]
+    );
+
     const offlineRule = `${tag}-offline`;
     const rule = crypto.randomUUID();
     for (const [round, signal] of (['SIGKILL', 'SIGTERM'] as const).entries()) {

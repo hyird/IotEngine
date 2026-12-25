@@ -19,14 +19,10 @@ namespace {
 RUVIA_MODEL(Payload, RUVIA_REQUIRED_FIELD(device_code, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, message::access::ReportedImage));
 
 // 首个有值的图片点位；没有则按普通数据上报。
-std::optional<message::access::ReportedImage> reportedImage(const message::telemetry::Frame& frame) {
-    for (std::uint32_t ordinal = 0; ordinal < frame.size(); ++ordinal) {
-        const auto& point = frame.layout->points[ordinal];
-        const auto value = frame.value(ordinal);
-        if (message::telemetry::isMedia(point) && value != "null") {
-            message::access::ReportedImage image;
-            image.set<"id">(point.get<"id">().view()).set<"name">(point.get<"name">().view()).set<"data">(ruvia::json_value::parse(value).value());
-            return image;
+std::optional<std::size_t> reportedImage(const message::telemetry::Frame& frame) {
+    for (std::size_t ordinal = 0; ordinal < frame.size(); ++ordinal) {
+        if (message::telemetry::isMedia(frame.layout->points[ordinal]) && frame.value(ordinal) != "null") {
+            return ordinal;
         }
     }
     return std::nullopt;
@@ -34,12 +30,22 @@ std::optional<message::access::ReportedImage> reportedImage(const message::telem
 
 } // namespace
 
-ruvia::uuid ReportBatch::add(const message::telemetry::Frame& frame, std::string_view deviceCode) {
+std::optional<ruvia::uuid> ReportBatch::add(const message::telemetry::Frame& frame, std::string_view deviceCode, const delivery::BoundDevices& devices, std::int64_t now) {
+    const auto bound = devices.find(frame.deviceId);
+    if (bound == devices.end() || (bound->second.dataUntil <= now && bound->second.imageUntil <= now)) {
+        return std::nullopt;
+    }
+    const auto image = reportedImage(frame);
+    if ((image ? bound->second.imageUntil : bound->second.dataUntil) <= now) {
+        return std::nullopt;
+    }
     Payload payload;
     payload.set<"device_code">(deviceCode);
-    auto image = reportedImage(frame);
     if (image) {
-        payload.set<"data">(std::move(*image));
+        const auto& point = frame.layout->points[*image];
+        message::access::ReportedImage data;
+        data.set<"id">(point.get<"id">().view()).set<"name">(point.get<"name">().view()).set<"data">(ruvia::json_value::parse(frame.value(*image)).value());
+        payload.set<"data">(std::move(data));
     }
     // 采集 ID 来自设备，不能直接用作全局 Outbox 主键。重投同一设备的同一采集仍使用同一事件 ID。
     const ruvia::uuid id{ telemetry::contentId(frame.deviceId + ':' + frame.id) };

@@ -127,12 +127,16 @@ try {
                     field(8, sequence++),
                     field(tag, payload),
                 ]);
-            socket = new WebSocket(apiBase.replace('http:', 'ws:') + '/edge/v1/connect');
-            socket.binaryType = 'arraybuffer';
-            await new Promise<void>((resolve, reject) => {
-                const timer = setTimeout(() => reject(Error('node hello timeout')), 10000);
-                socket!.onopen = () =>
-                    socket!.send(
+            const connect = async () => {
+                sequence = 1n;
+                epoch = 0n;
+                const peer = new WebSocket(`${apiBase.replace('http:', 'ws:')}/edge/v1/connect`);
+                socket = peer;
+                peer.binaryType = 'arraybuffer';
+                const hello = Promise.withResolvers<void>();
+                const timer = setTimeout(() => hello.reject(Error('node hello timeout')), 10000);
+                peer.onopen = () =>
+                    peer.send(
                         envelope(
                             20,
                             Buffer.concat([
@@ -143,21 +147,24 @@ try {
                             ])
                         )
                     );
-                socket!.onerror = () => reject(Error('node connection failed'));
-                socket!.onmessage = (event) => {
+                peer.onerror = () => hello.reject(Error('node connection failed'));
+                peer.onmessage = (event) => {
+                    if (peer !== socket) return;
                     const message = decode(Buffer.from(event.data as ArrayBuffer));
                     if (message.has(21)) {
                         epoch = message.get(5) as bigint;
-                        clearTimeout(timer);
-                        resolve();
+                        hello.resolve();
                     }
-                    if (message.has(80)) socket!.send(envelope(81, message.get(80) as Buffer));
+                    if (message.has(80)) peer.send(envelope(81, message.get(80) as Buffer));
                     for (const tag of [70, 71, 72, 73, 77])
                         if (message.has(tag))
                             commands.push({ tag, fields: decode(message.get(tag) as Buffer) });
                 };
-            });
-            socket.send(envelope(26, field(4, 1)));
+                await hello.promise.finally(() => clearTimeout(timer));
+                peer.send(envelope(26, field(4, 1)));
+                return peer;
+            };
+            socket = await connect();
             await until(
                 async () =>
                     (
@@ -345,7 +352,18 @@ try {
             assert.equal(subscriptionFailure, undefined);
             release();
             release = undefined;
-            await channel.request('edge.terminal.close', session);
+            // No queue wake is sent by this fill. A refused close must wake the
+            // owner, retain its binding and admit exactly one close after drain.
+            await redis.send('EVAL', [
+                `for i=1,4096 do redis.call('RPUSH',KEYS[1],'invalid-envelope') end
+                 return redis.call('EXPIRE',KEYS[1],120)`,
+                '1',
+                `iot:edge:terminal:in:${node}`,
+            ]);
+            await Promise.all([
+                channel.request('edge.terminal.close', session),
+                channel.request('edge.terminal.close', session),
+            ]);
             await channel.request('edge.terminal.close', session);
             await until(
                 async () =>
@@ -353,6 +371,24 @@ try {
                         (c) => c.tag === 73 && (c.fields.get(1) as Buffer).equals(bytes(opened.id))
                     ),
                 'explicit close not delivered'
+            );
+            assert.equal(
+                commands.filter(
+                    (c) => c.tag === 73 && (c.fields.get(1) as Buffer).equals(bytes(opened.id))
+                ).length,
+                1,
+                'concurrent terminal closes sent more than one command'
+            );
+            assert.equal(
+                await redis.send('EXISTS', [
+                    `iot:edge:terminal:session:${node}:${opened.id}`,
+                    `iot:edge:terminal:browser:${opened.id}`,
+                    `iot:edge:terminal:out:${node}:${opened.id}`,
+                    `iot:edge:terminal:in-ack:${node}:${opened.id}`,
+                    `iot:edge:terminal:ready:${opened.id}`,
+                ]),
+                0,
+                'backpressured close retained terminal state'
             );
             await rejected(
                 channel.request('edge.terminal.write', { ...session, content: 'AA==' }),
@@ -471,6 +507,96 @@ try {
             release();
             release = undefined;
             await channel.request('edge.terminal.close', replaySession);
+
+            // The browser stays connected through a real node takeover. Neither
+            // the pending input nor the idle session gets another output event.
+            const openTerminal = () =>
+                channel.request<{ id: string }>('edge.terminal.open', {
+                    id: node,
+                    columns: 80,
+                    rows: 24,
+                });
+            const previous = await openTerminal();
+            const idle = await openTerminal();
+            const retiredSession = { id: node, sessionId: previous.id };
+            let subscribed = false;
+            release = channel.subscribe('edge.terminal.events.subscribe', retiredSession, {
+                next: () => {
+                    subscribed = true;
+                },
+                error: (error) => {
+                    subscriptionFailure = error;
+                },
+            });
+            socket.send(envelope(76, field(1, bytes(previous.id))));
+            await until(
+                async () =>
+                    subscribed && !!(await redis.get(`iot:edge:terminal:ready:${previous.id}`)),
+                'old terminal not ready before takeover'
+            );
+            const waiting = channel
+                .request(
+                    'edge.terminal.write',
+                    { ...retiredSession, content: 'AA==' },
+                    { timeout: 5000 }
+                )
+                .catch((error: unknown) => error);
+            await until(
+                async () =>
+                    commands.some(
+                        (c) =>
+                            c.tag === 71 && (c.fields.get(1) as Buffer).equals(bytes(previous.id))
+                    ),
+                'pending input was not delivered to the original node'
+            );
+            const original = socket;
+            const accepted = connections;
+            socket = await connect();
+            const replacement = await openTerminal();
+            const writeError = await waiting;
+            assert(writeError instanceof DebugOperationError);
+            assert.equal(writeError.code, 17019, 'node takeover did not interrupt the ACK wait');
+            await until(
+                async () =>
+                    original.readyState === WebSocket.CLOSED &&
+                    subscriptionFailure instanceof DebugOperationError &&
+                    subscriptionFailure.code === 17019 &&
+                    !(await redis.send('EXISTS', [
+                        `iot:edge:terminal:session:${node}:${previous.id}`,
+                        `iot:edge:terminal:browser:${previous.id}`,
+                        `iot:edge:terminal:session:${node}:${idle.id}`,
+                        `iot:edge:terminal:browser:${idle.id}`,
+                    ])),
+                'takeover did not terminate the subscription and both retired bindings'
+            );
+            release();
+            release = undefined;
+            assert.equal(connections, accepted, 'node takeover disconnected the browser');
+            await channel.request('edge.terminal.close', retiredSession);
+            await channel.request('edge.terminal.keepalive', {
+                id: node,
+                sessionId: replacement.id,
+            });
+            await until(
+                async () =>
+                    commands.some(
+                        (c) =>
+                            c.tag === 72 &&
+                            (c.fields.get(1) as Buffer).equals(bytes(replacement.id))
+                    ),
+                'cleanup of the retired lease closed the new terminal'
+            );
+            assert(
+                !commands.some(
+                    (c) =>
+                        c.tag === 73 &&
+                        [previous.id, idle.id].some((id) =>
+                            (c.fields.get(1) as Buffer).equals(bytes(id))
+                        )
+                ),
+                'the new node received an old terminal close'
+            );
+            await channel.request('edge.terminal.close', { id: node, sessionId: replacement.id });
             const disconnected = await channel.request<{ id: string }>('edge.terminal.open', {
                 id: node,
                 columns: 80,

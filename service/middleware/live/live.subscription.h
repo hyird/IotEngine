@@ -16,6 +16,7 @@
 #include "service/common/live/live.message.h"
 #include "service/common/live/live.port.h"
 #include "service/infra/worker/wake.h"
+#include "service/middleware/live/live.channel.h"
 #include "service/middleware/request_context.h"
 
 namespace service::middleware {
@@ -32,6 +33,7 @@ class LiveSubscription final {
     LiveSubscription(
         ruvia::context& context,
         std::vector<std::string> topics,
+        const std::vector<LiveChannel>& active,
         ruvia::stop_token cancellation
     );
 

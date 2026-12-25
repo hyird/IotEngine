@@ -364,7 +364,10 @@ try {
         assert.equal(await published(alertReport), false, 'a page-only ACK activated reporting');
         await request('PUT', `/v1/open-access/webhooks/${hook.id}`, { name: `${device}-updated` });
         await targets.changed();
-        await until(() => published(alertReport), 'target update did not resume reporting');
+        assert.equal(await published(alertReport), false, 'renaming a target dispatched a report');
+        await request('PUT', `/v1/open-access/webhooks/${hook.id}`, { timeoutSeconds: 7 });
+        await targets.changed();
+        await until(() => published(alertReport), 'transport update did not resume reporting');
         assert.deepEqual(arrivals, [targetReport, alertReport]);
         const [target] =
             await db`SELECT last_triggered_at FROM open_delivery_target WHERE id=${hook.id}`;
@@ -522,74 +525,176 @@ try {
         assert.equal(unsettled.length, 0, 'delivery left a claim or counted a duplicate attempt');
         console.log('PASS ordered delivery and settlement across batches');
 
-        // Hold a real debug expiry after publication of two earlier revocations.
-        // The claim must already be committed. Change one owner and expire the
-        // other before the old batch can ACK, with no artificial dispatch hooks.
-        const replaced = crypto.randomUUID();
-        const elapsed = crypto.randomUUID();
-        const barrier = crypto.randomUUID();
-        const vpn = crypto.randomUUID();
-        const newOwner = crypto.randomUUID();
-        ids.push(replaced, elapsed, barrier, vpn);
-        sessions.push(replaced, elapsed);
-        received.length = 0;
+        // A full locked page cannot hide another resource or let a sibling overtake its head.
+        const lockedPage = await db`INSERT INTO outbox_event
+            (id,event_type,aggregate_type,aggregate_id,action,schema_version,available_at)
+            SELECT gen_random_uuid(),'config.changed','test',gen_random_uuid()::text,'test',1,
+                   now()-interval '1 minute' FROM generate_series(1,32) RETURNING id`;
+        const pageIds = lockedPage.map((row) => row.id);
+        ids.push(...pageIds);
         await db.begin(async (tx) => {
-            await tx`SELECT pg_advisory_xact_lock(5282804697543808077)`;
-            await db`INSERT INTO outbox_event
-                (id,event_type,aggregate_type,aggregate_id,action,schema_version,available_at) VALUES
-                (${replaced},'auth.revoked','session',${replaced},'revoke',1,now()-interval '2 seconds'),
-                (${elapsed},'auth.revoked','session',${elapsed},'revoke',1,now()-interval '1 second'),
-                (${barrier},'debug.expire','device',${barrier},'expire',1,now())`;
-            await logout();
-            await until(async () => {
-                const waiting = await tx`SELECT 1 FROM pg_locks WHERE locktype='advisory'
-                    AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`;
-                return waiting.length > 0 && received.length === 2;
-            }, 'expiry did not reach the acquisition fence after both revocations');
-            const claimed =
-                await tx`SELECT id FROM outbox_event WHERE id IN (${replaced},${elapsed},${barrier})
-                AND published_at IS NULL AND claim_id IS NOT NULL FOR UPDATE NOWAIT`;
-            assert.equal(claimed.length, 3, 'claim was not committed before the external actions');
-            await tx`UPDATE outbox_event SET claim_id=${newOwner},available_at=now()+interval '1 hour'
-                WHERE id=${replaced}`;
-            await tx`UPDATE outbox_event SET available_at=clock_timestamp()-interval '1 second'
-                WHERE id=${elapsed}`;
-
-            // A new commit cannot queue the VPN check behind blocked business delivery.
-            await db`INSERT INTO outbox_event
-                (id,event_type,aggregate_type,aggregate_id,action,schema_version,attempts)
-                VALUES(${vpn},'edge-capability','vpn',${vpn},'test',1,19)`;
-            await vpnCapability();
+            await tx`SELECT id FROM outbox_event WHERE id IN ${tx(pageIds)} FOR UPDATE`;
+            const independent = await logout();
             await until(
-                async () => {
-                    const [row] =
-                        await db`SELECT attempts,dead_lettered_at FROM outbox_event WHERE id=${vpn}`;
-                    return row.attempts === 20 && row.dead_lettered_at !== null;
-                },
-                'business delivery blocked an independent VPN action',
+                () => published(independent),
+                'a page of locked events blocked logout',
                 3000
             );
+            assert.equal(await published(pageIds[0]), false);
         });
         await until(
             async () =>
-                (await published(barrier)) && (await published(elapsed)) && received.length >= 3,
-            'expired item did not return to delivery alongside its previous settlement'
+                (
+                    await db`SELECT 1 FROM outbox_event WHERE id IN ${db(pageIds)}
+            AND published_at IS NULL`
+                ).length === 0,
+            'locked page did not drain on release'
         );
-        assert.deepEqual(received, [replaced, elapsed, elapsed]);
-        const [untouched] =
-            await db`SELECT claim_id,attempts,published_at FROM outbox_event WHERE id=${replaced}`;
-        assert.equal(untouched.claim_id, newOwner);
-        assert.equal(untouched.attempts, 0);
-        assert.equal(untouched.published_at, null);
-        await db`UPDATE outbox_event SET available_at=now() WHERE id=${replaced}`;
-        await logout();
-        await until(() => published(replaced), 'replacement claim did not recover at expiry');
+
+        const modelId = crypto.randomUUID();
+        const linkId = crypto.randomUUID();
+        const deviceId = crypto.randomUUID();
+        const newOwner = crypto.randomUUID();
+        const vpn = crypto.randomUUID();
+        ids.push(vpn);
+        try {
+            await seedCollector(modelId, linkId, deviceId);
+            for (const replace of [true, false]) {
+                const expiry = crypto.randomUUID();
+                const other = crypto.randomUUID();
+                ids.push(expiry, other);
+                sessions.push(other);
+                let beforeRelease = 0;
+                await db.begin(async (tx) => {
+                    await tx`SELECT id FROM device WHERE id=${deviceId} FOR UPDATE`;
+                    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
+                        VALUES(${expiry},'debug.expire','device',${deviceId},'expire',1)`;
+                    const first = await logout();
+                    await until(
+                        async () =>
+                            (
+                                await tx`SELECT 1 FROM pg_locks
+                        WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`
+                            ).length > 0,
+                        'expiry did not reach the device lock'
+                    );
+                    const [claim] = await tx`SELECT claim_id FROM outbox_event WHERE id=${expiry}
+                        AND published_at IS NULL FOR UPDATE NOWAIT`;
+                    assert(claim?.claim_id, 'expiry started before the claim was committed');
+                    // Both the original and a newly triggered group must settle while expiry waits.
+                    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
+                        VALUES(${other},'auth.revoked','session',${other},'revoke',1)`;
+                    const next = await logout();
+                    await until(
+                        async () =>
+                            received.includes(other) &&
+                            (await published(first)) &&
+                            (await published(other)) &&
+                            (await published(next)),
+                        'slow expiry blocked independent revocations',
+                        3000
+                    );
+                    if (replace) {
+                        await tx`UPDATE outbox_event SET claim_id=${newOwner},available_at=now()+interval '1 hour'
+                            WHERE id=${expiry}`;
+                        await db`INSERT INTO outbox_event
+                            (id,event_type,aggregate_type,aggregate_id,action,schema_version,attempts)
+                            VALUES(${vpn},'edge-capability','vpn',${vpn},'test',1,19)`;
+                        await vpnCapability();
+                        await until(
+                            async () => {
+                                const [row] =
+                                    await db`SELECT attempts,dead_lettered_at FROM outbox_event WHERE id=${vpn}`;
+                                return row.attempts === 20 && row.dead_lettered_at !== null;
+                            },
+                            'business delivery blocked a VPN action',
+                            3000
+                        );
+                        beforeRelease = await checks();
+                    } else {
+                        await tx`UPDATE outbox_event SET available_at=clock_timestamp()-interval '1 second' WHERE id=${expiry}`;
+                    }
+                });
+                if (replace) {
+                    await until(
+                        async () => (await checks()) > beforeRelease,
+                        'expiry did not release its in-flight slot'
+                    );
+                    const [untouched] =
+                        await db`SELECT claim_id,attempts,published_at FROM outbox_event WHERE id=${expiry}`;
+                    assert.equal(untouched.claim_id, newOwner);
+                    assert.equal(untouched.attempts, 0);
+                    assert.equal(untouched.published_at, null);
+                    await db`UPDATE outbox_event SET available_at=now() WHERE id=${expiry}`;
+                    await logout();
+                }
+                await until(() => published(expiry), 'expiry was stranded after losing its claim');
+                const [result] =
+                    await db`SELECT attempts,available_at > published_at AS live FROM outbox_event WHERE id=${expiry}`;
+                assert.equal(result.attempts, 1);
+                assert.equal(
+                    result.live,
+                    true,
+                    'an expired claim was acknowledged without reclaiming it'
+                );
+                assert.equal(received.filter((id) => id === other).length, 1);
+            }
+        } finally {
+            await db`DELETE FROM device WHERE id=${deviceId}`;
+            await db`DELETE FROM link WHERE id=${linkId}`;
+            await db`DELETE FROM protocol_config WHERE id=${modelId}`;
+        }
         await until(() => alertActive('outbox_dead_lettered'), 'missing VPN dead-letter alert');
-        console.log('PASS stale and expired settlements are fenced; VPN progresses independently');
+        console.log(
+            'PASS independent ordinary delivery, stale and expired claims, and VPN dead letters'
+        );
     } finally {
         await subscriber.unsubscribe().catch(() => {});
         subscriber.close();
     }
+
+    const { node: slowNode } = await seedNode(db);
+    const slow = crypto.randomUUID();
+    const sibling = crypto.randomUUID();
+    ids.push(slow, sibling);
+    try {
+        await db`INSERT INTO vpn_peer(id,network_id,peer_type,edge_node_id,name,assigned_ipv4)
+            VALUES(${slowNode},'00000000-0000-7000-8000-000000000004','edge',${slowNode},'blocked','100.96.0.77')`;
+        const payload = {
+            data: {
+                peerId: slowNode,
+                configVersion: 1,
+                enabled: true,
+                applied: true,
+                errorMessage: '',
+            },
+        };
+        await db.begin(async (tx) => {
+            await tx`SELECT id FROM vpn_peer WHERE id=${slowNode} FOR UPDATE`;
+            await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload,available_at)
+                VALUES(${slow},'edge-config-result','vpn',${slowNode},'result',1,${payload}::jsonb,now()-interval '2 seconds'),
+                      (${sibling},'config.changed','vpn',${slowNode},'test',1,'{}',now()-interval '1 second')`;
+            await vpnCapability();
+            await until(
+                async () =>
+                    (
+                        await tx`SELECT 1 FROM pg_locks
+                WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`
+                    ).length > 0,
+                'VPN result did not wait for its own peer'
+            );
+            assert.equal(await published(sibling), false, 'same-node VPN actions were reordered');
+            await vpnCapability();
+            assert.equal(await published(slow), false);
+        });
+        await until(
+            async () => (await published(slow)) && (await published(sibling)),
+            'VPN peer group did not drain'
+        );
+    } finally {
+        await db`DELETE FROM edge_node WHERE id=${slowNode}`;
+    }
+    console.log('PASS a blocked VPN peer preserves its own order without blocking another peer');
 
     // A business event cannot discover VPN rows. A capability change must
     // advance the VPN deadline without picking up an unrelated ordinary row.

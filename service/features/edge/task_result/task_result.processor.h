@@ -27,17 +27,17 @@ class TaskResultProjection final {
     );
     static ruvia::task<void> saveNetworkResult(
         ruvia::upgraded_context& context,
-        std::string_view nodeId,
+        const gateway::ConnectionIdentity& identity,
         const pb::NetworkConfigResult& result
     );
     static ruvia::task<void> saveModemResult(
         ruvia::upgraded_context& context,
-        std::string_view nodeId,
+        const gateway::ConnectionIdentity& identity,
         const pb::ModemControlResult& result
     );
     static ruvia::task<void> savePlatformResult(
         ruvia::upgraded_context& context,
-        std::string_view nodeId,
+        const gateway::ConnectionIdentity& identity,
         const pb::PlatformConfigResult& result
     );
     static ruvia::task<void> saveVpnResult(
@@ -45,8 +45,8 @@ class TaskResultProjection final {
         const gateway::ConnectionIdentity& identity,
         const pb::VpnConfigResult& result
     );
-    static ruvia::task<void> saveConfigApplied(ruvia::upgraded_context& context, std::string_view nodeId, const pb::ConfigApplied& result);
-    static ruvia::task<void> saveConfigRejected(ruvia::upgraded_context& context, std::string_view nodeId, const pb::ConfigRejected& result);
+    static ruvia::task<void> saveConfigApplied(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, const pb::ConfigApplied& result);
+    static ruvia::task<void> saveConfigRejected(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, const pb::ConfigRejected& result);
     static ruvia::task<void> saveIoResult(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, const pb::CommandResult& result);
     // 返回仍需提交的回读样本。
     static ruvia::task<std::optional<message::ParsedDeviceMessage>> saveCommandResult(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, const DeviceProfile& device, std::int64_t receivedAtMs, const pb::CommandResult& result, std::string_view readbackIdBytes);

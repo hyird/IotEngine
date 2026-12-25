@@ -20,6 +20,7 @@ struct Attempt final {
     Target target;
     std::int64_t previousAttempts{};
     bool lastTarget{};
+    bool retire{};
     DeliveryResponse response;
     std::int64_t completedAtMs{};
     std::string logId;
@@ -38,8 +39,6 @@ inline constexpr std::size_t kDeliveryBytes = 4 * 1024 * 1024;
 
 struct Batch final {
     std::list<Attempt> attempts;
-    std::uint64_t published{};
-    bool retired{};
     std::optional<std::chrono::steady_clock::time_point> deadline;
 };
 

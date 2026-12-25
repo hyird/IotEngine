@@ -40,7 +40,10 @@ class TcpTransport final {
     using DisconnectedHandler = std::function<void(std::string, std::string)>;
     // 在所属 Worker 上合并同一链路的变化，回调中读取当前状态。
     using StateHandler = std::function<void(const std::string&)>;
-    using WriteHandler = std::function<void(bool)>;
+    enum class WriteResult { Sent,
+                             Failed,
+                             QueueFull };
+    using WriteHandler = std::function<void(WriteResult)>;
     using WriteAdmission = ruvia::move_only_function<bool(const ProtocolConnectionInfo&)>;
 
     TcpTransport(service::common::UuidV7State& uuidState, asio::io_context& ioContext, TcpDeadlineCallbacks deadlines, std::size_t workerIndex, TcpTargetClaims& targets, ConnectedHandler onConnected, PacketHandler onPacket, DisconnectedHandler onDisconnected, StateHandler onState)
@@ -68,7 +71,7 @@ class TcpTransport final {
         const auto current = connections_.find(connectionId);
         if (current == connections_.end()) {
             if (onDone) {
-                onDone(false);
+                onDone(WriteResult::Failed);
             }
             return;
         }
@@ -113,9 +116,11 @@ class TcpTransport final {
             constexpr std::size_t kMaxWriteQueueSize = 512;
             if (closed_ || writes_.size() >= kMaxWriteQueueSize) {
                 if (handler) {
-                    handler(false);
+                    handler(closed_ ? WriteResult::Failed : WriteResult::QueueFull);
                 }
-                if (!closed_ && writes_.size() >= kMaxWriteQueueSize) {
+                // 命令未进入 socket，可由准入方单独撤销。协议握手、确认等帧则
+                // 不能静默丢弃，维持原有的过载断开策略。
+                if (!closed_ && !admit) {
                     finish("write_queue_overflow");
                 }
                 return;
@@ -166,7 +171,7 @@ class TcpTransport final {
                 auto handler = std::move(next.handler);
                 writes_.pop_front();
                 if (handler) {
-                    handler(false);
+                    handler(WriteResult::Failed);
                 }
             }
             if (closed_ || writes_.empty()) {
@@ -181,7 +186,7 @@ class TcpTransport final {
                 self->writes_.pop_front();
                 self->writing_ = false;
                 if (handler) {
-                    handler(!error);
+                    handler(error ? WriteResult::Failed : WriteResult::Sent);
                 }
                 if (self->closed_) {
                     return;
@@ -210,7 +215,7 @@ class TcpTransport final {
             // Asio 仍借用首项缓冲区，其迟到回调只检查 closed_。
             for (auto& pending : writes_) {
                 if (auto handler = std::move(pending.handler)) {
-                    handler(false);
+                    handler(WriteResult::Failed);
                 }
             }
             while (writes_.size() > (writing_ ? 1U : 0U)) {

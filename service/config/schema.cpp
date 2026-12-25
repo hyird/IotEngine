@@ -32,6 +32,8 @@
 #include "service/config/migrations/0011_vpn_config_intent.h"
 #include "service/config/migrations/0012_edge_task_delivery.h"
 #include "service/config/migrations/0013_command_order.h"
+#include "service/config/migrations/0014_local_edge_tasks.h"
+#include "service/config/migrations/0015_io_ownership.h"
 
 namespace service::config {
 
@@ -80,7 +82,9 @@ const std::vector<ruvia::db_migration> kSchemaMigrations{
     ruvia::db_migration({ .id_ = "0010_policy_recovery", .sql_ = std::string(migrations::kPolicyRecovery) }),
     ruvia::db_migration({ .id_ = "0011_vpn_config_intent", .sql_ = std::string(migrations::kVpnConfigIntent) }),
     ruvia::db_migration({ .id_ = "0012_edge_task_delivery", .sql_ = std::string(migrations::kEdgeTaskDelivery) }),
-    ruvia::db_migration({ .id_ = "0013_command_order", .sql_ = std::string(migrations::kCommandOrder) })
+    ruvia::db_migration({ .id_ = "0013_command_order", .sql_ = std::string(migrations::kCommandOrder) }),
+    ruvia::db_migration({ .id_ = "0014_local_edge_tasks", .sql_ = std::string(migrations::kLocalEdgeTasks) }),
+    ruvia::db_migration({ .id_ = "0015_io_ownership", .sql_ = std::string(migrations::kIoOwnership) })
 };
 
 } // namespace service::config

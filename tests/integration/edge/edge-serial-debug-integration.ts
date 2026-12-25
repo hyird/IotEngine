@@ -395,6 +395,14 @@ try {
     );
     const queue = `iot:edge:serial:input:${node}`;
     await redis.send('RPUSH', [queue, ...Array(64).fill('invalid-envelope')]);
+    await rejected(
+        channel.request('edge.serial.command', {
+            id: node,
+            sessionId: explicit.id,
+            command: { action: 'write', requestId: 2, hex: 'FF' },
+        }),
+        17028
+    );
     await Promise.all([
         channel.request('edge.serial.close', { id: node, sessionId: explicit.id }),
         channel.request('edge.serial.close', { id: node, sessionId: explicit.id }),
@@ -452,6 +460,23 @@ try {
     await until(async () => closed(logoutSession.id), 'logout left the serial resource open');
     token = await issueAccessToken(db, admin, { sessionId: crypto.randomUUID() });
     channel.reset();
+    const offline = await channel.request<{ id: string }>('edge.serial.open', {
+        id: node,
+        path: '/dev/ttyS1',
+    });
+    const offlineSession = { id: node, sessionId: offline.id };
+    let subscribed = false;
+    let offlineFailure: Error | undefined;
+    release = channel.subscribe('edge.serial.events.subscribe', offlineSession, {
+        next: () => {
+            subscribed = true;
+        },
+        error: (error) => {
+            offlineFailure = error;
+        },
+    });
+    await until(async () => subscribed, 'serial subscription did not receive its first snapshot');
+    const accepted = connections;
     socket.send(envelope(26, Buffer.alloc(0)));
     await until(
         async () =>
@@ -461,6 +486,30 @@ try {
         'legacy capability not reset'
     );
     await rejected(channel.request('edge.serial.open', { id: node, path: '/dev/ttyS1' }), 17004);
+    assert.equal(offlineFailure, undefined, 'an unchanged lease retired the serial subscription');
+    socket.close();
+    await until(
+        async () =>
+            offlineFailure instanceof DebugOperationError &&
+            offlineFailure.code === 17019 &&
+            !(await redis.send('EXISTS', [
+                `iot:edge:serial:session:${node}:${offline.id}`,
+                `iot:edge:serial:browser:${offline.id}`,
+                `iot:edge:serial:sequence:${offline.id}`,
+            ])),
+        'node disconnect did not interrupt the idle serial subscription and release its binding'
+    );
+    release();
+    release = undefined;
+    await rejected(
+        channel.request('edge.serial.command', {
+            ...offlineSession,
+            command: { action: 'write', requestId: 2, hex: 'FF' },
+        }),
+        17028
+    );
+    await channel.request('edge.serial.close', offlineSession);
+    assert.equal(connections, accepted, 'node disconnect closed the browser debug socket');
     const removed = await fetch(apiBase + '/edge/v1/serial?ticket=' + crypto.randomUUID());
     assert.equal(removed.status, 404, 'independent serial WebSocket route remains');
     console.log(

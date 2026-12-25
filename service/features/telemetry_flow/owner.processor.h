@@ -120,7 +120,7 @@ class Owner final {
         std::vector<Delivery> samples;
         bool expired{};
         bool evaluated{};
-        std::optional<std::int64_t> offlineAt;
+        std::optional<std::int64_t> next;
     };
 
     using Batch = std::vector<Work>;
@@ -135,10 +135,22 @@ class Owner final {
     using DeviceIds = std::set<std::string, std::less<>>;
     struct Effects;
 
+    struct FailedDeadlines {
+        std::optional<std::int64_t> window;
+        alert::DeferredRules rules;
+    };
+
+    std::map<std::string, FailedDeadlines, std::less<>> failed_;
+    const FailedDeadlines* deferredDeadlines(Work& work, std::int64_t now);
+    void retryDeadline(Work& work, const Effects& effects, std::string_view reason);
+
     ruvia::task<Batch> collect(infra::WakeLatch& wake, ruvia::stop_token stop);
     // 停机且数据库不可用时返回 false，剩余样本一律拒绝。
     ruvia::task<bool> process(ruvia::web_worker_context& context, Batch batch, ruvia::stop_token stop);
-    ruvia::task<void> commit(ruvia::db_executor database, Batch& batch, Effects& effects, bool checkHistory);
+    enum class HistoryCheck { None,
+                              Uncertain,
+                              Conflict };
+    ruvia::task<void> commit(ruvia::db_executor database, Batch& batch, Effects& effects, HistoryCheck check);
     void committed(ruvia::web_worker_context& context, Batch& batch, Effects& effects);
     void reload();
     ruvia::task<void> prepare(ruvia::db_executor database, LayoutCache& layouts, Batch& batch);
@@ -146,7 +158,7 @@ class Owner final {
     ruvia::task<DeviceIds> expiring(ruvia::db_executor database, const Batch& batch, std::int64_t now);
 
     void apply(Work& work, DeviceState& state, bool configured, std::int64_t now, Effects& effects);
-    bool observe(Work& work, DeviceState& state, message::ParsedDeviceMessage& sample, Effects& effects);
+    bool observe(Work& work, DeviceState& state, message::ParsedDeviceMessage& sample, std::int64_t now, Effects& effects, const alert::DeferredRules* deferred = nullptr);
     void announce(ruvia::web_worker_context& context, Effects& effects);
     void reportBacklog() const;
     void discard(const Batch& batch);
@@ -166,7 +178,6 @@ class Owner final {
     derived::Deadlines deadlines_;
     alert::AlertEngine alerts_;
     sync::SynchronizationProcessor sync_;
-    infra::WakeLatch* reaction_{};
 };
 
 } // namespace service::telemetry

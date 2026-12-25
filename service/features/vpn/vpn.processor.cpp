@@ -1,5 +1,6 @@
 #include "service/features/vpn/vpn.processor.h"
 
+#include <algorithm>
 #include <chrono>
 #include <exception>
 #include <memory>
@@ -38,6 +39,19 @@ void VpnHubProcessor::request() {
     changes_.request();
 }
 
+void VpnHubProcessor::trackReservation(Clock::time_point expiry) {
+    {
+        const std::lock_guard lock(mutex_);
+        const auto previous = deadlines_.next();
+        deadlines_.reservationAt = std::min(deadlines_.reservationAt, expiry);
+        if (active_ || pending_ || previous <= expiry) {
+            return;
+        }
+    }
+    // 唤醒仅为前移本地截止，不把预留当成已激活的配置。
+    changes_.request();
+}
+
 ruvia::task<void> VpnHubProcessor::maintain(ruvia::web_worker_context& context, ruvia::stop_token stop) {
     infra::WorkSignal::Waiter changes(changes_, context.worker());
     std::optional<Clock::time_point> deadline;
@@ -54,24 +68,26 @@ ruvia::task<void> VpnHubProcessor::maintain(ruvia::web_worker_context& context, 
             LOG_WARN << "VPN reconciliation failed: " << error.what();
         }
         const std::lock_guard lock(mutex_);
-        deadline = deadline_;
+        const auto next = deadlines_.next();
+        deadline = next == Clock::time_point::max() ? std::nullopt : std::optional{ next };
     }
 }
 
-ruvia::task<bool> VpnHubProcessor::claim(const ruvia::worker_ref& worker, ruvia::stop_source& completion, bool background, ruvia::stop_token stop) {
+ruvia::task<bool> VpnHubProcessor::claim(const ruvia::worker_ref& worker, Claim& turn, bool background, ruvia::stop_token stop) {
     const auto until = Clock::now() + std::chrono::seconds(10);
     while (!stop.stop_requested()) {
         ruvia::stop_token released;
         {
             const std::lock_guard lock(mutex_);
             // RPC 也会更新下一截止。只有真实变更或到期才需要再次读取业务状态。
-            if (background && !pending_ && (!deadline_ || *deadline_ > Clock::now())) {
+            if (background && !pending_ && deadlines_.next() > Clock::now()) {
                 co_return false;
             }
             if (!active_) {
-                active_ = &completion;
+                active_ = &turn.completion;
+                turn.refresh = !background || pending_;
                 pending_ = false;
-                deadline_.reset();
+                turn.deadlines = std::exchange(deadlines_, {});
                 co_return true;
             }
             released = active_->token();
@@ -94,10 +110,10 @@ ruvia::task<void> VpnHubProcessor::syncEdgeRoutes(ruvia::context& context, const
     if (stop.stop_requested()) {
         service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN background operation cancelled", 503);
     }
-    if (!ruvia::uuid::try_parse(request.get<"peerId">().view()) ||
-        !ruvia::uuid::try_parse(request.get<"networkId">().view()) ||
-        !ruvia::uuid::try_parse(request.get<"edgeNodeId">().view()) ||
-        !ruvia::uuid::try_parse(request.get<"actorId">().view())) {
+    if (!ruvia::uuid::try_parse(request.peerId) ||
+        !ruvia::uuid::try_parse(request.networkId) ||
+        !ruvia::uuid::try_parse(request.edgeNodeId) ||
+        !ruvia::uuid::try_parse(request.actorId)) {
         service::common::fail(10002, "VPN 路由同步请求无效", 400);
     }
     co_await routes::syncEdgeRoutes(context, request);
@@ -172,54 +188,59 @@ ruvia::task<void> VpnHubProcessor::activateEdge(ruvia::web_worker_context& conte
 
 template <typename Context>
 ruvia::task<wireguard::RuntimeStatus> VpnHubProcessor::reconcile(Context& context, ruvia::stop_token stop, edge_config::Delivery delivery, bool background) {
-    ruvia::stop_source completion;
-    if (!co_await claim(context.worker(), completion, background, stop)) {
+    Claim turn;
+    if (!co_await claim(context.worker(), turn, background, stop)) {
         co_return wireguard::RuntimeStatus{};
     }
 
     wireguard::RuntimeStatus result;
-    std::optional<Clock::time_point> nextExpiry;
     std::exception_ptr failure;
     try {
-        // 读取快照前先占用网络命名空间，避免旧快照覆盖新状态；不占用数据库连接。
-        const wireguard::KernelReservation reservation;
-        std::optional<wireguard::HubConfig> config;
-        if (hubEnabled_) {
-            config = co_await VpnHubKeyStore::loadOrInitialize(context, fallback_);
-        }
-        if (config) {
-            const auto handshakes = (co_await ruvia::run_blocking_joined(
-                                         context.worker(),
-                                         [hubConfig = *config]() {
-                                             return wireguard::controller().peerHandshakes(hubConfig);
-                                         },
-                                         { .stop_token_ = stop }
-                                     ))
-                                        .take_value();
-            if (handshakes) {
-                co_await peers::updatePeerHandshakes(context, *handshakes);
+        if (turn.refresh || co_await peers::needsReconciliation(context, turn.deadlines)) {
+            // 读取快照前先占用网络命名空间，避免旧快照覆盖新状态；不占用数据库连接。
+            const wireguard::KernelReservation reservation;
+            std::optional<wireguard::HubConfig> config;
+            if (hubEnabled_) {
+                config = co_await VpnHubKeyStore::loadOrInitialize(context, fallback_);
             }
+            if (config) {
+                const auto handshakes = (co_await ruvia::run_blocking_joined(
+                                             context.worker(),
+                                             [hubConfig = *config]() {
+                                                 return wireguard::controller().peerHandshakes(hubConfig);
+                                             },
+                                             { .stop_token_ = stop }
+                                         ))
+                                            .take_value();
+                if (handshakes) {
+                    co_await peers::updatePeerHandshakes(context, *handshakes);
+                }
+            }
+            auto demand = co_await peers::reclaimUnusedPeers(context);
+            turn.deadlines = std::move(demand.deadlines);
+            result = co_await peers::applyHub(context, config, fallback_, hubEnabled_, stop);
+            co_await edge_config::synchronizeEdgeDemand(context, demand, delivery);
         }
-        const auto demand = co_await peers::reclaimUnusedPeers(context);
-        nextExpiry = demand.nextExpiry;
-        result = co_await peers::applyHub(context, config, fallback_, hubEnabled_, stop);
-        co_await edge_config::synchronizeEdgeDemand(context, demand, delivery);
     } catch (...) {
         failure = std::current_exception();
     }
 
     if (failure || (result.supported && !result.configured && result.code != "hub_config_missing")) {
-        const auto retry = Clock::now() + std::chrono::seconds(5);
-        if (!nextExpiry || *nextExpiry < Clock::now() || retry < *nextExpiry) {
-            nextExpiry = retry;
+        const auto now = Clock::now();
+        if (turn.deadlines.next() <= now || failure) {
+            // 复核失败可能已取走部分租约。退避后从持久状态恢复，不循环消费过期截止。
+            turn.deadlines = {};
         }
+        turn.deadlines.reconcileAt = std::min(turn.deadlines.reconcileAt, now + std::chrono::seconds(5));
     }
     {
         const std::lock_guard lock(mutex_);
         active_ = nullptr;
-        deadline_ = nextExpiry;
+        // 读取快照期间另一 Worker 可能刚刚提交了更早到期的预留。
+        turn.deadlines.reservationAt = std::min(turn.deadlines.reservationAt, deadlines_.reservationAt);
+        deadlines_ = std::move(turn.deadlines);
     }
-    completion.request_stop();
+    turn.completion.request_stop();
     if (!background) {
         changes_.request();
     }
@@ -247,6 +268,9 @@ VpnHubProcessor& requireVpnHub(Context& context) {
 
 common::VpnControlPort controlPort() {
     return common::VpnControlPort{
+        .trackReservation = [](ruvia::context& c, auto expiry) {
+            requireVpnHub(c).trackReservation(expiry);
+        },
         .syncEdgeRoutes = [](ruvia::context& c, const message::vpn::EdgeRouteSync& req) {
             return requireVpnHub(c).syncEdgeRoutes(c, req, c.stop_token());
         },

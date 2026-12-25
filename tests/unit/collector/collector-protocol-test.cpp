@@ -46,6 +46,7 @@
 #include "service/common/worker/identity.h"
 #include "service/features/collector/collector.processor.h"
 #include "service/features/collector/collector.protocol.h"
+#include "service/features/collector/collector.runtime.h"
 #include "service/features/collector/command/inbox.h"
 #include "service/features/collector/connection/connection_registry.h"
 #include "service/features/collector/connection/route_registry.h"
@@ -1338,6 +1339,44 @@ void testSl651CommunicationModes() {
         require(has(actions, collector::ProtocolActionKind::Send) && !has(actions, collector::ProtocolActionKind::ScheduleDeadline), "committed ETB rearmed a deadline despite an already received final response");
         actions = engine.disconnected("modes", "publication_rejected");
         require(first(actions, collector::ProtocolActionKind::FailCommand).commandId == "pipelined" && engine.parsedPublished("modes", later.publicationToken).empty(), "rejected SL651 response survived disconnect");
+
+        std::uint64_t epoch = 2;
+        const auto reconnect = [&] {
+            (void)engine.connected({ .connectionId = "modes", .linkId = "modes", .sessionEpoch = ++epoch });
+            packet.payload = slFrame(0x32);
+            (void)engine.consume(packet);
+        };
+        // 0x4F 是水量定值控制，不是事件查询；扩展码不能推定为只读。
+        for (const auto code : { 0x4C, 0x4F, 0xE2 }) {
+            reconnect();
+            request[10] = static_cast<std::uint8_t>(code);
+            request = refreshCrc(request, 5);
+            actions = execute("refused");
+            const auto refused = first(actions, collector::ProtocolActionKind::ScheduleDeadline).deadlineToken;
+            actions = engine.cancelSend("modes", "refused");
+            require(first(actions, collector::ProtocolActionKind::CancelDeadline).deadlineToken == refused && !has(actions, collector::ProtocolActionKind::Close) && engine.deadline("modes", refused).empty(), "unsent SL651 request retained a retry or closed the station");
+            actions = execute("control");
+            require(first(actions, collector::ProtocolActionKind::Send).bytes == request, "a refused send blocked a later SL651 command");
+            const auto control = first(actions, collector::ProtocolActionKind::ScheduleDeadline).deadlineToken;
+            actions = engine.deadline("modes", control);
+            const auto& failed = first(actions, collector::ProtocolActionKind::FailCommand);
+            require(failed.commandId == "control" && service::command::ResultProjector::collectorState(false, failed.reason) == "UNKNOWN" && !has(actions, collector::ProtocolActionKind::Send) && !has(actions, collector::ProtocolActionKind::ScheduleDeadline), "SL651 replayed or rejected a possibly executed command");
+            require(first(execute("later"), collector::ProtocolActionKind::FailCommand).reason == "sl651_reconnect_required", "an ambiguous station accepted a second control");
+            packet.payload = slFrame(request[10]);
+            actions = engine.consume(packet);
+            const auto late = first(actions, collector::ProtocolActionKind::PublishParsed).publicationToken;
+            require(!has(engine.parsedPublished("modes", late), collector::ProtocolActionKind::CompleteCommand), "late response completed a different control");
+            (void)engine.disconnected("modes", "remote_closed");
+        }
+        reconnect();
+        actions = execute("multipart-control");
+        require(has(actions, collector::ProtocolActionKind::Send), "reconnect did not clear ambiguous SL651 station");
+        packet.payload = refreshCrc(slFrame(request[10]), 0x17);
+        actions = engine.consume(packet);
+        actions = engine.parsedPublished("modes", first(actions, collector::ProtocolActionKind::PublishParsed).publicationToken);
+        const auto controlAck = first(actions, collector::ProtocolActionKind::Send).bytes;
+        actions = engine.deadline("modes", first(actions, collector::ProtocolActionKind::ScheduleDeadline).deadlineToken);
+        require(controlAck[controlAck.size() - 3] == 6 && first(actions, collector::ProtocolActionKind::Send).bytes == controlAck, "ETB timeout retransmitted control instead of its ACK");
     }
     collector::ElementDefinition numeric{ .name = "signed", .encoding = "BCD", .length = 3, .digits = 2 };
     collector::command::validateValue(numeric, "-12.34");
@@ -1998,20 +2037,38 @@ void testS7() {
     require(first(actions, collector::ProtocolActionKind::Send).bytes == expectedCotp, "S7 BOOL write did not open a fresh PLC session");
     actions = finishHandshake();
     const auto prepareRead = first(actions, collector::ProtocolActionKind::Send).bytes;
+    require(first(actions, collector::ProtocolActionKind::Send).commandStep == collector::CommandStep::Prepare, "S7 BOOL pre-read consumed write admission");
     require(prepareRead[17] == 0x04 && prepareRead[22] == 0x02 && s7Reference(prepareRead) == 1, "S7 BOOL write did not read the containing byte first");
     packet.payload = s7ReadResponseForRequest(prepareRead);
     actions = engine.consume(packet);
     const auto boolWrite = first(actions, collector::ProtocolActionKind::Send).bytes;
+    require(first(actions, collector::ProtocolActionKind::Send).commandStep == collector::CommandStep::Request, "S7 BOOL write bypassed the absolute dispatch deadline");
     require(boolWrite[17] == 0x05 && boolWrite[22] == 0x02 && boolWrite.back() == 0x16 && s7Reference(boolWrite) == 2, "S7 BOOL write did not preserve adjacent bits during read-modify-write");
     packet.payload = s7WriteResponse(2);
     actions = engine.consume(packet);
     const auto boolReadback = first(actions, collector::ProtocolActionKind::Send).bytes;
+    require(first(actions, collector::ProtocolActionKind::Send).commandStep == collector::CommandStep::Continuation, "S7 readback was treated as another physical write");
     require(boolReadback[17] == 0x04 && boolReadback[22] == 0x02 && s7Reference(boolReadback) == 3, "S7 BOOL write did not start same-session byte readback");
     packet.payload = s7ReadResponseForRequest(boolReadback);
     packet.payload.back() = 0x16;
     actions = engine.consume(packet);
     require(has(actions, collector::ProtocolActionKind::CompleteCommand), "S7 BOOL write did not complete after bit-level readback verification");
     rescheduledPoll(actions);
+
+    const auto prepare = [&] {
+        (void)engine.execute("s7-connection", { .id = "s7-prepare", .deviceId = "s7-device", .deviceCode = "S7-1", .kind = "command", .elements = { { .elementId = "output-bit", .value = "1" } } });
+        return finishHandshake();
+    };
+    actions = prepare();
+    actions = engine.deadline("s7-connection", first(actions, collector::ProtocolActionKind::ScheduleDeadline).deadlineToken);
+    const auto& noWrite = first(actions, collector::ProtocolActionKind::FailCommand);
+    require(service::command::ResultProjector::collectorState(false, noWrite.reason) == "REJECTED" && first(actions, collector::ProtocolActionKind::Send).bytes == expectedDisconnect, "S7 pre-read timeout suggested a possible physical write");
+    actions = prepare();
+    packet.payload = s7ReadResponseForRequest(first(actions, collector::ProtocolActionKind::Send).bytes);
+    actions = engine.consume(packet);
+    const auto refusedToken = first(actions, collector::ProtocolActionKind::ScheduleDeadline).deadlineToken;
+    actions = engine.cancelSend("s7-connection", "s7-prepare");
+    require(first(actions, collector::ProtocolActionKind::CancelDeadline).deadlineToken == refusedToken && first(actions, collector::ProtocolActionKind::Send).bytes == expectedDisconnect && !has(actions, collector::ProtocolActionKind::Close) && engine.deadline("s7-connection", refusedToken).empty(), "S7 refused write triggered verification or closed the gateway");
 
     actions = engine.execute("s7-connection", { .id = "s7-write-lost-ack", .deviceId = "s7-device", .deviceCode = "S7-1", .kind = "write", .payload = s7WriteRequest(77), .readbackPayload = s7ReadRequest(78), .expectedReadbackData = { 0x12, 0x34 } });
     require(first(actions, collector::ProtocolActionKind::Send).bytes == expectedCotp, "S7 lost-ACK write did not open a fresh PLC session");
@@ -2409,9 +2466,16 @@ class SessionFixture final {
         co_await batch.join();
     }
 
-    ruvia::task<void> waitForResult() {
+    ruvia::task<std::vector<service::message::CommandResult>> waitForResults() {
         auto wakeResult = commands_.local(0).receipts.listen(worker_);
-        (void)co_await wakeResult->wait({ .timeout_ = std::chrono::seconds(2) });
+        const auto deadline = ruvia::deadline_after(std::chrono::seconds(2));
+        // 前一个回执可在订阅前已取走；通知只提示重新检查队列。
+        auto completed = results();
+        while (completed.empty() && std::chrono::steady_clock::now() < deadline) {
+            (void)co_await wakeResult->wait({ .timeout_ = ruvia::operation_timeout(deadline) });
+            completed = results();
+        }
+        co_return completed;
     }
 
     std::vector<service::message::CommandResult> results() {
@@ -2519,8 +2583,7 @@ ruvia::task<void> verifyPollAdvance(const ruvia::redis_executor& redis, ruvia::e
         co_await ready.wait();
     }
     co_await fixture.waitForSamples(2);
-    co_await fixture.waitForResult();
-    const auto rejected = fixture.results();
+    const auto rejected = co_await fixture.waitForResults();
     const auto samples = fixture.buffer.take(10);
     fixture.buffer.release();
     fixture.scheduler.cancel(timeout);
@@ -2537,6 +2600,37 @@ ruvia::task<void> verifyPollAdvance(const ruvia::redis_executor& redis, ruvia::e
     // 未开启调试的链路不产生调试消息。
     (void)co_await redis.publish(debugChannel, "barrier");
     co_await expectPubSub(events, debugChannel, "barrier");
+
+    service::common::UuidV7State uuid;
+    collector::LinkDefinition debugLink;
+    debugLink.id = service::infra::nextUuidV7(uuid);
+    debugLink.debugEnabled = true;
+    collector::DeviceDefinition debugDevice;
+    debugDevice.id = service::infra::nextUuidV7(uuid);
+    debugDevice.debugEnabled = true;
+    collector::ProtocolAction finish;
+    finish.kind = collector::ProtocolActionKind::FinishAcquisition;
+    finish.reason = "success";
+    finish.acquisitionId = service::infra::nextUuidV7(uuid);
+    co_await collector::CollectorPacketProcessor::completeAcquisition(redis, kChannels, finish);
+    const std::array<std::uint8_t, 1> payload{ 1 };
+    co_await collector::CollectorPacketProcessor::recordDebugPacket(redis, kChannels, uuid, debugLink, &debugDevice, "RX", "", payload, 1000, true, {}, {}, {}, nullptr, {}, finish.acquisitionId);
+    co_await collector::CollectorPacketProcessor::completeAcquisition(redis, kChannels, finish);
+    finish.reason = "failed";
+    co_await collector::CollectorPacketProcessor::completeAcquisition(redis, kChannels, finish);
+    (void)co_await redis.publish(debugChannel, "finished");
+    co_await expectPubSub(events, debugChannel, debugDevice.id);
+    co_await expectPubSub(events, debugChannel, debugDevice.id);
+    co_await expectPubSub(events, debugChannel, "finished");
+
+    finish.acquisitionId = service::infra::nextUuidV7(uuid);
+    co_await collector::CollectorPacketProcessor::recordDebugPacket(redis, kChannels, uuid, debugLink, &debugDevice, "RX", "", payload, 2000, false, {}, {}, {}, nullptr, {}, finish.acquisitionId);
+    co_await collector::CollectorPacketProcessor::completeAcquisition(redis, kChannels, finish);
+    (void)co_await redis.publish(debugChannel, "both-finished");
+    const auto both = debugLink.id + "," + debugDevice.id;
+    co_await expectPubSub(events, debugChannel, both);
+    co_await expectPubSub(events, debugChannel, both);
+    co_await expectPubSub(events, debugChannel, "both-finished");
 }
 
 // SL651 上报提交后才确认：等待期间继续接收，确认按到达顺序，拒绝时不确认并断开。
@@ -2627,8 +2721,8 @@ ruvia::task<void> verifyCommitAcknowledgement(const ruvia::redis_executor& redis
     require(rejectedSamples == 1 && closeReason == "publication_rejected", "a rejected report did not close its connection for retransmission");
 }
 
-// 通过真实的订阅和上报建立路由，再使本连接失去日志所有权。写检查点失败不得中断 dispatch 批次。
-ruvia::task<void> verifyCheckpointFailure(const ruvia::redis_executor& redis, ruvia::event_loop_ref loop) {
+// 真实订阅、上报和 QoS2 日志，分别覆盖确认后 EOF 和发送前丢失日志所有权。
+ruvia::task<void> verifyMqttCheckpoint(const ruvia::redis_executor& redis, ruvia::event_loop_ref loop, bool confirm) {
     using namespace std::chrono_literals;
     auto& io = ruvia::asio_context(loop);
     asio::ip::tcp::acceptor server(io, { asio::ip::address_v4::loopback(), 0 });
@@ -2687,14 +2781,47 @@ ruvia::task<void> verifyCheckpointFailure(const ruvia::redis_executor& redis, ru
         const auto& device = snapshot->devices.front();
         const collector::mqtt::Session identity(snapshot->links.front(), samples.front().sample.connectionId, device.targetId, snapshot, { &device });
         const auto key = collector::mqtt::sessionKey(identity.identity().brokerIdentity);
-        (void)co_await redisCommand(redis, { "HSET", key, "connection", "another-connection" });
-        co_await fixture.dispatch(device);
-        const auto results = fixture.results();
-        require(fixture.closeReason == "mqtt_checkpoint_failed" && results.size() == 1 && !results.front().success && service::command::ResultProjector::collectorState(false, results.front().reason) == "UNKNOWN", "failed MQTT checkpoint did not close and settle just the affected command as uncertain");
+        // 发送动作已生成并正在提交 QoS2 发送日志；此时切换配置，迫使最后一跳拒发。
+        const auto worker = loop.worker();
+        ruvia::task_group pending(worker);
+        pending.spawn(fixture.dispatch(device));
+        auto changed = *snapshot;
+        changed.devices.front().elements.front().writable = false;
+        fixture.snapshots.publish(std::move(changed));
+        co_await pending.join();
+        const auto refused = fixture.results();
+        require(refused.size() == 1 && !refused.front().success && refused.front().reason == "stale_session_epoch" && fixture.closeReason.empty(), "refused MQTT command disconnected its broker or lost its rejection");
+        const auto fields = co_await redisCommand(redis, { "HKEYS", key });
+        require(fields.is_array() && std::ranges::none_of(fields.array(), [](const auto& field) {
+                    const std::string_view name = field.string();
+                    return name.size() > 1 && name.front() == 's' && name.find_first_not_of("0123456789", 1) == std::string_view::npos;
+                }),
+                "unsent MQTT command would recover a spurious PUBREL");
+        fixture.snapshots.publish(*snapshot);
+        if (confirm) {
+            co_await fixture.dispatch(device);
+            const auto publish = co_await readFrame(0x34);
+            const auto offset = 2U + (static_cast<unsigned>(publish[0]) << 8U) + publish[1];
+            require(offset + 2 <= publish.size(), "missing MQTT command packet ID");
+            std::array<std::uint8_t, 4> reply{ 0x50, 2, publish[offset], publish[offset + 1] };
+            asio::write(peer, asio::buffer(reply));
+            const auto release = co_await readFrame(0x62);
+            require(release.size() == 2 && release[0] == reply[2] && release[1] == reply[3], "PUBREL completed the wrong control");
+            reply[0] = 0x70;
+            asio::write(peer, asio::buffer(reply));
+            peer.shutdown(asio::ip::tcp::socket::shutdown_send);
+            const auto result = co_await fixture.waitForResults();
+            require(result.size() == 1 && result.front().success && result.front().reason == "mqtt_broker_acknowledged", "EOF while clearing the PUBCOMP checkpoint lost a terminal success");
+        } else {
+            (void)co_await redisCommand(redis, { "HSET", key, "connection", "another-connection" });
+            co_await fixture.dispatch(device);
+            const auto results = fixture.results();
+            require(fixture.closeReason == "mqtt_checkpoint_failed" && results.size() == 1 && !results.front().success && service::command::ResultProjector::collectorState(false, results.front().reason) == "UNKNOWN", "failed MQTT checkpoint did not close and settle just the affected command as uncertain");
+        }
         std::array<std::uint8_t, 1> unexpected{};
         asio::async_read(peer, asio::buffer(unexpected), completed);
         co_await ready.wait();
-        require(ioError == asio::error::eof, "MQTT command reached the broker without a checkpoint");
+        require(ioError == asio::error::eof, "MQTT sent a command after EOF or without a checkpoint");
     } catch (...) {
         failure = std::current_exception();
     }
@@ -2703,13 +2830,136 @@ ruvia::task<void> verifyCheckpointFailure(const ruvia::redis_executor& redis, ru
     if (failure) {
         std::rethrow_exception(failure);
     }
-    require(fixture.results().empty(), "disconnect settled a failed MQTT command twice");
+    require(fixture.results().empty(), "disconnect settled an MQTT command twice");
+}
+
+// 一个连接卡在设备写入权交接上。另一连接的后续批次、配置和停止均不能等待它。
+ruvia::task<void> verifyWorkerProgress(const ruvia::redis_executor& redis, ruvia::event_loop_ref loop) {
+    using namespace std::chrono_literals;
+    const auto worker = loop.worker();
+    auto& io = ruvia::asio_context(loop);
+    asio::ip::tcp::acceptor slow(io, { asio::ip::address_v4::loopback(), 0 });
+    asio::ip::tcp::acceptor fast(io, { asio::ip::address_v4::loopback(), 0 });
+    asio::ip::tcp::socket slowPeer(io), fastPeer(io);
+    auto source = clientReconcileSnapshot();
+    auto& link = source.links.front();
+    link.targets[0].port = slow.local_endpoint().port();
+    link.targets[1].port = fast.local_endpoint().port();
+    for (auto& device : source.devices) {
+        device.readInterval = 60;
+        device.elements.push_back({ .id = "point", .dataType = "UINT16", .registerType = "HOLDING_REGISTER", .quantity = 1, .writable = true });
+    }
+    collector::SnapshotStore snapshots(1);
+    snapshots.publish(std::move(source));
+    const auto current = snapshots.current();
+    auto owners = std::make_shared<service::telemetry::WriteDirectory>();
+    service::infra::WakeLatch retired(worker), wake(worker);
+    service::telemetry::Buffer previous, active;
+    previous.open(retired, owners);
+    active.open(wake, owners);
+    require(previous.claim("device-a"), "failed to set up prior device owner");
+    service::common::UuidV7State uuid;
+    const service::common::WorkerIdentity identity{ "instance", 0, 1, kChannels };
+    collector::Commands commands(1);
+    collector::Directory directory(1);
+    collector::CollectorWorker runtime(loop, uuid, redis, identity, directory, commands, snapshots, active);
+    runtime.initialize();
+    ruvia::task_group running(worker);
+    running.spawn(runtime.run(running.token()));
+    collector::DeadlineScheduler deadlines(loop);
+    const auto timeout = deadlines.scheduleAfter(3s, [&] {
+        std::error_code ignored;
+        slow.close(ignored);
+        fast.close(ignored);
+        slowPeer.close(ignored);
+        fastPeer.close(ignored);
+    });
+    std::exception_ptr failure;
+    try {
+        const auto readPoll = [&](auto& listener, auto& peer) -> ruvia::task<void> {
+            ruvia::worker_signal ready(worker);
+            std::error_code ioError;
+            const auto done = [&](std::error_code error, std::size_t = 0) {
+                ioError = error;
+                ready.notify();
+            };
+            listener.async_accept(peer, done);
+            co_await ready.wait();
+            require(!ioError, "Modbus client did not connect");
+            std::array<std::uint8_t, 12> request{};
+            asio::async_read(peer, asio::buffer(request), done);
+            co_await ready.wait();
+            require(!ioError, "Modbus client did not poll");
+            const auto response = modbusReadResponseForRequest(request, true);
+            asio::write(peer, asio::buffer(response));
+        };
+        co_await readPoll(slow, slowPeer);
+        require(co_await retired.wait({ .timeout_ = 1s }) == ruvia::wait_status::value, "slow connection did not enter handoff");
+        co_await readPoll(fast, fastPeer);
+        require(co_await wake.wait({ .timeout_ = 1s }) == ruvia::wait_status::value, "slow handoff blocked fast polling");
+
+        const auto issue = [&](const collector::DeviceDefinition& device) {
+            const auto route = directory.port().route(device.id);
+            require(route.has_value(), "active command route missing");
+            service::message::ProtocolTask task{
+                .messageId = service::infra::nextUuidV7(uuid),
+                .protocol = device.protocol,
+                .kind = "command",
+                .linkId = device.linkId,
+                .deviceId = device.id,
+                .deviceCode = device.code,
+                .connectionId = route->connectionId,
+                .executionVersion = collector::executionVersion(device),
+                .elements = { { "point", "1" } },
+                .createdAtMs = service::message::utcNowMilliseconds() - service::message::kCommandLifetimeMs,
+                .sessionEpoch = route->sessionEpoch
+            };
+            require(commands.enqueue(0, true, std::move(task), 32).empty(), "command inbox refused progress probe");
+        };
+        auto results = commands.local(0).receipts.listen(worker);
+        issue(current->devices[0]);
+        for (int i = 0; i < 20; ++i) {
+            issue(current->devices[1]);
+        }
+        std::size_t finished = 0;
+        while (finished < 20) {
+            require(co_await results->wait({ .timeout_ = 1s }) == ruvia::wait_status::value, "one slow connection held the dispatch window");
+            auto batch = commands.local(0).takeResults(std::chrono::steady_clock::now());
+            commands.settled(batch);
+            for (const auto& receipt : batch) {
+                require(receipt.deviceId == "device-b" && receipt.reason == "dispatch_deadline_expired", "command overtook its own ingress or used a stale route");
+                ++finished;
+            }
+        }
+        auto changed = *current;
+        ++changed.devices[0].elements.front().address;
+        ++changed.devices[1].elements.front().address;
+        const auto before = directory.port().route("device-b")->sessionEpoch;
+        snapshots.publish(std::move(changed));
+        const auto after = directory.port().route("device-b");
+        require(after && after->sessionEpoch > before, "slow connection blocked another connection's configuration refresh");
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    deadlines.cancel(timeout);
+    deadlines.stop();
+    running.request_stop();
+    co_await running.join();
+    co_await runtime.shutdown();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+    auto drained = commands.local(0).takeResults(std::chrono::steady_clock::now());
+    commands.settled(drained);
+    require(drained.size() == 1 && drained.front().deviceId == "device-a" && !drained.front().success, "shutdown did not release a command waiting behind device handoff");
 }
 
 void testCollectorRuntime() {
     runRedisTest([](const ruvia::redis_executor& redis, ruvia::event_loop_ref loop) -> ruvia::task<void> {
         co_await verifyConnectionLanes(loop);
-        co_await verifyCheckpointFailure(redis, loop);
+        co_await verifyWorkerProgress(redis, loop);
+        co_await verifyMqttCheckpoint(redis, loop, true);
+        co_await verifyMqttCheckpoint(redis, loop, false);
         co_await verifyPollAdvance(redis, loop);
         co_await verifyCommitAcknowledgement(redis, loop);
         const auto worker = loop.worker();
@@ -2962,7 +3212,7 @@ void testRuntimeClientAssignment() {
     collector::TcpTargetClaims claims(4);
     std::array<std::optional<collector::TcpTransport>, 4> workers;
     for (const auto i : { 2U, 3U, 0U, 1U }) {
-        const auto local = store.subscribe(i, {}, {});
+        const auto local = store.subscribe(i, {}, {}, {});
         require(local == reduced && local->findDevice("passive"), "passive device not available on accepting Worker");
         auto& tcp = workers[i].emplace(uuid, fixture.io, fixture.scheduler.borrowTcpDeadlines(), i, claims, collector::TcpTransport::ConnectedHandler{}, collector::TcpTransport::PacketHandler{}, collector::TcpTransport::DisconnectedHandler{}, collector::TcpTransport::StateHandler{});
         tcp.reload(*previous);
@@ -2991,6 +3241,21 @@ void testRuntimeClientAssignment() {
     }
     require(owners.size() == 64 && retained == 1, "gateway initiators missing or duplicated after reload");
     require(workers[2]->linkState("client")->targets.size() == 1, "reload moved a retained claim away from its original owner");
+    const auto apply = [&](std::size_t index, const auto& next) {
+        workers[index]->reconcile(*next, collector::ProtocolEngine(sessionFactories()).planReconcile(*reduced, *next));
+    };
+    const auto loop = fixture.worker.loop();
+    (void)store.subscribe(1, loop.worker(), {}, [&](const auto& next) {
+        apply(1, next);
+    });
+    auto expanded = *reduced;
+    expanded.links.front().targets.push_back({ .id = "added", .ip = "127.0.0.1", .port = endpoint.local_endpoint().port(), .status = "enabled" });
+    store.publish(std::move(expanded));
+    for (const auto index : { 0U, 2U, 3U }) {
+        apply(index, store.current());
+    }
+    require(workers[1]->linkState("client")->targets.size() == 1 && workers[1]->linkState("client")->targets.front().id == "added" && workers[2]->linkState("client")->targets.front().id == "0" && workers[0]->linkState("client")->targets.empty() && workers[3]->linkState("client")->targets.empty(), "hot-added client was claimed by the first awakened peer or displaced an active target");
+    store.unsubscribe(1);
     for (auto& worker : workers) {
         worker->stop();
     }
@@ -3672,8 +3937,8 @@ void testTcpClientTargetReconcile() {
     // 第一帧已准入，第二帧仍在写队列。随后失去归属不能发送第二帧，也不能堵住后续合法帧。
     bool current = true;
     std::vector<bool> written;
-    const auto record = [&written](bool sent) {
-        written.push_back(sent);
+    const auto record = [&written](collector::TcpTransport::WriteResult result) {
+        written.push_back(result == collector::TcpTransport::WriteResult::Sent);
     };
     tcp.send(originalSecond, { 1 }, record);
     tcp.send(originalSecond, { 2 }, record, [&](const auto&) {
@@ -3828,13 +4093,24 @@ void testTcpCloseDuringPendingWrite() {
     while (activity.size() != 3 && io.run_one_until(limit)) {
     }
 
-    tcp.send(connectionId, { 0x5A }, [&](bool success) {
+    using WriteResult = collector::TcpTransport::WriteResult;
+    tcp.send(connectionId, { 0x5A }, [&](WriteResult result) {
         detached = tcp.connectionIds(snapshot.links.front().id).empty();
-        completions.emplace_back(success ? "unexpected success" : "active");
+        completions.emplace_back(result == WriteResult::Failed ? "active" : "unexpected result");
     });
-    tcp.send(connectionId, { 0x5B }, [&](bool success) {
-        completions.emplace_back(success ? "unexpected success" : "queued");
+    tcp.send(connectionId, { 0x5B }, [&](WriteResult result) {
+        completions.emplace_back(result == WriteResult::Failed ? "queued" : "unexpected result");
     });
+    bool full = false;
+    for (std::size_t i = 0; i < 1024 && !full; ++i) {
+        tcp.send(connectionId, { 0x5C }, [&](WriteResult result) {
+            full |= result == WriteResult::QueueFull;
+        },
+                 [](const auto&) {
+                     return true;
+                 });
+    }
+    require(full && completions.empty() && tcp.connectionIds(snapshot.links.front().id) == std::vector{ connectionId }, "a refused command closed the shared TCP link");
     tcp.close(connectionId, "test_close_during_write");
     io.poll();
     require(detached && completions == std::vector<std::string>{ "active", "queued", "closed" }, "closing a socket exposed a stale connection or lost, duplicated or reordered pending TCP writes");
@@ -3856,8 +4132,9 @@ void testClaimedCommandDispatch() {
         (void)co_await redisCommand(redis, { "SET", broken, "wrong type" });
 
         std::vector<service::command::persistence::ClaimedCommand> claimed;
+        service::common::UuidV7State devices;
         const auto add = [&](std::string_view id, std::string_view queue, std::int32_t maximum, std::string_view payload, std::string_view node) {
-            claimed.emplace_back().set<"id">(id).set<"queue_key">(queue).set<"queue_kind">("list").set<"max_length">(maximum).set<"payload">(payload).set<"node_id">(node);
+            claimed.emplace_back().set<"id">(id).set<"device_id">(service::infra::nextUuidV7(devices)).set<"queue_key">(queue).set<"queue_kind">("list").set<"max_length">(maximum).set<"payload">(payload).set<"node_id">(node);
         };
         add("edge-first", edge, 3, R"(["410042"])", "node-a");
         add("bad-hex", edge, 3, R"(["ZZ"])", "node-a");
@@ -3868,15 +4145,18 @@ void testClaimedCommandDispatch() {
         add("full-node", full, 1, R"(["47"])", "node-c");
 
         collector::Commands commands(1);
-        const auto result = co_await service::command::detail::deliverClaimedCommands(redis, commands, "instance", claimed);
+        std::vector<std::string_view> notifications;
+        const auto outcomes = co_await service::command::detail::deliverClaimedCommands(redis, commands, "instance", claimed, [&](std::string_view node) {
+            notifications.push_back(node);
+        });
         constexpr std::string_view expected[]{ "AWAITING_RESULT", "UNKNOWN", "AWAITING_RESULT", "REJECTED", "UNKNOWN", "AWAITING_RESULT", "REJECTED" };
-        require(result.outcomes.size() == std::size(expected), "claimed commands lost a settlement");
-        for (std::size_t index = 0; index < result.outcomes.size(); ++index) {
-            const auto& outcome = result.outcomes[index];
-            require(outcome.id == claimed[index].get<"id">() && outcome.status == expected[index], "batch outcome was applied to the wrong command");
+        require(outcomes.size() == std::size(expected), "claimed commands lost a settlement");
+        for (std::size_t index = 0; index < outcomes.size(); ++index) {
+            const auto& outcome = outcomes[index];
+            require(outcome.id == claimed[index].get<"id">() && outcome.device == ruvia::uuid(claimed[index].get<"device_id">()) && outcome.status == expected[index], "batch outcome was applied to the wrong command or device");
             require((outcome.failure == "queue_capacity_exceeded") == (outcome.status == "REJECTED") && outcome.failure.empty() == (outcome.status == "AWAITING_RESULT"), "a failed enqueue was confused with a confirmed capacity rejection");
         }
-        require(result.wakeNodes.size() == 1 && result.wakeNodes.front() == "node-a", "a node was woken twice or without an accepted command");
+        require(notifications == std::vector<std::string_view>{ "node-a", "node-a" }, "a later accepted prefix lost its wake or an empty node was woken");
         const auto binary = co_await redisCommand(redis, { "LRANGE", edge, "0", "-1" });
         require(binary.array().size() == 4 && binary.array()[0].string() == "seed" && binary.array()[1].string() == std::string_view("A\0B", 3) && binary.array()[2].string() == "C" && binary.array()[3].string() == "F", "edge commands were corrupted or partially admitted out of order");
     });

@@ -51,13 +51,19 @@ async function camera() {
     socket.off('error', bound.reject);
     const { port } = socket.address();
     let sequence = 0;
-    async function exchange(method: string, body = '', authorization = '', expires = 180) {
+    async function exchange(
+        method: string,
+        body = '',
+        authorization = '',
+        expires = 180,
+        id = device
+    ) {
         const cseq = ++sequence;
         const request =
             `${method} sip:${realm} SIP/2.0\r\n` +
             `Via: SIP/2.0/UDP 127.0.0.1:${port};branch=z9hG4bK-fixture-${cseq}\r\n` +
-            `From: <sip:${device}@${realm}>;tag=fixture\r\nTo: <sip:${device}@${realm}>\r\n` +
-            `Contact: <sip:${device}@127.0.0.1:${port}>\r\n` +
+            `From: <sip:${id}@${realm}>;tag=fixture\r\nTo: <sip:${id}@${realm}>\r\n` +
+            `Contact: <sip:${id}@127.0.0.1:${port}>\r\n` +
             `Call-ID: gb-worker-${port}-${cseq}\r\nCSeq: ${cseq} ${method}\r\nExpires: ${expires}\r\n` +
             authorization +
             (body ? 'Content-Type: Application/MANSCDP+xml\r\n' : '') +
@@ -76,16 +82,16 @@ async function camera() {
             35000
         );
     }
-    async function authorization() {
-        const challenge = await exchange('REGISTER');
+    async function authorization(id = device) {
+        const challenge = await exchange('REGISTER', '', '', 180, id);
         assert.match(challenge, /^SIP\/2\.0 401 /);
         const nonce = /nonce="([^"]+)"/.exec(challenge)?.[1];
         assert(nonce);
         const uri = `sip:${realm}`;
         const response = md5(
-            `${md5(`${device}:${realm}:test`)}:${nonce}:00000001:fixture:auth:${md5(`REGISTER:${uri}`)}`
+            `${md5(`${id}:${realm}:test`)}:${nonce}:00000001:fixture:auth:${md5(`REGISTER:${uri}`)}`
         );
-        return `Authorization: Digest username="${device}", realm="${realm}", nonce="${nonce}", uri="${uri}", response="${response}", algorithm=MD5, qop=auth, nc=00000001, cnonce="fixture"\r\n`;
+        return `Authorization: Digest username="${id}", realm="${realm}", nonce="${nonce}", uri="${uri}", response="${response}", algorithm=MD5, qop=auth, nc=00000001, cnonce="fixture"\r\n`;
     }
     return { socket, inbox, port, exchange, authorization };
 }
@@ -117,7 +123,12 @@ async function snapshot(stream: SnapshotSubscription) {
     let event = await stream.next();
     while (event.event === 'heartbeat') event = await stream.next();
     assert.equal(event.event, 'snapshot');
-    return JSON.parse(event.data).data.items as Array<{ id: string; custom_name: string }>;
+    return JSON.parse(event.data).data.items as Array<{
+        id: string;
+        name: string;
+        custom_name: string;
+        channels: Array<{ id: string; name: string; reported_name: string }>;
+    }>;
 }
 
 // Observe an actual row-lock wait, not the submission of a command or an
@@ -153,8 +164,13 @@ async function blockedProjection(
 
 const initial = await camera();
 const replacement = await camera();
-const ptzFrames = (peer: typeof initial) =>
-    peer.inbox.filter((frame) => frame.startsWith('MESSAGE ') && frame.includes('<PTZCmd>'));
+const ptzFrames = (peer: typeof initial, id = device) =>
+    peer.inbox.filter(
+        (frame) =>
+            frame.startsWith('MESSAGE ') &&
+            frame.includes('<PTZCmd>') &&
+            frame.includes(`<DeviceID>${id}</DeviceID>`)
+    );
 try {
     await db`INSERT INTO gb28181_device(id,name,custom_name,last_seen_at) VALUES (${device},'Previous camera','Preserved operator name',NOW()), (${hidden},'Hidden camera',NULL,NOW())`;
     const auth = await initial.authorization();
@@ -231,6 +247,29 @@ try {
     );
     assert.equal((await db`SELECT id FROM gb28181_channel WHERE device_id=${device}`).length, 2);
     await request('PUT', `${channel}/name`, { name: 'Operator name' });
+    const [edited] =
+        await db`SELECT updated_at::text AS stamp FROM gb28181_channel WHERE device_id=${device} AND id=${device}`;
+    await request('PUT', `${channel}/name`, { name: 'Operator name' });
+    const [unchanged] =
+        await db`SELECT updated_at::text AS stamp FROM gb28181_channel WHERE device_id=${device} AND id=${device}`;
+    assert.equal(
+        unchanged.stamp,
+        edited.stamp,
+        'renaming to the same value must not touch the row'
+    );
+    await db`DELETE FROM gb28181_channel WHERE device_id=${device} AND id='channel-2'`;
+    await request('PUT', `${base}/channels/channel-2/name`, { name: 'Absent channel' }, 23004);
+    // A later Catalog must never replay the failed alias onto a newly created row.
+    assert.match(
+        await initial.exchange(
+            'MESSAGE',
+            catalog('Returned', '<Item><DeviceID>channel-2</DeviceID><Status>ON</Status></Item>')
+        ),
+        /^SIP\/2\.0 200 /
+    );
+    const [recreated] =
+        await db`SELECT custom_name FROM gb28181_channel WHERE device_id=${device} AND id='channel-2'`;
+    assert.equal(recreated.custom_name, null);
     assert.match(
         await initial.exchange('MESSAGE', catalog('Updated channel', '')),
         /^SIP\/2\.0 200 /
@@ -244,6 +283,12 @@ try {
     assert.equal(channels[0].online, true);
     console.log('PASS real catalog projection prunes stale channels and keeps operator names');
 
+    // The same UDP flow guarantees both devices reach the same accepting Worker.
+    const sibling = `/v1/gb28181/devices/${hidden}`;
+    assert.match(
+        await initial.exchange('REGISTER', '', await initial.authorization(hidden), 180, hidden),
+        /^SIP\/2\.0 200 /
+    );
     // A timed-out sender cannot retract an already executing write. A PTZ
     // queued behind it must expire before the lock is released, never replay.
     let heartbeat!: Promise<string>;
@@ -254,7 +299,34 @@ try {
         async () => {
             heartbeat = initial.exchange('MESSAGE', keepalive);
             void heartbeat.catch(() => undefined);
-            await request('POST', `${channel}/ptz/right`, { speed: 81 }, 23004);
+            const queuedPtz = request('POST', `${channel}/ptz/right`, { speed: 81 }, 23004);
+            void queuedPtz.catch(() => undefined);
+            await request('POST', `${sibling}/channels/${hidden}/ptz/left`, { speed: 79 });
+            await until(
+                async () => ptzFrames(initial, hidden)[0],
+                'independent PTZ stalled behind another device'
+            );
+            await request('PUT', `${sibling}/name`, { name: 'Independent camera' });
+            const [other] = await db`SELECT custom_name FROM gb28181_device WHERE id=${hidden}`;
+            assert.equal(other.custom_name, 'Independent camera');
+            // A permanent SQL error fails just this SIP receipt. The still
+            // blocked A heartbeat must later receive its own success.
+            const invalid = catalog('x'.repeat(256), '').replaceAll(device, hidden);
+            assert.match(
+                await initial.exchange('MESSAGE', invalid, '', 180, hidden),
+                /^SIP\/2\.0 503 /
+            );
+            assert.match(
+                await initial.exchange(
+                    'MESSAGE',
+                    keepalive.replace(device, hidden),
+                    '',
+                    180,
+                    hidden
+                ),
+                /^SIP\/2\.0 200 /
+            );
+            await queuedPtz;
             assert.equal(ptzFrames(initial).length, 1);
             assert.equal(
                 (await db`SELECT custom_name FROM gb28181_device WHERE id=${device}`)[0]
@@ -267,6 +339,11 @@ try {
     assert.match(await heartbeat, /^SIP\/2\.0 200 /);
     await request('POST', `${base}/catalog/query`);
     assert.equal(ptzFrames(initial).length, 1, 'expired command was sent after the stall');
+    assert.equal(ptzFrames(initial, hidden).length, 1, 'sibling command was replayed');
+    assert.match(
+        await initial.exchange('REGISTER', '', await initial.authorization(hidden), 0, hidden),
+        /^SIP\/2\.0 200 /
+    );
     assert.equal(
         (await db`SELECT custom_name FROM gb28181_device WHERE id=${device}`)[0].custom_name,
         'Delayed committed name'
@@ -293,10 +370,14 @@ try {
     await db`INSERT INTO sys_resource_grant(id,subject_type,subject_id,resource_type,resource_id,actions,created_by)
         VALUES(${randomUUID()},'user',${user},'gb_device',${device},'["read"]'::jsonb,${ADMIN_USER_ID})`;
     const visible = await subscribe(limited);
+    const visibleDevices = await snapshot(visible);
     assert.deepEqual(
-        (await snapshot(visible)).map((item) => item.id),
+        visibleDevices.map((item) => item.id),
         [device]
     );
+    assert.equal(visibleDevices[0].name, 'Delayed committed name');
+    assert.equal(visibleDevices[0].channels[0].name, 'Operator name');
+    assert.equal(visibleDevices[0].channels[0].reported_name, 'Updated channel');
     await visible.close();
     assert.equal((await request('POST', `${session}/heartbeat`, undefined, 0, limited)).sent, true);
     await request('POST', `${recording}/start`, undefined, 11007, limited);
@@ -339,8 +420,22 @@ try {
         'control did not move to the replacement socket'
     );
     assert.equal(ptzFrames(initial).length, 1);
+    // B deletes the channel before the device returns to A's original flow.
+    const empty = `<Response><CmdType>Catalog</CmdType><SN>3</SN><DeviceID>${device}</DeviceID><DeviceList/></Response>`;
+    assert.match(await replacement.exchange('MESSAGE', empty), /^SIP\/2\.0 200 /);
+    assert.equal((await db`SELECT id FROM gb28181_channel WHERE device_id=${device}`).length, 0);
     assert.match(
-        await replacement.exchange('REGISTER', '', await replacement.authorization(), 0),
+        await initial.exchange('REGISTER', '', await initial.authorization()),
+        /^SIP\/2\.0 200 /
+    );
+    await request('PUT', `${channel}/name`, { name: 'Stale channel' }, 23004);
+    assert.match(await initial.exchange('MESSAGE', catalog('New channel', '')), /^SIP\/2\.0 200 /);
+    const [fresh] =
+        await db`SELECT custom_name FROM gb28181_channel WHERE device_id=${device} AND id=${device}`;
+    assert.equal(fresh.custom_name, null);
+    await request('PUT', `${channel}/name`, { name: 'Current channel' });
+    assert.match(
+        await initial.exchange('REGISTER', '', await initial.authorization(), 0),
         /^SIP\/2\.0 200 /
     );
     assert.equal((await db`SELECT online FROM gb28181_device WHERE id=${device}`)[0].online, false);

@@ -122,7 +122,7 @@ ruvia::task<void> settle(Context& context, ruvia::db_executor database, std::spa
     auto& uuidState = context.template worker_state<common::UuidV7State>();
     std::string changed;
     bool prepared{};
-    bool released{};
+    std::vector<ruvia::uuid> released;
     const auto local = [&]() -> collector::Commands::Local& {
         const auto index = context.template worker_state<std::optional<common::WorkerIdentity>>().value().index;
         return context.template worker_state<std::shared_ptr<collector::Commands>>()->local(index);
@@ -136,7 +136,9 @@ ruvia::task<void> settle(Context& context, ruvia::db_executor database, std::spa
                 updated.reserve(rows.size());
                 for (const auto row : rows) {
                     updated.push_back(row[0].template as<std::int64_t>().value());
-                    released |= row[1].template as<bool>().value();
+                    if (row[1].template as<bool>().value()) {
+                        released.emplace_back(messages[static_cast<std::size_t>(updated.back())].deviceId);
+                    }
                 }
                 // RETURNING 不保证顺序，按首个匹配回执分配事件 ID。
                 std::ranges::sort(updated);
@@ -175,8 +177,8 @@ ruvia::task<void> settle(Context& context, ruvia::db_executor database, std::spa
     }
     // 入队后、补写 dispatched_at 前进程可能退出。只有这种提前回执才可能
     // 释放 DISPATCHING 队首，不能指望原派发协程继续认领它的后继。
-    if (released) {
-        local().dispatch.notify();
+    for (const auto device : released) {
+        local().dispatch.request(device);
     }
     if (!changed.empty()) {
         common::changed(context, message::live::topic::kCommand, changed);
@@ -188,23 +190,23 @@ ruvia::task<void> settle(Context& context, ruvia::db_executor database, std::spa
 
 // 超时或回读失败不能证明物理写入没有发生。
 std::string_view ResultProjector::collectorState(bool success, std::string_view reason) noexcept {
-    if (!success && reason.starts_with("device_negative_ack:")) {
-        return "FAILED";
-    }
-    if (reason.find("write_ack_missing") != std::string_view::npos) {
+    // 协议结论只识别完整内部码，不能在 MQTT 原文或诊断信息中搜索子串。
+    if (reason == "write_ack_missing" || reason.starts_with("write_ack_missing:") ||
+        reason == "modbus_readback_timeout" || reason == "s7_readback_timeout" || reason == "polling_readback_timeout") {
         return "UNKNOWN";
     }
-    if (reason.find("readback_mismatch") != std::string_view::npos) {
+    if (reason == "modbus_readback_mismatch" || reason == "s7_readback_mismatch" || reason == "polling_readback_mismatch") {
         return "READBACK_MISMATCH";
-    }
-    if (reason.find("readback") != std::string_view::npos) {
-        return "UNKNOWN";
     }
     if (success) {
         return "SUCCEEDED";
     }
+    if (reason.starts_with("device_negative_ack:")) {
+        return "FAILED";
+    }
     if (reason == "command_invalid" || reason.starts_with("command_invalid:") || reason == "stale_session_epoch" ||
-        reason == "dispatch_deadline_expired" || reason == "connection_route_missing" || reason.ends_with("_device_offline")) {
+        reason == "dispatch_deadline_expired" || reason == "connection_route_missing" || reason == "queue_capacity_exceeded" ||
+        reason == "s7_prepare_failed" || reason == "sl651_reconnect_required" || reason.ends_with("_device_offline")) {
         return "REJECTED";
     }
     return "UNKNOWN";

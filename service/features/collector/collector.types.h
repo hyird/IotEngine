@@ -90,6 +90,11 @@ struct ProtocolDefinition {
     void validateLink(const LinkDefinition& link) const;
 };
 
+// 首次请求才消耗发送资格。预读不代表已写，回读、查询续帧只能跟在已准入的请求之后。
+enum class CommandStep { Request,
+                         Prepare,
+                         Continuation };
+
 struct ProtocolAction {
     ProtocolActionKind kind = ProtocolActionKind::PublishParsed;
     std::string connectionId;
@@ -108,6 +113,7 @@ struct ProtocolAction {
     std::string acquisitionId;
     std::string replyToPacketId;
     bool acquisitionSummary = false;
+    CommandStep commandStep = CommandStep::Request;
 };
 
 struct ProtocolInput {

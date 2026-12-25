@@ -265,6 +265,22 @@ auto Session::execute(ProtocolCommand command) -> std::vector<ProtocolAction> {
     return actions;
 }
 
+auto Session::cancelSend(std::string_view commandId) -> std::vector<ProtocolAction> {
+    if (discovery_ && discovery_->commandId == commandId) {
+        const auto token = discovery_->deadlineToken;
+        discovery_.reset();
+        return { { .kind = ProtocolActionKind::CancelDeadline, .connectionId = connectionId_, .deadlineToken = token } };
+    }
+    if (!inflight_ || inflight_->command.id != commandId) {
+        return {};
+    }
+    std::vector<ProtocolAction> actions{ { .kind = ProtocolActionKind::CancelDeadline, .connectionId = connectionId_, .deadlineToken = std::exchange(deadlineToken_, 0) } };
+    auto cancelled = std::move(*inflight_);
+    inflight_.reset();
+    finishCompletedOperation(cancelled.command, actions);
+    return actions;
+}
+
 auto Session::deadline(std::uint64_t token) -> std::vector<ProtocolAction> {
     if (discovery_ && token == discovery_->deadlineToken) {
         auto failed = std::move(*discovery_);
@@ -1213,7 +1229,8 @@ auto Session::dispatchNext() -> std::vector<ProtocolAction> {
                .deviceCode = device_->code,
                .commandId = inflight_->command.id,
                .bytes = inflight_->command.payload,
-               .acquisitionId = inflight_->command.kind == "poll" ? pollCycle_.id(connectionId_) : inflight_->command.id },
+               .acquisitionId = inflight_->command.kind == "poll" ? pollCycle_.id(connectionId_) : inflight_->command.id,
+               .commandStep = phase == Phase::PrepareWrite ? CommandStep::Prepare : CommandStep::Request },
              { .kind = ProtocolActionKind::ScheduleDeadline,
                .connectionId = connectionId_,
                .commandId = inflight_->command.id,
@@ -1252,7 +1269,8 @@ auto Session::startReadback() -> std::vector<ProtocolAction> {
                .deviceCode = inflight_->device->code,
                .commandId = inflight_->command.id,
                .bytes = inflight_->command.readbackPayload,
-               .acquisitionId = inflight_->command.kind == "poll" ? pollCycle_.id(connectionId_) : inflight_->command.id },
+               .acquisitionId = inflight_->command.kind == "poll" ? pollCycle_.id(connectionId_) : inflight_->command.id,
+               .commandStep = CommandStep::Continuation },
              { .kind = ProtocolActionKind::ScheduleDeadline,
                .connectionId = connectionId_,
                .commandId = inflight_->command.id,
@@ -1276,7 +1294,7 @@ auto Session::failAction(const Inflight& inflight, std::string_view reason) -> P
              .deviceId = inflight.device->id,
              .deviceCode = inflight.device->code,
              .commandId = inflight.command.id,
-             .reason = std::string(reason) };
+             .reason = inflight.phase == Phase::PrepareWrite ? "s7_prepare_failed" : std::string(reason) };
 }
 
 auto Session::appendFailures(std::deque<ProtocolCommand>& queue, std::string_view reason, std::vector<ProtocolAction>& actions) -> void {

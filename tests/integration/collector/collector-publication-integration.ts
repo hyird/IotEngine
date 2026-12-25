@@ -17,6 +17,7 @@ const tag = `publication-${crypto.randomUUID()}`;
 const token = await issueAccessToken(db, ADMIN_USER_ID);
 const levelPoint = crypto.randomUUID();
 const queryPoint = crypto.randomUUID();
+const controlPoint = crypto.randomUUID();
 const replyPoint = crypto.randomUUID();
 const counterPoint = crypto.randomUUID();
 const labelPoint = crypto.randomUUID();
@@ -304,6 +305,13 @@ try {
                 elements: [{ id: queryPoint, name: 'request', ...bcd }],
                 responseElements: [{ id: replyPoint, name: 'response', ...bcd }],
             },
+            {
+                funcCode: '4C',
+                dir: 'DOWN',
+                name: 'control',
+                elements: [{ id: controlPoint, name: 'pump', ...bcd }],
+                responseElements: [{ id: crypto.randomUUID(), name: 'pump state', ...bcd }],
+            },
         ],
     });
     const stationEndpoint = {
@@ -516,8 +524,8 @@ try {
         elements: [{ elementId: queryPoint, value: '12.34' }],
     });
     const commandId = command.command_ids[0];
-    const commandStatus = async () =>
-        (await db`SELECT status FROM command_operation WHERE id=${commandId}`)[0].status;
+    const commandStatus = async (id = commandId) =>
+        (await db`SELECT status FROM command_operation WHERE id=${id}`)[0].status;
     await until(() => stationReplies.length >= 29, 'SL651 query did not reach the station');
     assert.equal(stationReplies[10], 0x38);
     assert.equal(stationReplies.at(-3), 0x05);
@@ -595,6 +603,16 @@ try {
         'a later response of the same SL651 command was deduplicated'
     );
     assert.notEqual(frames[0].id, frames[1].id);
+
+    // 故意不回复水泵开关控制。即便遥测站保持在线，也不能重发可能已执行的请求。
+    stationReplies = Buffer.alloc(0);
+    const control = await request('POST', `/v1/devices/${stationDevice}/commands`, {
+        idempotency_key: crypto.randomUUID(),
+        elements: [{ elementId: controlPoint, value: '1' }],
+    });
+    await until(() => stationReplies.length >= 29, 'SL651 control did not reach the station');
+    assert.equal(stationReplies[10], 0x4c);
+    assert.equal(stationReplies[26], 0x05);
     assert.deepEqual(acknowledged, [1, 2], 'MQTT acknowledged a rejected report or skipped ahead');
     // Broker 隔离含 NUL 的 3；在同一持久会话重投已入库、尚未确认的 4。
     await until(
@@ -647,6 +665,17 @@ try {
         );
     }
     console.log('PASS every polled value is stored once and in order across the outage');
+
+    await until(
+        async () => (await commandStatus(control.command_ids[0])) === 'UNKNOWN',
+        'SL651 timed-out control did not settle as unknown'
+    );
+    assert.equal(stationReplies.length, 29, 'SL651 control was retransmitted after timeout');
+    stationReplies = Buffer.alloc(0);
+    station?.write(stationFrame(1, 0x15));
+    await until(() => stationReplies.length >= 25, 'control timeout disconnected the station');
+    assert.deepEqual(stationAcknowledgements(), [1]);
+    console.log('PASS SL651 control timeout does not replay the write or break reporting');
 } finally {
     station?.destroy();
     modbus.stop(true);

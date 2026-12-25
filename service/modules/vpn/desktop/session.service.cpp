@@ -14,7 +14,6 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/http/http.h"
-#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/vpn.port.h"
@@ -40,11 +39,8 @@ ruvia::task<void> closeDesktopSessionOnWorker(ruvia::web_worker_context& c, std:
     touchBuilder
         .set(Peer::column<"updated_at">().set_now())
         .where(ruvia::db_expr::column(Peer::column_name<"id">()) == ruvia::db_expr::value(peerId).cast(ruvia::db_data_type::uuid))
-        .and_where(ruvia::db_expr::column(Peer::column_name<"status">()) == "active")
-        .returning({ Peer::column<"network_id">().select() });
-    if (const auto id = co_await touchBuilder.get_scalar<std::string>()) {
-        common::changed(c, message::live::topic::kVpn, *id);
-    }
+        .and_where(ruvia::db_expr::column(Peer::column_name<"status">()) == "active");
+    (void)co_await touchBuilder.execute();
     const auto& port = service::common::requirePort<service::common::VpnControlPort>(c, "VPN control port is not registered");
     (void)co_await port.reconcileFromWorker(c);
 }
@@ -81,13 +77,11 @@ ruvia::task<void> VpnDesktopSessionService::open() & {
         touch.set(Peer::column<"updated_at">().set(ruvia::pg_expr::clock_timestamp()))
             .where(Peer::column<"id">() == peerId_)
             .and_where(Peer::column<"user_id">() == c.userId)
-            .and_where(Peer::column<"status">() == "active")
-            .returning({ Peer::column<"network_id">().select() });
-        const auto networkId = co_await touch.get_scalar<std::string>();
-        if (!networkId) {
+            .and_where(Peer::column<"status">() == "active");
+        if (!(co_await touch.execute()).affected_rows()) {
             service::common::fail(kNotFoundErrorCode, "Windows VPN 配置不存在或不属于当前用户", 404);
         }
-        common::changed(c, message::live::topic::kVpn, *networkId);
+        // updated_at fences reclaim but is not part of any desktop configuration.
         co_await reconcileHub(c);
         renewals_.spawn(renewUntilStopped());
     } catch (...) {

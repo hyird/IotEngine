@@ -27,6 +27,7 @@ struct Changes final {
     // 空串表示未变化，星号表示该主题全部设备。
     static constexpr std::string_view kEverything = "*";
     std::vector<latest::LiveDelta> deltas;
+    // 没有增量但有实时设备 ID 时，通知读者从已提交状态重建。
     std::string realtime;
     std::string history;
 };
@@ -50,7 +51,7 @@ struct LiveEndpoint final {
     };
 
     [[nodiscard]] Audience audience(const Changes& changes) const {
-        return { !changes.realtime.empty() && realtime->load(), !changes.history.empty() && history->load(), changes.deltas.empty() ? 0 : devices->generation() };
+        return { !changes.realtime.empty() && realtime->load(), !changes.history.empty() && history->load(), changes.realtime.empty() ? 0 : devices->generation() };
     }
 
     // 队列满时只合并失效主题，不积压帧。完成通道只唤醒目标上已运行的维护任务。

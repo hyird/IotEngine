@@ -22,7 +22,7 @@ std::vector<LiveChannel> AlertLiveQuery::channels() & {
     channels.reserve(2);
     channels.push_back({
         "records",
-        { std::string(topic::kAlert), std::string(topic::kAlertRule), std::string(topic::kDevice), std::string(topic::kDeviceGroup) },
+        { std::string(topic::kAlert), std::string(topic::kAlertRule), std::string(topic::kDevice), std::string(topic::kDeviceAccess) },
         [this](RequestContext& request) {
             return snapshot(request);
         },
@@ -31,10 +31,15 @@ std::vector<LiveChannel> AlertLiveQuery::channels() & {
         },
     });
     channels.push_back({
-        "stats",
-        { std::string(topic::kAlert), std::string(topic::kDevice), std::string(topic::kDeviceGroup) },
-        stats,
-        {},
+        .event = "stats",
+        .topics = { std::string(topic::kAlert), std::string(topic::kDeviceAccess) },
+        .snapshot = [this](RequestContext& request) {
+            return stats(request);
+        },
+        .update = {},
+        .refreshAt = [this] {
+            return nextDay_;
+        },
     });
     return channels;
 }
@@ -53,8 +58,9 @@ ruvia::task<std::optional<std::string>> AlertLiveQuery::update(RequestContext& r
     const ChangeSet::Ids noRecords;
     const auto* requested = &noRecords;
     for (const auto& [name, ids] : changes.topics) {
-        // A group id cannot identify the records whose device grants changed.
-        if (!ids || name == topic::kDeviceGroup) {
+        // A membership change may remove visible rows or reveal records
+        // outside the old window, even if no alert itself changed.
+        if (!ids || name == topic::kDeviceAccess) {
             co_return co_await snapshot(request);
         }
         if (name == topic::kAlert) {
@@ -79,8 +85,13 @@ ruvia::task<std::optional<std::string>> AlertLiveQuery::update(RequestContext& r
 }
 
 ruvia::task<std::string> AlertLiveQuery::stats(RequestContext& request) {
+    using namespace std::chrono;
+    // Use the same UTC day for the query and its one-shot deadline. A read
+    // spanning midnight must immediately catch up, not wait another day.
+    const AlertStatsWindow window{ system_clock::now(), steady_clock::now() };
+    nextDay_ = window.expires;
     co_await service::middleware::requirePermission(request, "iot:alert:query");
-    co_return ruvia::to_json(service::common::jsonResponse(co_await AlertRecordService::stats(request)));
+    co_return ruvia::to_json(service::common::jsonResponse(co_await AlertRecordService::stats(request, window.day)));
 }
 
 } // namespace service::alert

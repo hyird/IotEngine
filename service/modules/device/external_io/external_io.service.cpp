@@ -67,7 +67,7 @@ ruvia::task<void> DeviceExternalIoService::save(const common::DerivedPointPort& 
     builder.select({ { "node", sql::text(Link::column<"edge_node_id">("l").to_expr()) }, Node::column<"capability">("n").select(), Node::column<"model">("n").select() })
         .join<Node>(ruvia::db_join_type::inner, "n", Node::column<"id">("n") == Link::column<"edge_node_id">("l"))
         .where((Link::column<"id">("l").to_expr() == sql::uuid(linkId)) && (Link::column<"execution">("l") == "edge") && (Node::column<"enrollment_status">("n") == "approved"))
-        .lock({ .mode_ = ruvia::db_row_lock::update });
+        .lock({ .mode_ = ruvia::db_row_lock::share });
     const auto node = co_await builder.get_first<entities::ExternalIoNode>();
     if (!node) {
         service::common::fail(18002, "外部 IO 必须与设备采集链路属于同一边缘节点", 400);
@@ -78,23 +78,24 @@ ruvia::task<void> DeviceExternalIoService::save(const common::DerivedPointPort& 
         service::common::fail(18002, "该边缘节点固件未声明外部 IO 能力，请先升级固件", 400);
     }
     auto modelsBuilder = transaction.repository<Model>().query_builder();
-    const std::string ioModelId(input.get<"protocolConfigId">().view());
+    const auto ioModelId = ruvia::uuid::try_parse(input.get<"protocolConfigId">().view()).value().to_string();
+    const auto primaryId = ruvia::uuid::try_parse(primaryModelId).value().to_string();
     modelsBuilder.select({ { "id", sql::text(Model::column<"id">().to_expr()) }, Model::column<"protocol">().select(), Model::column<"config">().select() })
         .where(((Model::column<"id">() == primaryModelId) || (Model::column<"id">() == std::string_view(ioModelId))) && Model::column<"deleted_at">().is_null() && (Model::column<"enabled">() == true))
-        .lock({ .mode_ = ruvia::db_row_lock::update });
+        .lock({ .mode_ = ruvia::db_row_lock::share });
     const auto models = co_await modelsBuilder.get_many();
-    std::string_view primaryConfig = primaryModelId == ioModelId ? "{}" : "", ioConfig;
+    std::string_view primaryConfig = primaryId == ioModelId ? "{}" : "", ioConfig;
     for (const auto& row : models) {
         if (row.get<"id">() == ioModelId && row.get<"protocol">() == "ExternalIO") {
             ioConfig = row.get<"config">();
-        } else if (row.get<"id">() == primaryModelId) {
+        } else if (row.get<"id">() == primaryId) {
             primaryConfig = row.get<"config">();
         }
     }
     if (primaryConfig.empty() || ioConfig.empty()) {
         service::common::fail(18002, "采集协议或外部 IO 配置不存在或未启用", 400);
     }
-    if (primaryModelId == ioModelId) {
+    if (primaryId == ioModelId) {
         const auto& protocols = capability->get<"protocols">();
         if (!protocols || std::ranges::none_of(*protocols, [](const auto& protocol) {
                 return protocol.view() == "ExternalIO";

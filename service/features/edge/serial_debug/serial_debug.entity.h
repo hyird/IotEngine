@@ -10,20 +10,24 @@ namespace service::edge::serial_debug {
 // Directed Pub/Sub wakes browser waiters; the ordered event backlog remains
 // persisted independently of subscriber availability.
 
-// KEYS: node session, owner, closed marker. ARGV: node session.
-inline constexpr std::string_view kRegisterSessionScript = R"lua(
-if redis.call('GET',KEYS[1]) ~= ARGV[1] or redis.call('EXISTS',KEYS[3]) == 1 then return 0 end
-if not redis.call('SET',KEYS[2],ARGV[1],'EX',60,'NX') then return 0 end
-return 1
-)lua";
-
-// KEYS: node session, owner, node input queue, closed marker.
-// ARGV: node session, envelope.
+// Register the binding or advance its sequence together with the enqueue.
+// KEYS: node session, owner, node input queue, closed marker, binding, sequence.
+// ARGV: node session, envelope, binding, request sequence (1 opens the session).
 inline constexpr std::string_view kEnqueueScript = R"lua(
-if redis.call('GET',KEYS[1]) ~= ARGV[1] or redis.call('GET',KEYS[2]) ~= ARGV[1] then return 0 end
-if redis.call('EXISTS',KEYS[4]) == 1 then return 0 end
+if redis.call('GET',KEYS[1]) ~= ARGV[1] or redis.call('EXISTS',KEYS[4]) == 1 then return 0 end
 if redis.call('LLEN',KEYS[3]) >= 64 then return 0 end
-redis.call('EXPIRE',KEYS[2],60)
+if ARGV[4] == '1' then
+ if redis.call('EXISTS',KEYS[2],KEYS[5]) ~= 0 then return 0 end
+ redis.call('SET',KEYS[2],ARGV[1],'EX',60)
+ redis.call('SET',KEYS[5],ARGV[3],'EX',60)
+else
+ if redis.call('GET',KEYS[2]) ~= ARGV[1] or redis.call('GET',KEYS[5]) ~= ARGV[3] then return 0 end
+ local previous=tonumber(redis.call('GET',KEYS[6]))
+ if not previous or tonumber(ARGV[4]) <= previous then return 0 end
+ redis.call('EXPIRE',KEYS[2],60)
+ redis.call('EXPIRE',KEYS[5],60)
+end
+redis.call('SET',KEYS[6],ARGV[4],'EX',60)
 redis.call('RPUSH',KEYS[3],ARGV[2])
 redis.call('EXPIRE',KEYS[3],15)
 return 1
@@ -55,17 +59,6 @@ if send then return 1 end
 return 0
 )lua";
 
-// KEYS: browser binding, request sequence, owner, closed marker.
-// ARGV: binding, request sequence, node session.
-inline constexpr std::string_view kAcceptCommandScript = R"lua(
-if redis.call('GET',KEYS[1]) ~= ARGV[1] or redis.call('GET',KEYS[3]) ~= ARGV[3] or redis.call('EXISTS',KEYS[4]) == 1 then return 0 end
-local previous=tonumber(redis.call('GET',KEYS[2]) or '0')
-if tonumber(ARGV[2]) <= previous then return 0 end
-redis.call('SET',KEYS[2],ARGV[2],'EX',60)
-redis.call('EXPIRE',KEYS[1],60)
-return 1
-)lua";
-
 // KEYS: owner, output, node session.
 // ARGV: node session, event JSON, event topic.
 inline constexpr std::string_view kSaveSerialEventScript = R"lua(
@@ -74,12 +67,6 @@ redis.call('RPUSH',KEYS[2],ARGV[2])
 redis.call('LTRIM',KEYS[2],-256,-1)
 redis.call('EXPIRE',KEYS[2],60)
 redis.call('PUBLISH', ARGV[3], '')
-return 1
-)lua";
-
-// KEYS: owner, output. ARGV: node session.
-inline constexpr std::string_view kReleaseScript = R"lua(
-if redis.call('GET',KEYS[1]) == ARGV[1] then redis.call('DEL',KEYS[1],KEYS[2]) end
 return 1
 )lua";
 
@@ -98,7 +85,7 @@ struct SerialTargetRecord final {
         SerialTargetRecord record{ std::string(value.substr(0, first)),
                                    std::string(value.substr(first + 1, second - first - 1)),
                                    std::string(value.substr(second + 1)) };
-        if (!ruvia::uuid::try_parse(record.nodeId) || !record.path.starts_with("/dev/") ||
+        if (!ruvia::uuid::try_parse(record.nodeId) || record.nodeSession.empty() || !record.path.starts_with("/dev/") ||
             record.path.size() > 96 || record.path.find_first_of("\r\n") != std::string::npos) {
             return std::nullopt;
         }
@@ -108,8 +95,6 @@ struct SerialTargetRecord final {
 
 // 所有者与节点完整连接身份绑定，Lua 比较后续期和释放，不能用 ORM 非原子更新替代。
 struct SessionRecord final {
-    std::string nodeSession;
-
     static std::string key(std::string_view nodeId, std::string_view sessionId) {
         return "iot:edge:serial:session:" + std::string(nodeId) + ":" + std::string(sessionId);
     }
@@ -120,6 +105,10 @@ struct BrowserBindingRecord final {
     std::string userId;
     std::string connectionId;
     SerialTargetRecord ticket;
+
+    [[nodiscard]] bool matches(std::string_view user, std::string_view connection, std::string_view node, std::string_view lease) const noexcept {
+        return userId == user && connectionId == connection && ticket.nodeId == node && ticket.nodeSession == lease;
+    }
 
     static std::string key(std::string_view id) {
         return "iot:edge:serial:browser:" + std::string(id);

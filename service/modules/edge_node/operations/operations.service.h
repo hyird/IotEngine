@@ -6,8 +6,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <ruvia/db_executor.h>
+#include <ruvia/model_scalars.h>
 #include <ruvia/task.h>
 
 #include "service/common/edge/edge.message.h"
@@ -33,20 +35,22 @@ class EdgeOperationService final {
     // storage lock was acquired. No notification is needed for that rollback.
     template <typename Stage>
     static ruvia::task<bool> commitTask(service::middleware::RequestContext& c, std::string_view nodeId, Stage stage) {
-        bool prepared = false;
-        co_await infra::database::commitAndNotify(
-            db(c),
-            [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-                prepared = co_await stage(transaction);
-            },
-            [&] {
-                if (prepared) {
-                    common::outboxReady(c);
-                    common::changed(c, message::live::topic::kEdge, nodeId);
+        // The immediate edge_task.node_id FK holds KEY SHARE on this node
+        // through COMMIT, including when the client loses the commit reply.
+        return infra::database::commitAndNotify(infra::database::onRow<entities::EdgeNodeEntity>(c, nodeId), std::move(stage), [&c, nodeId](bool prepared) {
+            if (prepared) {
+                // URL UUIDs can be uppercase; the session directory and live
+                // views use the same canonical UUID text as PostgreSQL.
+                std::string canonical;
+                auto target = nodeId;
+                if (nodeId.find_first_of("ABCDEF") != nodeId.npos) {
+                    canonical = ruvia::uuid::try_parse(nodeId).value().to_string();
+                    target = canonical;
                 }
+                common::requirePort<common::EdgeNodePort>(c, "Edge operation port is not registered").notifyTask(common::connectionContext(c), target);
+                common::changed(c, message::live::topic::kEdge, target);
             }
-        );
-        co_return prepared;
+        });
     }
 };
 

@@ -41,6 +41,7 @@ constexpr std::size_t kBatchBytes = 8U * 1024 * 1024;
 constexpr auto kLinger = 20ms;
 constexpr auto kRetryDelay = 100ms;
 constexpr auto kRetryDelayLimit = 5000ms;
+constexpr int kUncertainAttempts = 3;
 // 长时间停机后逐个窗口补算，单个事务只推进有限步。
 constexpr int kExpiriesPerCommit = 32;
 
@@ -48,6 +49,12 @@ constexpr int kExpiriesPerCommit = 32;
 bool invalidData(const ruvia::db_error& error) {
     const auto state = error.sqlstate().value_or(std::string_view{});
     return state.starts_with("22") || state.starts_with("23") || state.starts_with("54");
+}
+
+void earlier(std::optional<std::int64_t>& next, std::optional<std::int64_t> due) {
+    if (due && (!next || *due < *next)) {
+        next = due;
+    }
 }
 
 Retention retention(const Sample& sample) {
@@ -76,7 +83,20 @@ struct Owner::Effects final {
     access::event::ReportBatch events;
     std::vector<const Frame*> updated;
     std::vector<sync::SynchronizationProcessor::Update> sources;
-    bool flushingReports{};
+    bool flushing{};
+
+    [[nodiscard]] std::shared_ptr<const Changes> changes(bool confirmed) {
+        const auto encode = [](const auto& ids) {
+            return ids.size() > message::live::kMaximumIds ? std::string(Changes::kEverything) : message::live::joinIds(ids);
+        };
+        auto result = std::make_shared<Changes>();
+        if (confirmed) {
+            result->deltas = std::move(deltas);
+        }
+        result->realtime = encode(realtime);
+        result->history = encode(historic);
+        return result;
+    }
 
     ruvia::task<void> persist(ruvia::db_executor database, bool replay) {
         // 共享原文、帧、快照、告警和外部待办在同一个隐式事务中提交。
@@ -99,7 +119,7 @@ struct Owner::Effects final {
         if (!history.hasNewLayouts() && !reports) {
             pipeline.query(infra::database::kDeferFlush);
         }
-        flushingReports = reports;
+        flushing = true;
         const auto results = co_await pipeline.flush();
         for (auto i = firstAlert; i < afterAlerts; ++i) {
             for (const auto row : results[i].rows()) {
@@ -113,7 +133,71 @@ struct Owner::Effects final {
         }
     }
 
-    // 普通批次不查历史。窗口外重投撞主键时，整批已回滚，按原键一次查齐已存样本。
+    // 仅在流水线回包丢失时检查。任一实际写入的告警事件或严格前进的设备游标
+    // 都能确认整个隐式事务；没有证据时仍须丢弃内存状态，按采集键恢复。
+    ruvia::task<bool> cursorVisible(ruvia::db_executor database) const {
+        using Device = device::entities::DeviceEntity;
+        using State = device::entities::TelemetryStateEntity;
+        // 事务只有一个结果，选一个真正写快照的设备即可。sequence 保证同一
+        // 观测时间下接收时间严格递增；迟到和派生帧不推进游标，不能用来确认。
+        std::unordered_map<std::string_view, const Frame*> cursors;
+        for (const auto& delta : deltas) {
+            if (delta.lastReportAtMs > 0 && delta.frame->at == delta.lastReportAtMs) {
+                cursors.insert_or_assign(delta.frame->deviceId, delta.frame.get());
+            }
+        }
+        auto id = saved.front();
+        const Frame* cursor = nullptr;
+        for (const auto device : saved) {
+            if (const auto found = cursors.find(device); found != cursors.end()) {
+                id = device;
+                cursor = found->second;
+                break;
+            }
+        }
+        auto query = database.repository<State>().query_builder();
+        const auto received = ruvia::pg_expr::json_get_text(State::column<"recent">().to_expr(), "received");
+        query.select({ State::column<"last_report_at_ms">().select(), { "received", received } })
+            .where(State::column<"device_id">() == id)
+            .lock({ .mode_ = ruvia::db_row_lock::share });
+        auto rows = co_await query.get_raw_many();
+        if (rows.empty()) {
+            // 初次插入的快照不可见，等原事务释放设备外键的键共享锁，再取新快照。
+            auto wait = database.repository<Device>().query_builder();
+            wait.select({ Device::column<"id">().select() }).where(Device::column<"id">() == id).lock({ .mode_ = ruvia::db_row_lock::update });
+            (void)co_await wait.get_raw_many();
+            rows = co_await query.get_raw_many();
+        }
+        co_return cursor && !rows.empty() && rows.front().at(0).raw_text() == std::to_string(cursor->at) && rows.front().at(1).raw_text() == std::to_string(cursor->receivedAt);
+    }
+
+    enum class Verification { Confirmed,
+                              Unconfirmed,
+                              Failed };
+
+    ruvia::task<Verification> verify(ruvia::web_worker_context& context, ruvia::stop_token stop) {
+        auto delay = kRetryDelay;
+        for (int attempt = 0; attempt < kUncertainAttempts && !stop.stop_requested(); ++attempt) {
+            try {
+                const auto database = ruvia::db(context);
+                const bool savedCursor = !saved.empty() && co_await cursorVisible(database);
+                if (!alerts.empty()) {
+                    alertIds = co_await alerts.committedIds(database);
+                }
+                co_return savedCursor || alertIds ? Verification::Confirmed : Verification::Unconfirmed;
+            } catch (const ruvia::db_error& error) {
+                LOG_ERROR << "telemetry commit verification failed: " << error.what();
+                if (invalidData(error) || attempt + 1 == kUncertainAttempts) {
+                    break;
+                }
+            }
+            (void)co_await ruvia::sleep_for(context.worker(), delay, stop);
+            delay *= 2;
+        }
+        co_return Verification::Failed;
+    }
+
+    // 普通批次不查历史。回包丢失或窗口外重投撞主键时，按原键一次查齐已存样本。
     // 这些样本已经提交，不能再推进最新值和同步规则。
     ruvia::task<void> findPersisted(ruvia::db_executor database, const Batch& batch) {
         using History = device::entities::TelemetryFrameEntity;
@@ -297,9 +381,7 @@ ruvia::task<void> Policies::maintain(ruvia::web_worker_context& context, infra::
                     }
                     const auto old = before->find(device);
                     if (old == before->end() || std::ranges::any_of(rules.entries, [&](const auto& rule) {
-                            return rule.conditions.usesOffline() && std::ranges::none_of(old->second.entries, [&](const auto& prior) {
-                                       return rule.id == prior.id && rule.version == prior.version;
-                                   });
+                            return rule.conditions.usesOffline() && !rules.retains(old->second, rule);
                         })) {
                         buffer.review(device);
                     }
@@ -348,6 +430,7 @@ ruvia::task<void> Owner::consume(ruvia::web_worker_context& context, infra::Star
                                                                                            .forget = [this](const std::string& id) {
                                                                                                evictions_.erase(id);
                                                                                                reviews_.erase(id);
+                                                                                               failed_.erase(id);
                                                                                                deadlines_.schedule(id, std::nullopt);
                                                                                                states_.erase(id);
                                                                                                alerts_.forget(id);
@@ -367,9 +450,6 @@ ruvia::task<void> Owner::consume(ruvia::web_worker_context& context, infra::Star
             deadlines_.schedule(entry.id, entry.due);
             sync_.restore(entry.id, entry.sources);
         }
-    }
-    if (reaction_ && sync_.pending()) {
-        reaction_->notify();
     }
 
     ready.markReady();
@@ -397,6 +477,7 @@ ruvia::task<Owner::Batch> Owner::collect(infra::WakeLatch& wake, ruvia::stop_tok
         }
         // 在途提交可能重排截止；因此在两批之间再处理配置变化和设备接管。
         for (const auto& id : reviews_) {
+            failed_.erase(id);
             deadlines_.schedule(id, 0);
         }
         reviews_.clear();
@@ -487,12 +568,25 @@ void Owner::resume() {
 ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch, ruvia::stop_token stop) {
     std::vector<Batch> pending;
     pending.push_back(std::move(batch));
-    bool checkHistory = false;
+    auto check = HistoryCheck::None;
+    int uncertainAttempts = 0;
+    std::shared_ptr<const Changes> repair;
+    bool reports = false;
+    const auto recheck = [&] {
+        if (repair) {
+            fanout_.publish(context, repair);
+            repair.reset();
+        }
+        if (std::exchange(reports, false)) {
+            common::reportsReady(context);
+        }
+    };
     std::chrono::milliseconds delay = kRetryDelay;
     while (!pending.empty()) {
         auto& current = pending.back();
         // 提交重试和单条隔离期间也可能发生授权或策略变更。
         if (pausedAt_ || policies_.changing()) {
+            recheck();
             deferPending(current);
             if (current.empty()) {
                 pending.pop_back();
@@ -501,28 +595,70 @@ ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch
         }
         std::optional<std::string> failure;
         bool unavailable = false;
+        bool uncertain = false;
         const auto started = Clock::now();
         Effects effects(context);
         try {
             const auto database = ruvia::db(context);
-            co_await commit(database, current, effects, checkHistory);
+            co_await commit(database, current, effects, check);
         } catch (const ruvia::db_error& error) {
-            if (!checkHistory && error.sqlstate() == "23505") {
+            if (effects.history.size() && check != HistoryCheck::Conflict && error.sqlstate() == "23505") {
                 discard(current);
-                checkHistory = true;
+                check = HistoryCheck::Conflict;
                 continue;
             }
             failure = error.what();
             unavailable = !invalidData(error);
-            if (effects.flushingReports && infra::database::commitUncertain(std::current_exception())) {
-                // 只复查可能已提交的报告，不确认样本或重放控制。
-                if (!effects.alerts.empty()) {
-                    common::changed(context, topic::kAlert);
-                }
-                common::reportsReady(context);
-            }
+            uncertain = effects.flushing && infra::database::commitUncertain(std::current_exception());
         } catch (const std::exception& error) {
             failure = error.what();
+            uncertain = effects.flushing;
+        }
+        if (uncertain) {
+            LOG_ERROR << "telemetry commit reply lost: " << *failure;
+            const auto outcome = co_await effects.verify(context, stop);
+            if (outcome == Effects::Verification::Confirmed) {
+                failure.reset();
+            } else {
+                // 仅写历史时没有可锁的旧行。重读原键后仍严格插入，在途原事务
+                // 后提交时也能通过唯一冲突回滚整个重试，不能把冲突当作写入成功。
+                recheck();
+                if (!effects.realtime.empty() || !effects.historic.empty()) {
+                    repair = effects.changes(false);
+                }
+                reports = !effects.events.empty();
+                if (outcome == Effects::Verification::Failed || ++uncertainAttempts == kUncertainAttempts) {
+                    // 连复核都不可用时不能盲目重放，也不确认。恢复截止由原归属方完成。
+                    if (outcome == Effects::Verification::Failed && !effects.alerts.empty()) {
+                        common::changed(context, topic::kAlert);
+                        reports = true;
+                    }
+                    recheck();
+                    discard(current);
+                    LOG_ERROR << "telemetry commit remains unconfirmed; rejecting batch: devices=" << current.size();
+                    const auto now = message::utcNowMilliseconds();
+                    for (auto& work : current) {
+                        auto retry = std::optional{ now + kRetryDelayLimit.count() };
+                        if (work.next && *work.next > now) {
+                            earlier(retry, work.next);
+                        }
+                        deadlines_.schedule(work.deviceId, retry);
+                        work.expired = false;
+                        drop(work, "commit unconfirmed");
+                    }
+                    pending.pop_back();
+                    uncertainAttempts = 0;
+                    delay = kRetryDelay;
+                    continue;
+                }
+                if (!effects.historic.empty()) {
+                    check = HistoryCheck::Uncertain;
+                }
+                unavailable = true;
+            }
+        }
+        if (!unavailable || !failure) {
+            recheck();
         }
         // 通知或调度错误不能触发对已提交业务的重放。
         if (!failure) {
@@ -531,6 +667,7 @@ ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch
                 diagnostics_.incrementCounter("iot_engine_telemetry_commit_microseconds_total", static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count()));
             }
             pending.pop_back();
+            uncertainAttempts = 0;
             delay = kRetryDelay;
             continue;
         }
@@ -538,6 +675,7 @@ ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch
         discard(current);
         if (unavailable) {
             if (stop.stop_requested()) {
+                recheck();
                 co_return false;
             }
             LOG_ERROR << "telemetry commit failed: " << *failure;
@@ -548,6 +686,7 @@ ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch
             continue;
         }
         // 二分找出无法入库的样本，其余照常提交。先处理靠前的一半，保持设备内顺序。
+        uncertainAttempts = 0;
         Batch rest;
         if (current.size() > 1) {
             const auto middle = current.begin() + static_cast<std::ptrdiff_t>(current.size() / 2);
@@ -558,7 +697,11 @@ ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch
             rest.push_back(Work{ current.front().deviceId, { std::make_move_iterator(middle), std::make_move_iterator(samples.end()) }, current.front().expired });
             samples.erase(middle, samples.end());
         } else {
-            drop(current.front(), *failure);
+            if (current.front().samples.empty()) {
+                retryDeadline(current.front(), effects, *failure);
+            } else {
+                drop(current.front(), *failure);
+            }
             pending.pop_back();
             continue;
         }
@@ -567,7 +710,7 @@ ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch
     co_return true;
 }
 
-ruvia::task<void> Owner::commit(ruvia::db_executor database, Batch& batch, Effects& effects, bool checkHistory) {
+ruvia::task<void> Owner::commit(ruvia::db_executor database, Batch& batch, Effects& effects, HistoryCheck check) {
     const auto now = message::utcNowMilliseconds();
     reload();
     co_await prepare(database, effects.layouts, batch);
@@ -575,13 +718,13 @@ ruvia::task<void> Owner::commit(ruvia::db_executor database, Batch& batch, Effec
         co_return;
     }
     const auto configured = co_await expiring(database, batch, now);
-    if (checkHistory) {
+    if (check != HistoryCheck::None) {
         co_await effects.findPersisted(database, batch);
     }
     for (auto& work : batch) {
         apply(work, states_.at(work.deviceId), configured.contains(work.deviceId), now, effects);
     }
-    co_await effects.persist(database, checkHistory);
+    co_await effects.persist(database, check == HistoryCheck::Conflict);
 }
 
 void Owner::committed(ruvia::web_worker_context& context, Batch& batch, Effects& effects) {
@@ -595,14 +738,7 @@ void Owner::committed(ruvia::web_worker_context& context, Batch& batch, Effects&
     std::size_t samples = 0;
     for (auto& work : batch) {
         const auto& state = states_.at(work.deviceId);
-        // 迟到、重投和纯历史样本不能撤销已经登记的离线边界。
-        if (work.expired || work.evaluated) {
-            auto due = state.calculation.deadline();
-            if (work.offlineAt && (!due || *work.offlineAt < *due)) {
-                due = work.offlineAt;
-            }
-            deadlines_.schedule(work.deviceId, due);
-        }
+        deadlines_.schedule(work.deviceId, work.next);
         samples += work.samples.size();
         for (auto& delivery : work.samples) {
             delivery.settle(delivery.sample.historyOnly || delivery.sample.linkId == state.link);
@@ -662,6 +798,7 @@ ruvia::task<void> Owner::prepare(ruvia::db_executor database, LayoutCache& layou
                 return false;
             }
             deadlines_.schedule(work.deviceId, std::nullopt);
+            failed_.erase(work.deviceId);
             sync_.forget(work.deviceId);
             if (work.samples.empty()) {
                 buffer_->finished(work.deviceId, 0);
@@ -695,9 +832,39 @@ ruvia::task<Owner::DeviceIds> Owner::expiring(ruvia::db_executor database, const
     return derived::stillConfigured(database, std::move(triggers));
 }
 
+const Owner::FailedDeadlines* Owner::deferredDeadlines(Work& work, std::int64_t now) {
+    auto it = failed_.find(work.deviceId);
+    if (it == failed_.end()) {
+        return nullptr;
+    }
+    auto& failed = it->second;
+    // 同一设备的多个失败规则分开复核，避免一个永久错误压住其他规则。
+    if (work.expired) {
+        if (failed.window && *failed.window <= now) {
+            failed.window.reset();
+        } else if (!failed.rules.empty()) {
+            auto retry = std::ranges::min_element(failed.rules, {}, &alert::DeferredRules::value_type::second);
+            if (retry->second <= now) {
+                failed.rules.erase(retry);
+            }
+        }
+    }
+    if (!failed.window && failed.rules.empty()) {
+        failed_.erase(it);
+        return nullptr;
+    }
+    work.next = failed.window;
+    for (const auto& [id, at] : failed.rules) {
+        earlier(work.next, at);
+    }
+    return &failed;
+}
+
 void Owner::apply(Work& work, DeviceState& state, bool configured, std::int64_t now, Effects& effects) {
     work.evaluated = false;
-    work.offlineAt.reset();
+    work.next.reset();
+    const auto* failed = failed_.empty() ? nullptr : deferredDeadlines(work, now);
+    const auto* deferred = failed ? &failed->rules : nullptr;
     const auto stored = effects.history.size();
     const auto reported = effects.deltas.size();
     effects.updated.clear();
@@ -725,7 +892,7 @@ void Owner::apply(Work& work, DeviceState& state, bool configured, std::int64_t 
         if (id && state.processed(*id)) {
             continue;
         }
-        const bool checkpoint = observe(work, state, sample, effects);
+        const bool checkpoint = observe(work, state, sample, now, effects);
         save = save || checkpoint;
         if (id) {
             // 首条可重投的上报建立恢复游标，此前设备可能只轮询过。
@@ -733,7 +900,7 @@ void Owner::apply(Work& work, DeviceState& state, bool configured, std::int64_t 
             state.remember({ *id, checkpoint ? 0 : sample.observedAtMs, sample.occurredAtMs });
         }
     }
-    if (work.expired && effects.deltas.size() == reported) {
+    if (work.expired && !(failed && failed->window) && effects.deltas.size() == reported) {
         // 重投、补历史等不能推迟窗口到期。停报期间定义变化则关闭旧窗口。
         // 迟到样本也可能更换派生计划，不能把旧计划的配置核对结果用于新窗口。
         for (int step = 0; step < kExpiriesPerCommit && state.calculation.deadline().value_or(now + 1) <= now; ++step) {
@@ -741,14 +908,18 @@ void Owner::apply(Work& work, DeviceState& state, bool configured, std::int64_t 
             if (!configured) {
                 state.calculation = {};
             } else if (auto output = state.calculation.expire()) {
-                (void)observe(work, state, *output, effects);
+                (void)observe(work, state, *output, now, effects, deferred);
             }
         }
     }
     if (work.expired && !work.evaluated) {
-        if (const auto* rules = alerts_.find(work.deviceId); rules && rules->offline) {
-            work.offlineAt = alerts_.evaluate(*rules, work.deviceId, {}, state, now, {}, effects.alerts);
-        }
+        const auto* rules = alerts_.find(work.deviceId);
+        state.offlineAt = rules && rules->offline ? alerts_.evaluate(*rules, work.deviceId, {}, state, now, now, {}, effects.alerts, deferred) : std::nullopt;
+    }
+    // SL651 空活动之后的迟到帧仍可改变窗口；离线截止只由实际告警求值改变。
+    earlier(work.next, state.offlineAt);
+    if (!failed || !failed->window) {
+        earlier(work.next, state.calculation.deadline());
     }
     if (effects.history.size() != stored) {
         effects.historic.push_back(work.deviceId);
@@ -766,7 +937,7 @@ void Owner::apply(Work& work, DeviceState& state, bool configured, std::int64_t 
 
 // 合并一条样本及其派生值。返回是否必须同时保存快照：只有已入历史且不早于当前活动时间的
 // 样本，才能在恢复时由历史重放。
-bool Owner::observe(Work& work, DeviceState& state, Sample& sample, Effects& effects) {
+bool Owner::observe(Work& work, DeviceState& state, Sample& sample, std::int64_t now, Effects& effects, const alert::DeferredRules* deferred) {
     const auto& deviceId = work.deviceId;
     state.sequence(sample);
     const bool late = sample.observedAtMs < state.reported;
@@ -798,35 +969,25 @@ bool Owner::observe(Work& work, DeviceState& state, Sample& sample, Effects& eff
         }
         frames[count++] = std::move(frame);
     }
-    if (rules) {
-        work.offlineAt = alerts_.evaluate(*rules, deviceId, previous, state, sample.observedAtMs, std::span(frames).first(count), effects.alerts);
+    if (!late) {
+        state.offlineAt = rules ? alerts_.evaluate(*rules, deviceId, previous, state, sample.observedAtMs, now, std::span(frames).first(count), effects.alerts, deferred) : std::nullopt;
     }
-    if (count && snapshot_->subscribed->contains(deviceId)) {
+    if (count) {
         // 最后一帧（含派生值）应用完毕后，投递端才能复用该事件的实时视图。
-        effects.deltas.back().reportId = effects.events.add(*frames.front(), sample.deviceCode);
+        effects.deltas.back().reportId = effects.events.add(*frames.front(), sample.deviceCode, *snapshot_->subscribed, now);
     }
     return late || !stored || sample.source == "derived";
 }
 
 void Owner::announce(ruvia::web_worker_context& context, Effects& effects) {
     if ((!effects.deltas.empty() || !effects.historic.empty()) && fanout_.wanted()) {
-        const auto encode = [](const auto& ids) {
-            return ids.size() > message::live::kMaximumIds ? std::string(Changes::kEverything) : message::live::joinIds(ids);
-        };
-        auto changes = std::make_shared<Changes>();
-        changes->deltas = std::move(effects.deltas);
-        changes->realtime = encode(effects.realtime);
-        changes->history = encode(effects.historic);
-        fanout_.publish(context, changes);
+        fanout_.publish(context, effects.changes(true));
     }
     if (effects.alertIds) {
         common::changed(context, topic::kAlert, *effects.alertIds);
     }
     if (effects.alertIds || !effects.events.empty()) {
         common::reportsReady(context);
-    }
-    if (reaction_ && sync_.pending()) {
-        reaction_->notify();
     }
 }
 
@@ -837,14 +998,35 @@ void Owner::discard(const Batch& batch) {
     }
 }
 
+void Owner::retryDeadline(Work& work, const Effects& effects, std::string_view reason) {
+    LOG_ERROR << "device deadline failed: device=" << work.deviceId << " reason=" << reason;
+    const auto now = message::utcNowMilliseconds();
+    const auto retry = now + kRetryDelayLimit.count();
+    auto next = std::optional{ retry };
+    if (effects.flushing) {
+        if (effects.snapshots.size()) {
+            // 窗口写入与本轮告警一起回滚。暂缓窗口，单独按库内状态复核离线条件。
+            failed_[work.deviceId].window = retry;
+            if (const auto* rules = alerts_.find(work.deviceId); rules && rules->offline) {
+                next = now + kRetryDelay.count();
+            }
+        } else if (!effects.alerts.empty()) {
+            next = effects.alerts.defer(failed_[work.deviceId].rules, retry, now + kRetryDelay.count());
+        }
+        if (work.next) {
+            earlier(next, *work.next > now ? *work.next : now + kRetryDelay.count());
+        }
+    }
+    deadlines_.schedule(work.deviceId, next);
+    buffer_->finished(work.deviceId, 0);
+}
+
 void Owner::drop(Work& work, std::string_view reason) {
     for (auto& delivery : work.samples) {
         LOG_ERROR << "telemetry sample discarded: device=" << work.deviceId << " acquisition=" << delivery.sample.acquisitionId << " reason=" << reason;
         delivery.settle(false);
     }
-    if (work.samples.empty()) {
-        LOG_ERROR << "device deadline failed: device=" << work.deviceId << " reason=" << reason;
-    } else if (work.expired) {
+    if (work.expired) {
         reviews_.insert(work.deviceId);
     }
     diagnostics_.incrementCounter("iot_engine_telemetry_discarded_total", work.samples.size());
@@ -853,37 +1035,8 @@ void Owner::drop(Work& work, std::string_view reason) {
 
 ruvia::task<void> Owner::react(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
     infra::WakeLatch wake(context.worker());
-
-    struct Binding final {
-        Owner& owner;
-
-        ~Binding() { owner.reaction_ = nullptr; }
-    } binding{ *this };
-
-    reaction_ = &wake;
     ready.markReady();
-    std::chrono::milliseconds delay = kRetryDelay;
-    while (!stop.stop_requested()) {
-        if (!sync_.pending()) {
-            (void)co_await wake.wait({ .stop_token_ = stop });
-            continue;
-        }
-        bool failed = false;
-        try {
-            co_await sync_.submit(context, stop);
-            delay = kRetryDelay;
-        } catch (const std::exception& error) {
-            if (stop.stop_requested()) {
-                break;
-            }
-            LOG_WARN << "telemetry follow-up failed: " << error.what();
-            failed = true;
-        }
-        if (failed) {
-            (void)co_await ruvia::sleep_for(context.worker(), delay, stop);
-            delay = (std::min)(delay * 2, kRetryDelayLimit);
-        }
-    }
+    co_await sync_.submit(context, wake, stop);
 }
 
 } // namespace service::telemetry

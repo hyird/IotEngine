@@ -143,6 +143,12 @@ function(fixture_write_configuration)
             "ZLM_SRT_PORT=0")
     endif()
     list(APPEND values ${SETTINGS})
+    if(MANAGED AND "$ENV{IOT_TEST_DB_PROXY}" STREQUAL "1")
+        # Only the managed engine connects through the fault injector. Assertions use the real server.
+        math(EXPR proxy_port "${API_PORT} + 1")
+        list(APPEND values "DB_HOST=127.0.0.1" "DB_PORT=${proxy_port}")
+        set(ENV{IOT_TEST_DB_PROXY_PORT} "${proxy_port}")
+    endif()
 
     # Later entries override earlier ones with the same name.
     set(names "")

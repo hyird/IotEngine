@@ -50,7 +50,6 @@ async function verifyReady(
         'outbox',
         'config-reconciler',
         'command-results',
-        'gb28181-projector',
         'firmware-cleanup',
     ]) {
         assert(workerComponents.includes(name), `missing Worker component: ${name}`);

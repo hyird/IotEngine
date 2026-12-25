@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "service/common/collector/protocol_task.h"
+#include "service/features/collector/collector.types.h"
 #include "service/features/collector/command/inbox.h"
 #include "service/features/packet_log/packet_log.types.h"
 
@@ -26,7 +27,7 @@ class CollectorCommandProcessor final {
     void track(message::ProtocolTask&& task);
 
     // 协议队列可能排在长轮询之后；时限只约束第一次写入，不阻止后续回读。
-    [[nodiscard]] bool startSend(std::string_view commandId, std::int64_t nowMs);
+    [[nodiscard]] bool startSend(std::string_view commandId, std::int64_t nowMs, CommandStep step);
 
     void startBroadcast(const message::ProtocolTask& task, std::size_t targets);
 

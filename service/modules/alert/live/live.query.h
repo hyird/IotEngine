@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <optional>
 #include <string>
 #include <vector>
@@ -15,6 +16,16 @@
 
 namespace service::alert {
 
+// The SQL lower bound and its expiry must describe the same UTC day.
+struct AlertStatsWindow final {
+    std::chrono::sys_days day;
+    std::chrono::steady_clock::time_point expires;
+
+    constexpr AlertStatsWindow(std::chrono::system_clock::time_point now, std::chrono::steady_clock::time_point local)
+        : day(std::chrono::floor<std::chrono::days>(now)),
+          expires(local + std::chrono::ceil<std::chrono::steady_clock::duration>(day + std::chrono::days{ 1 } - now)) {}
+};
+
 // The request coroutine owns this query for the entire serveLive call.
 class AlertLiveQuery final {
   public:
@@ -24,11 +35,12 @@ class AlertLiveQuery final {
   private:
     ruvia::task<std::string> snapshot(service::middleware::RequestContext& request);
     ruvia::task<std::optional<std::string>> update(service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes);
-    static ruvia::task<std::string> stats(service::middleware::RequestContext& request);
+    ruvia::task<std::string> stats(service::middleware::RequestContext& request);
 
     const AlertListQuery& parameters_;
     service::middleware::LiveCollection records_{ true };
     std::vector<ruvia::uuid> visibleIds_;
+    std::chrono::steady_clock::time_point nextDay_{};
 };
 
 } // namespace service::alert

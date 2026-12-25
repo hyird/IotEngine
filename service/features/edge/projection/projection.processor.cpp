@@ -23,7 +23,7 @@ ruvia::task<bool> EdgeProjector::ownsSession(ruvia::upgraded_context& context, c
 
 ruvia::task<void> EdgeProjector::recoverConfiguration(ruvia::upgraded_context& context, acquisition::NodeAcquisition& node) {
     co_await acquisition::AcquisitionProcessor::refresh(context, node);
-    if (co_await ConfigSnapshotPublisher::recover(context, node.nodeId(), node.candidate())) {
+    if (co_await ConfigSnapshotPublisher::recover(context, node.nodeId(), node.sessionEpoch(), node.candidate())) {
         node.invalidate();
     }
 }
@@ -82,7 +82,6 @@ ruvia::task<Projected> EdgeProjector::projectCommandResult(ruvia::upgraded_conte
 }
 
 ruvia::task<Projected> EdgeProjector::project(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, acquisition::NodeAcquisition& node, const pb::Envelope& envelope) {
-    const auto& nodeId = identity.nodeId;
     const auto receivedAtMs = service::message::utcNowMilliseconds();
     switch (envelope.payload_case()) {
         // 心跳和能力整份替换节点状态，已被新会话取代的连接不得覆盖新会话的上报。
@@ -100,7 +99,7 @@ ruvia::task<Projected> EdgeProjector::project(ruvia::upgraded_context& context, 
             }
             break;
         case pb::Envelope::kDtuStatus:
-            co_await NodeSnapshotProjection::saveDtuStatus(context, nodeId, envelope.dtu_status());
+            co_await NodeSnapshotProjection::saveDtuStatus(context, identity, envelope.dtu_status());
             break;
         case pb::Envelope::kExternalIoStatus:
             co_await NodeSnapshotProjection::saveIoState(context, identity, envelope.sequence(), envelope.external_io_status());
@@ -110,7 +109,7 @@ ruvia::task<Projected> EdgeProjector::project(ruvia::upgraded_context& context, 
             break;
         case pb::Envelope::kNetworkConfigResult:
             if (co_await ownsSession(context, identity)) {
-                co_await TaskResultProjection::saveNetworkResult(context, nodeId, envelope.network_config_result());
+                co_await TaskResultProjection::saveNetworkResult(context, identity, envelope.network_config_result());
             }
             break;
         case pb::Envelope::kVpnConfigResult:
@@ -122,16 +121,23 @@ ruvia::task<Projected> EdgeProjector::project(ruvia::upgraded_context& context, 
             }
             break;
         case pb::Envelope::kModemControlResult:
-            co_await TaskResultProjection::saveModemResult(context, nodeId, envelope.modem_control_result());
+            co_await TaskResultProjection::saveModemResult(context, identity, envelope.modem_control_result());
             break;
         case pb::Envelope::kPlatformConfigResult:
-            co_await TaskResultProjection::savePlatformResult(context, nodeId, envelope.platform_config_result());
+            co_await TaskResultProjection::savePlatformResult(context, identity, envelope.platform_config_result());
             break;
         case pb::Envelope::kConfigApplied:
-            co_await TaskResultProjection::saveConfigApplied(context, nodeId, envelope.config_applied());
+            if (co_await ownsSession(context, identity)) {
+                co_await TaskResultProjection::saveConfigApplied(context, identity, envelope.config_applied());
+                node.invalidate();
+            }
             break;
         case pb::Envelope::kConfigRejected:
-            co_await TaskResultProjection::saveConfigRejected(context, nodeId, envelope.config_rejected());
+            if (co_await ownsSession(context, identity)) {
+                co_await TaskResultProjection::saveConfigRejected(context, identity, envelope.config_rejected());
+                // 投递截止与持久化互相独立。只有提交后重新读取，才能回到节点仍在使用的版本。
+                node.invalidate();
+            }
             break;
         case pb::Envelope::kTelemetryBatch:
             co_return co_await projectTelemetry(context, identity, node, receivedAtMs, envelope);

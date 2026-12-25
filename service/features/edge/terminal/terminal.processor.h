@@ -1,10 +1,8 @@
 #pragma once
 
 #include <string>
-#include <string_view>
 
 #include <ruvia/context.h>
-#include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 
 #include "service/common/edge/edge.message.h"
@@ -16,7 +14,7 @@ namespace service::edge::terminal_state {
 
 class TerminalProcessor final {
   public:
-    static ruvia::task<std::string> executeBrowserOperation(ruvia::upgraded_context& c, std::string_view operation, const service::message::terminal::Request& input, ruvia::stop_token stop = {});
+    static ruvia::task<std::string> executeBrowserOperation(ruvia::upgraded_context& c, common::EdgeDebugOperation operation, const service::message::terminal::Request& input);
     static ruvia::task<void> saveTerminalData(ruvia::upgraded_context& c, const ConnectionIdentity& session, const pb::TerminalData& data);
     static ruvia::task<void> saveTerminalDataAck(
         ruvia::upgraded_context& c,

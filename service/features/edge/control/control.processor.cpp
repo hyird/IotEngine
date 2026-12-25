@@ -26,7 +26,6 @@
 #include "service/infra/database/commit.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
-#include "service/modules/system/outbox/outbox.tables.entity.h"
 
 namespace service::edge {
 namespace {
@@ -75,20 +74,7 @@ ruvia::db_expr withDelivery(const ruvia::db_expr& metadata, std::string_view mas
     return ruvia::pg_expr::jsonb_set(metadata, { "delivery" }, ruvia::db_expr::call("to_jsonb", { text(sealed) }));
 }
 
-// The node queue is edge_task itself. Outbox retention must not be able to
-// remove an offline node's request, and Redis never receives its secrets.
-ruvia::task<void> stageWake(ruvia::db_transaction& transaction, common::UuidV7State& ids, std::string_view nodeId) {
-    using Event = system::entities::OutboxEventEntity;
-    Event event;
-    event.set<"id">(infra::nextUuidV7(ids))
-        .set<"event_type">(common::kEdgeTaskEvent)
-        .set<"aggregate_type">("edge_node")
-        .set<"aggregate_id">(nodeId)
-        .set<"action">("deliver")
-        .set<"schema_version">(1);
-    (void)co_await transaction.repository<Event>().insert(event);
-}
-
+// edge_task is the queue. Hello drains it even if the node was offline at commit.
 ruvia::task<void> stageTask(ruvia::context& context, ruvia::db_transaction& transaction, common::EdgeTask task) {
     auto envelope = makeEnvelope(context, task.nodeId, message::utcNowMilliseconds());
     const auto* bytes = task.request.data();
@@ -106,7 +92,6 @@ ruvia::task<void> stageTask(ruvia::context& context, ruvia::db_transaction& tran
     auto insert = transaction.repository<Task>().insert_builder();
     insert.insert_from(columns, values.query());
     (void)co_await insert.execute();
-    co_await stageWake(transaction, context.worker_state<common::UuidV7State>(), nodeId);
 }
 
 const std::string* shortRequestId(const pb::Envelope& envelope) {
@@ -279,10 +264,9 @@ ruvia::task<void> NodeCommandDispatcher::returnDurableTask(ruvia::web_worker_con
     // Re-sealing also imports the last pre-upgrade Redis-only frame into PG.
     const auto body = Task::column<"request">().to_expr();
     const auto request = withDelivery(ruvia::pg_expr::json_delete(body, "sessionEpoch"), common::masterSecretKey(context), nodeId, id, envelope);
-    bool restored = false;
-    co_await infra::database::commitAndNotify(
-        ruvia::db(context),
-        [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    (void)co_await infra::database::commitAndNotify(
+        infra::database::onRow<Task>(context, id),
+        [&](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
             auto restore = transaction.repository<Task>().update_builder();
             restore.set(Task::column<"status">().set("pending"))
                 .set(Task::column<"request">().set(request))
@@ -293,14 +277,11 @@ ruvia::task<void> NodeCommandDispatcher::returnDurableTask(ruvia::web_worker_con
                 .and_where(Task::column<"status">() == "running")
                 .and_where(ruvia::pg_expr::json_text_equals(body, "sessionEpoch", std::to_string(identity.epoch)))
                 .and_where(Task::column<"result">().to_expr() == ruvia::db_expr::value("{}").cast(ruvia::db_data_type::jsonb));
-            if ((co_await restore.execute()).affected_rows()) {
-                co_await stageWake(transaction, context.worker_state<common::UuidV7State>(), nodeId);
-                restored = true;
-            }
+            co_return (co_await restore.execute()).affected_rows() != 0;
         },
-        [&] {
+        [&](bool restored) {
             if (restored) {
-                common::outboxReady(context);
+                dispatch::notifyNode(context, nodeId, Queue::Task);
                 common::changed(context, message::live::topic::kEdge, nodeId);
             }
         }
@@ -311,9 +292,8 @@ common::EdgeNodePort nodePort() {
     return common::EdgeNodePort{
         .executeNodeOperation = &NodeCommandDispatcher::executeOperation,
         .stageTask = &stageTask,
-        .deliverTask = [](ruvia::web_worker_context& context, std::string_view nodeId) -> ruvia::task<void> {
+        .notifyTask = [](ruvia::context& context, std::string_view nodeId) {
             dispatch::notifyNode(context, nodeId, Queue::Task);
-            co_return;
         },
     };
 }

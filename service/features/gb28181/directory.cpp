@@ -54,11 +54,13 @@ void Directory::registerDevice(const std::string& id, Owner owner) {
         server = endpoint.server;
         generation = previous.owner.generation;
     }
-    (void)worker.defer_completion([server, id, generation] {
-        if (const auto sip = server.lock()) {
-            sip->invalidateDevice(id, generation);
-        }
-    });
+    if (!worker.defer_completion([server, id, generation] {
+            if (const auto sip = server.lock()) {
+                sip->invalidateDevice(id, generation);
+            }
+        })) {
+        LOG_WARN << "[GB28181] displaced registration lost its Worker, device=" << id;
+    }
 }
 
 void Directory::disconnect(const std::string& id, Owner owner) {
@@ -76,6 +78,10 @@ bool Directory::owns(const std::string& id, Owner owner) const {
 
 bool Directory::current(const ProjectionEvent& event) const {
     const std::lock_guard lock(mutex_);
+    if (const auto* rename = std::get_if<RenameProjection>(&event)) {
+        const auto it = devices_.find(rename->deviceId);
+        return it != devices_.end() && it->second.owner == rename->owner && it->second.online && it->second.ready;
+    }
     if (const auto* device = std::get_if<DeviceProjection>(&event)) {
         const auto it = devices_.find(device->device.id);
         return it != devices_.end() && it->second.owner == device->owner;
@@ -89,6 +95,9 @@ bool Directory::current(const ProjectionEvent& event) const {
 }
 
 bool Directory::committed(const ProjectionEvent& event) {
+    if (std::holds_alternative<RenameProjection>(event)) {
+        return current(event);
+    }
     const std::lock_guard lock(mutex_);
     if (const auto* device = std::get_if<DeviceProjection>(&event)) {
         const auto it = devices_.find(device->device.id);

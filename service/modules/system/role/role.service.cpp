@@ -336,7 +336,7 @@ ruvia::task<void> RoleService::update(ruvia::context& c, std::string_view id, co
     }
     const bool changed = !changes.empty();
     (void)co_await infra::database::commitAndNotify(
-        ruvia::db(c),
+        infra::database::onRow<Role>(c, id),
         [id, operatorId, &body, &changes, changed](ruvia::db_transaction& tx) -> ruvia::task<bool> {
             const bool vpnChanged = co_await verifyRoleChange(tx, id, operatorId, &body);
             if (changed) {

@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <ruvia/task_group.h>
 #include <ruvia/worker_timer.h>
@@ -116,8 +117,14 @@ struct LocalSends final {
         try {
             while (!attempts.empty()) {
                 auto item = attempts.begin();
-                tasks.spawn(send(transport, *item, wake, stop));
-                active.splice(active.end(), attempts, item);
+                // 写回挂起期间不能把新到的退休项混进已经提交的回执批。
+                if (item->retire) {
+                    active.splice(active.end(), attempts, item);
+                    wake.notify();
+                } else {
+                    tasks.spawn(send(transport, *item, wake, stop));
+                    active.splice(active.end(), attempts, item);
+                }
             }
         } catch (...) {
             window.release(attempts);
@@ -128,7 +135,7 @@ struct LocalSends final {
     void collect(ruvia::web_worker_context& context) {
         for (auto it = active.begin(); it != active.end();) {
             auto current = it++;
-            if (!current->completedAtMs) {
+            if (!current->retire && !current->completedAtMs) {
                 continue;
             }
             if (current->completedAtMs > 0) {
@@ -139,6 +146,7 @@ struct LocalSends final {
     }
 
     ruvia::task<void> settle(ruvia::web_worker_context& context, Window& window, const Settled& settled, ruvia::stop_token stop) {
+        bool uncertain = false;
         while (!stop.stop_requested()) {
             if (completed.empty()) {
                 (void)co_await wake.wait({ .stop_token_ = stop });
@@ -157,9 +165,10 @@ struct LocalSends final {
                     continue;
                 }
                 const auto count = co_await persist(context, completed);
-                const bool retryFinished = std::ranges::any_of(completed, [](const Attempt& item) {
-                    return item.previousAttempts && item.completedAtMs > 0 && item.response.error.empty();
-                });
+                // 重交与原事务写相同的进度键或父事件，只有它结束后才能维护指标和保留期。
+                const bool retryFinished = std::exchange(uncertain, false) || std::ranges::any_of(completed, [](const Attempt& item) {
+                                               return item.previousAttempts && (item.retire || (item.completedAtMs > 0 && item.response.error.empty()));
+                                           });
                 window.release(completed);
                 if (!stop.stop_requested()) {
                     window.signal.request();
@@ -172,10 +181,7 @@ struct LocalSends final {
                 if (infra::workerCancelled(context, error)) {
                     break;
                 }
-                // 重交可能只得到 0 行；第一次实际提交的父事件或重试仍须计入维护。
-                if (infra::database::commitUncertain(std::current_exception())) {
-                    settled(0, true);
-                }
+                uncertain |= infra::database::commitUncertain(std::current_exception());
                 LOG_WARN << "open access delivery settlement failed: " << error.what();
             }
             // 提交失败仍占有名额，按原日志 ID 重试，不能重发成功的网络请求。
@@ -204,9 +210,6 @@ ruvia::task<void> dispatch(ruvia::web_worker_context& context, Window& window, r
                 waiter.consume();
                 auto batch = co_await advance(context, window.capacity());
                 deadline = batch.deadline;
-                if (batch.published || batch.retired) {
-                    settled(batch.published, batch.retired);
-                }
                 if (token.stop_requested()) {
                     break;
                 }
@@ -222,10 +225,6 @@ ruvia::task<void> dispatch(ruvia::web_worker_context& context, Window& window, r
             } catch (const std::exception& error) {
                 if (infra::workerCancelled(context, error)) {
                     break;
-                }
-                // 选取时会同时结算已失去授权的事件，此后可能没有剩余截止。
-                if (infra::database::commitUncertain(std::current_exception())) {
-                    settled(0, true);
                 }
                 LOG_WARN << "open access delivery failed: " << error.what();
                 deadline = Clock::now() + kRetryWrite;

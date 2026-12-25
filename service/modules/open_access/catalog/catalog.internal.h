@@ -36,9 +36,15 @@ ruvia::task<void> ensureTargetNameAvailable(service::middleware::RequestContext&
 struct TargetChange final {
     std::string_view keyId;
     std::string_view previousKeyId{};
+    std::string_view targetId{};
+    std::string_view status{};
+    const std::set<std::string, std::less<>>* events{};
+    ruvia::db_predicate transportChanged{};
     bool grants{};
+    bool removed{};
 };
 
+ruvia::db_predicate realtimeGrant();
 ruvia::task<std::string> boundDeviceIds(ruvia::db_transaction& tx, std::string_view keyId, std::string_view previousKeyId = {});
 void invalidateTargets(service::middleware::RequestContext& c, std::string_view deviceIds);
 ruvia::task<void> writeTarget(service::middleware::RequestContext& c, TargetChange change, ruvia::function_ref<ruvia::task<void>(ruvia::db_transaction&)> write);

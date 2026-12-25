@@ -4,12 +4,14 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
-#include <string>
+#include <set>
+#include <string_view>
 
-#include <ruvia/db_result.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
+#include <ruvia/task_group.h>
 #include <ruvia/web_worker.h>
 
 #include "service/features/messaging/messaging.config.h"
@@ -19,18 +21,14 @@
 
 namespace service::messaging::outbox {
 
-struct Acknowledgements final {
-    std::string claimId;
-    std::string ids;
-
-    [[nodiscard]] bool empty() const noexcept { return ids.empty(); }
-};
-
-// 每条有序路径只交接上批已完成的确认，不交接 I/O、连接或协程。
+// 只在挑选期间排除已在途的资源；动作、回执和连接均由认领它们的 Worker 持有。
 struct Queues final {
     struct Actions final {
         infra::WorkSignal signal{ true };
-        Acknowledgements published;
+        std::mutex mutex;
+        std::set<std::string_view> active;
+        std::size_t count{};
+        std::size_t bytes{};
     } business, vpn;
 
     access::delivery::Window reports;
@@ -64,15 +62,9 @@ class OutboxProcessor {
     enum class Lane : bool { Business,
                              Vpn };
 
-    struct Batch final {
-        std::string claimId;
-        Clock::time_point started;
-        std::optional<ruvia::db_rows> rows;
-        Deadline deadline;
-    };
-
-    ruvia::task<Batch> advance(ruvia::web_worker_context& context, Lane lane, Acknowledgements& previous, bool admit);
-    ruvia::task<void> publish(ruvia::web_worker_context& context, Batch& batch, Acknowledgements& published, const ruvia::stop_token& stop);
+    struct Batch;
+    ruvia::task<Deadline> advance(ruvia::web_worker_context& context, Lane lane, ruvia::task_group& tasks, ruvia::stop_token stop);
+    ruvia::task<void> publish(ruvia::web_worker_context& context, std::unique_ptr<Batch> batch, ruvia::stop_token stop);
     ruvia::task<Deadline> collectMetrics(ruvia::web_worker_context& context);
     ruvia::task<Deadline> cleanup(ruvia::web_worker_context& context);
     void recordPublished(std::uint64_t count);

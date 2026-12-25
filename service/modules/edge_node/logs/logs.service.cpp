@@ -145,9 +145,13 @@ ruvia::task<void> LogService::setLogLevel(service::middleware::RequestContext& c
     const auto withLevel = ruvia::pg_expr::jsonb_set(withLog, { "log", "level" }, ruvia::db_expr::call("to_jsonb", { ruvia::db_expr::value(currentLevel).cast(ruvia::db_data_type::text) }));
     auto updateBuilder = db(c).repository<entities::EdgeNodeEntity>().update_builder();
     updateBuilder.set(entities::EdgeNodeEntity::column<"status">().set(withLevel)).set(entities::EdgeNodeEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid));
-    if ((co_await updateBuilder.execute()).affected_rows() != 0) {
-        common::changed(c, message::live::topic::kEdge, nodeId);
+    // 回执读取之后可能等节点行锁；接管 Hello 会更换代次并写入新设备实际报告的等级。
+    const auto epoch = std::string_view(*session).substr(0, session->find('|'));
+    updateBuilder.and_where(ruvia::pg_expr::json_text_equals(entities::EdgeNodeEntity::column<"capability">().to_expr(), "helloEpoch", epoch));
+    if (!(co_await updateBuilder.execute()).affected_rows()) {
+        common::fail(17019, "节点连接已变更", 409);
     }
+    common::changed(c, message::live::topic::kEdge, nodeId);
 }
 
 } // namespace service::edge_node

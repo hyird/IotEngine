@@ -62,32 +62,12 @@ ruvia::task<std::optional<std::string>> LinkLiveQuery::update(service::middlewar
 }
 
 ruvia::task<std::string> LinkLiveQuery::packets(service::middleware::RequestContext& request) {
-    debugAuthorized_ = false;
     co_await service::middleware::requirePermission(request, "iot:link:edit");
-    auto payload = ruvia::to_json(service::common::ok<LinkDebugPacketsResponse>(co_await LinkDebugService::packets(request, debugLinkId_)));
-    debugAuthorized_ = true;
-    co_return payload;
-}
-
-ruvia::task<std::optional<std::string>> LinkLiveQuery::updatePackets(service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) {
-    const auto* changed = changes.find(topic::kPacketDebug);
-    if (!changed || (*changed && !(*changed)->contains(debugLinkId_))) {
-        co_return std::nullopt;
-    }
-    co_return co_await packets(request);
-}
-
-ruvia::task<void> LinkLiveQuery::keepalive(ruvia::context& c) const {
-    if (debugAuthorized_) {
-        co_await LinkDebugService::extendLease(c, debugLinkId_);
-    }
+    co_return ruvia::to_json(service::common::ok<LinkDebugPacketsResponse>(co_await LinkDebugService::packets(request, debugLinkId_)));
 }
 
 std::vector<service::middleware::LiveChannel> LinkLiveQuery::channels(std::string_view debugLinkId) {
-    if (debugLinkId != debugLinkId_) {
-        debugLinkId_ = debugLinkId;
-        debugAuthorized_ = false;
-    }
+    debugLinkId_ = debugLinkId;
     std::vector<service::middleware::LiveChannel> result;
     result.reserve(debugLinkId_.empty() ? 1 : 2);
     result.push_back({
@@ -108,10 +88,14 @@ std::vector<service::middleware::LiveChannel> LinkLiveQuery::channels(std::strin
             .snapshot = [this](service::middleware::RequestContext& request) {
                 return packets(request);
             },
-            .update = [this](service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) {
-                return updatePackets(request, changes);
-            },
+            .update = {},
             .scopeKey = "packets:" + debugLinkId_,
+            .acceptsId = [this](std::string_view, std::string_view id) {
+                return id == debugLinkId_;
+            },
+            .renewLease = [this](ruvia::context& c) {
+                return LinkDebugService::extendLease(c, debugLinkId_);
+            },
         });
     }
     return result;
@@ -170,9 +154,6 @@ ruvia::task<void> LinkLiveQuery::serve(ruvia::stream_context& c, const LinkListQ
         },
         [&c] {
             (void)service::middleware::requireAuth(c);
-        },
-        [&c, &live] {
-            return live.keepalive(c);
         }
     );
 }

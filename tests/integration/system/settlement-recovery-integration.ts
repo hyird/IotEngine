@@ -89,6 +89,7 @@ try {
     const [{ id: admin }] = await db`SELECT id FROM sys_user WHERE username='admin'`;
     const other = crypto.randomUUID();
     const ordered = crypto.randomUUID();
+    const independent = crypto.randomUUID();
     const point = crypto.randomUUID();
     const token = await issueAccessToken(db, admin, { username: 'admin' });
     const seed = async (target: string) => {
@@ -121,7 +122,8 @@ try {
     await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
         VALUES(${device},${device},${channel},${protocol},'{"device_code":"D1","slave_id":1,"modbus_mode":"TCP"}',${admin}),
               (${other},${other},${channel},${protocol},'{"device_code":"D2","slave_id":2,"modbus_mode":"TCP","remote_control":true}',${admin}),
-              (${ordered},${ordered},${channel},${protocol},'{"device_code":"D3","slave_id":3,"modbus_mode":"TCP"}',${admin})`;
+              (${ordered},${ordered},${channel},${protocol},'{"device_code":"D3","slave_id":3,"modbus_mode":"TCP","remote_control":true}',${admin}),
+              (${independent},${independent},${channel},${protocol},'{"device_code":"D4","slave_id":4,"modbus_mode":"TCP","remote_control":true}',${admin})`;
     await db`INSERT INTO open_access_key(id,name,access_key_prefix,access_key_hash,scopes,created_by)
         VALUES(${key},${key},'test',${key},'["device:command"]',${admin})`;
     await db`INSERT INTO open_access_key_device(access_key_id,device_id) VALUES(${key},${device})`;
@@ -133,6 +135,19 @@ try {
     await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status,
             queue_key,queue_kind,payload,max_length,claimed_at,deadline)
         VALUES(${command},${command},0,${device},'D1','Modbus','AWAITING_RESULT','0','local','{}',100,now(),now())`;
+
+    const pendingLocal = async (target: string, code: string) => {
+        const request = await seed(target);
+        await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status,
+                queue_key,queue_kind,payload,max_length,deadline)
+            VALUES(${request.id},${request.id},0,${target},${code},'Modbus','ACCEPTED',
+                '0','local','{}',100,now()+interval '1 minute')`;
+        return request;
+    };
+    const rejected = async (id: string) => {
+        const [row] = await db`SELECT status,reason FROM command_operation WHERE id=${id}`;
+        return row.status === 'REJECTED' && row.reason === 'command_invalid';
+    };
 
     // The first device has a locked queue head. SKIP LOCKED may bypass that
     // device, not promote its second operation. Unlocking does not publish a wake.
@@ -166,6 +181,9 @@ try {
         await until(ready, 'expiry recovery startup failed');
         await waitForWrite('outbox_event');
 
+        // This unrelated row has no submission, deadline registration or release
+        // notification. Neither replay nor the locked-head retry may claim it.
+        const silent = await pendingLocal(independent, 'D4');
         // The ACCEPTED write committed after startup, but the original reply and wake
         // were lost. The old payload has all transport fields except executionVersion.
         const pending = await seed(other);
@@ -204,6 +222,12 @@ try {
                 pair.every((row) => row.status === 'REJECTED')
             );
         }, 'unlock without a new submission lost or reordered the waiting commands');
+        const [untouched] =
+            await db`SELECT status,claimed_at FROM command_operation WHERE id=${silent.id}`;
+        assert.equal(untouched.status, 'ACCEPTED', 'an unrelated dispatch stole a silent command');
+        assert.equal(untouched.claimed_at, null);
+        await silent.replay();
+        await until(() => rejected(silent.id), 'a targeted replay failed to activate its device');
         await waitForWrite('outbox_event');
         await stop();
         await abortBlockedWrites();
@@ -234,6 +258,17 @@ try {
     assert.equal(JSON.parse(deliveries[0]).deliveryId, event);
     console.log('PASS SIGTERM cancels in-flight writes, preserving command and delivery identity');
 
+    // A previous process may have handed a command off just before dying.
+    // It cannot be sent again, but its deadline must release the next operation.
+    const stale = await seed(independent);
+    const successor = crypto.randomUUID();
+    await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status,
+            queue_key,queue_kind,payload,max_length,claimed_at,created_at,deadline)
+        VALUES(${stale.id},${stale.id},0,${independent},'D4','Modbus','DISPATCHING','0','local','{}',
+               100,now(),now()-interval '1 second',now()+interval '1 second'),
+              (${successor},${stale.id},1,${independent},'D4','Modbus','ACCEPTED','0','local','{}',
+               100,NULL,now(),now()+interval '1 minute')`;
+
     // Fail just the audit write. The running Worker must retry settlement
     // without repeating the HTTP request that the receiver already accepted.
     await gate`BEGIN`;
@@ -260,6 +295,19 @@ try {
     console.log(
         'PASS restart redelivers the original event; write failure only retries settlement'
     );
+
+    await until(
+        () => rejected(successor),
+        'an orphaned dispatch never released the next command on its device'
+    );
+    const [retired] = await db`SELECT prev.status,prev.reason,prev.dispatched_at,
+            prev.deadline<=prev.completed_at AND prev.completed_at<=next.claimed_at AS ordered
+        FROM command_operation prev JOIN command_operation next ON next.request_id=prev.request_id
+        WHERE prev.id=${stale.id} AND next.id=${successor}`;
+    assert.equal(retired.status, 'UNKNOWN');
+    assert.equal(retired.reason, 'result_not_confirmed');
+    assert.equal(retired.dispatched_at, null, 'restart repeated an unconfirmed handoff');
+    assert(retired.ordered, 'the successor overtook the old dispatch or its deadline');
 
     // Restore a committed terminal report whose process died before signalling delivery.
     const done = await seed(device);
@@ -319,6 +367,64 @@ try {
     assert.deepEqual(await redis.send('LRANGE', [queue, '0', '-1']), ['before', 'after']);
     await redis.send('DEL', [queue]);
     console.log('PASS replay recovers committed work, unsent frames expire without a gateway');
+
+    // Hold two different dispatch settlements, then interrupt both writes. A
+    // fresh third device must still run, but a successor may not bypass either.
+    const a = await pendingLocal(other, 'D2');
+    const b = await pendingLocal(ordered, 'D3');
+    let holdingDispatch = false;
+    await db.unsafe(`CREATE FUNCTION test_hold_dispatch() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM pg_advisory_xact_lock_shared(hashtextextended('test_hold_dispatch', 0));
+            RETURN NEW;
+        END $$`);
+    try {
+        await db.unsafe(`CREATE TRIGGER test_hold_dispatch BEFORE UPDATE OF status ON command_operation
+            FOR EACH ROW WHEN (NEW.id IN ('${a.id}', '${b.id}') AND NEW.status = 'REJECTED')
+            EXECUTE FUNCTION test_hold_dispatch()`);
+        await gate`BEGIN`;
+        holdingDispatch = true;
+        await gate`SELECT pg_advisory_xact_lock(hashtextextended('test_hold_dispatch', 0))`;
+        const blocked = async () =>
+            (
+                await gate`SELECT pid FROM pg_locks WHERE locktype='advisory' AND NOT granted
+                AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`
+            ).length;
+        await a.replay();
+        await until(async () => (await blocked()) === 1, 'first settlement did not start');
+        await b.replay();
+        await until(async () => (await blocked()) === 2, 'one blocked device stalled its peer');
+        const interrupted = await abortBlockedWrites();
+        assert.equal(interrupted.length, 2);
+        assert(interrupted.every((row) => row.stopped));
+        await until(async () => (await blocked()) === 2, 'both settlements did not resume');
+        const behind = await pendingLocal(other, 'D2');
+        await behind.replay();
+        const fresh = await pendingLocal(independent, 'D4');
+        await fresh.replay();
+        await until(() => rejected(fresh.id), 'settlement retries starved a fresh notification');
+        const [waiting] =
+            await db`SELECT status,claimed_at FROM command_operation WHERE id=${behind.id}`;
+        assert.equal(waiting.status, 'ACCEPTED');
+        assert.equal(waiting.claimed_at, null, 'a failed settlement released its device early');
+        await gate`COMMIT`;
+        holdingDispatch = false;
+        await until(
+            async () => (await rejected(behind.id)) && (await rejected(b.id)),
+            'settling a failed dispatch did not release its pending successor'
+        );
+        const [order] = await db`SELECT prev.completed_at<=next.claimed_at AS ok
+            FROM command_operation prev, command_operation next
+            WHERE prev.id=${a.id} AND next.id=${behind.id}`;
+        assert(order.ok);
+        console.log(
+            'PASS isolated settlement retries preserve device order without starving new work'
+        );
+    } finally {
+        if (holdingDispatch) await gate`ROLLBACK`;
+        await db.unsafe('DROP TRIGGER IF EXISTS test_hold_dispatch ON command_operation');
+        await db.unsafe('DROP FUNCTION test_hold_dispatch()');
+    }
 } finally {
     try {
         if (running.child.exitCode === null) await stop();

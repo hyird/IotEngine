@@ -311,6 +311,16 @@ std::vector<ProtocolAction> ProtocolEngine::execute(std::string_view connectionI
     return prepared(*current->second.snapshot, capability->execute(std::move(command)));
 }
 
+std::vector<ProtocolAction> ProtocolEngine::cancelSend(std::string_view connectionId, std::string_view commandId) {
+    const auto current = sessions_.find(connectionId);
+    if (current == sessions_.end()) {
+        return {};
+    }
+    auto& entry = current->second;
+    auto* command = entry.session->commandCapability();
+    return command ? prepared(*entry.snapshot, command->cancelSend(commandId)) : std::vector<ProtocolAction>{};
+}
+
 std::vector<ProtocolAction> ProtocolEngine::deadline(std::string_view connectionId, std::uint64_t token) {
     const auto current = sessions_.find(connectionId);
     if (current == sessions_.end()) {

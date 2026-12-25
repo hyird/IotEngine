@@ -27,14 +27,11 @@ class LinkLiveQuery final {
     ruvia::task<std::string> snapshot(service::middleware::RequestContext& request);
     ruvia::task<std::optional<std::string>> update(service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes);
     ruvia::task<std::string> packets(service::middleware::RequestContext& request);
-    ruvia::task<std::optional<std::string>> updatePackets(service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes);
-    ruvia::task<void> keepalive(ruvia::context& c) const;
 
     const LinkListQuery& defaults_;
     LinkFilter filter_;
     service::middleware::LiveCollection visible_{ true };
     std::string debugLinkId_;
-    bool debugAuthorized_{};
 };
 
 } // namespace service::link

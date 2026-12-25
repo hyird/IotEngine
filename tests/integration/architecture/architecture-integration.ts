@@ -244,7 +244,13 @@ try {
     assert.deepEqual(recovered.elements, stale.elements);
     console.log('PASS actual disconnect removes the route independently of the latest sample');
     const responses = await Promise.all(
-        Array.from({ length: 8 }, () => api(`/v1/devices/${device}/commands`, request))
+        Array.from({ length: 8 }, (_, index) =>
+            api(`/v1/devices/${index % 3 ? device : device.toUpperCase()}/commands`, {
+                ...request,
+                idempotency_key:
+                    index % 2 ? request.idempotency_key : request.idempotency_key.toUpperCase(),
+            })
+        )
     );
     assert(
         responses.every((response) => response.status === 200),
@@ -257,6 +263,7 @@ try {
     assert.equal(count[0].count, 1);
     const conflict = await api(`/v1/devices/${device}/commands`, {
         ...request,
+        idempotency_key: request.idempotency_key.toUpperCase(),
         elements: [{ elementId: point, value: '0' }],
     });
     assert.equal(conflict.status, 409, JSON.stringify(conflict));

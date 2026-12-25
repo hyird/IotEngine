@@ -64,6 +64,7 @@ class EdgeLiveQuery final {
     service::message::live::ChangeSet::Ids vpnNodes_;
     service::message::live::ChangeSet::Ids networks_;
     service::message::live::ChangeSet::Ids boundDevices_;
+    std::string detailGroup_;
     std::string ioPayload_;
 };
 

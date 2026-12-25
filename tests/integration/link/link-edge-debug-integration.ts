@@ -330,6 +330,23 @@ try {
         release();
         resume.resolve();
     }
+    const lastPage = await openSnapshotSubscription(
+        `/v1/links/events?keyword=${tag}&page=3&pageSize=1`,
+        token(admin)
+    );
+    streams.push(lastPage);
+    assert.equal((await snapshot(lastPage, 'links')).list[0].id, sibling);
+    await rename(`unrelated-${crypto.randomUUID()}`);
+    const shifted = await snapshot(lastPage, 'links');
+    assert.deepEqual(shifted.list, [], 'a previous-page rename left the old window visible');
+    assert.equal(shifted.total, 2);
+    await rename(originalName);
+    assert.equal((await snapshot(lastPage, 'links')).list[0].id, sibling);
+    await request('DELETE', `/v1/links/${expiring}`);
+    const removed = await snapshot(lastPage, 'links');
+    assert.deepEqual(removed.list, []);
+    assert.equal(removed.total, 2);
+    await lastPage.close();
     await db`DELETE FROM link WHERE id IN (${collectorLinks[0]},${collectorLinks[1]})`;
     console.log('PASS edge links precede manual links in HTTP and SSE across pagination');
 

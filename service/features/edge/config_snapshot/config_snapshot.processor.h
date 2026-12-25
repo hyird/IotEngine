@@ -27,7 +27,7 @@ class ConfigSnapshotPublisher final {
 
     // 节点报告实际版本后调用：目标版本未送达时重发，内容过期时生成新版本。
     // current 只用来判断是否需要恢复，生成时在事务内重新读取。返回是否发现偏差。
-    static ruvia::task<bool> recover(ruvia::upgraded_context& c, std::string_view nodeId, const NodeConfiguration& current);
+    static ruvia::task<bool> recover(ruvia::upgraded_context& c, std::string_view nodeId, std::uint64_t epoch, const NodeConfiguration& current);
 
     // 在同一只读快照中核对候选、节点拒绝回执及必要的恢复版本。
     static ruvia::task<DecoderConfiguration> currentConfiguration(ruvia::upgraded_context& c, std::string_view nodeId, bool hasDecoder);
@@ -60,7 +60,7 @@ class ConfigSnapshotPublisher final {
     template <typename Context>
     static ruvia::task<void> prepare(Context& c, ruvia::db_transaction& transaction, std::string_view eventId, Delivery& delivery);
 
-    static ruvia::task<std::string> prepareRecovery(ruvia::upgraded_context& c, ruvia::db_transaction& transaction, Delivery& delivery);
+    static ruvia::task<std::string> prepareRecovery(ruvia::upgraded_context& c, ruvia::db_transaction& transaction, Delivery& delivery, std::uint64_t epoch);
 
     template <typename Context>
     static ruvia::task<void> deliver(Context& c, std::string_view eventId, const Delivery& delivery);

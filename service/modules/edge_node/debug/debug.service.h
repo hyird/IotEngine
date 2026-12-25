@@ -132,7 +132,13 @@ class DebugConnection final {
 
     ruvia::task<void> execute(std::shared_ptr<debug::Operation> operation);
 
+    ruvia::task<void> closeResource(const std::string& key, debug::ConnectionResource& resource);
+
     ruvia::task<void> closeResources(std::string_view retainedOwner);
+
+    void nodeChanged(std::string_view ids);
+
+    ruvia::task<void> watchNodeSessions();
 
     ruvia::task<void> watchResourceAuthorization(
         service::infra::WakeLatch& confirmWake,
@@ -143,6 +149,7 @@ class DebugConnection final {
     ruvia::websocket& socket_;
     ruvia::pool_lease_scheduler writes_;
     service::infra::WakeLatch authWake_;
+    service::infra::WakeLatch nodeWake_;
     ruvia::task_group tasks_;
     // Connection and task cancellation for handles derived from context_.
     const ruvia::stop_group stop_;

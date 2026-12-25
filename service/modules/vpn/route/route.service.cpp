@@ -1,6 +1,5 @@
 #include "service/modules/vpn/route/route.service.h"
 
-#include <exception>
 #include <utility>
 
 #include <ruvia/db_executor.h>
@@ -116,12 +115,7 @@ ruvia::task<void> VpnRouteService::update(
                 service::common::fail(kAddressConflictErrorCode, "虚拟网段与全局已有网段重叠", 409);
             }
         }
-        auto updateBuilder = transaction.repository<entities::VpnRouteEntity>().update_builder();
-        updateBuilder.set(entities::VpnRouteEntity::column<"virtual_cidr">().set(virtualCidr)).set(entities::VpnRouteEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::VpnRouteEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
-        const auto updated = co_await updateBuilder.execute();
-        if (updated.affected_rows() == 0) {
-            service::common::fail(kNotFoundErrorCode, "VPN 路由不存在", 404);
-        }
+        // Take the peer before its route, in the same order as receipt projection.
         // Fence ACKs for the old mapping now, not after an audit or Hub RPC.
         // A reserved revision has no task yet, even if demand is unchanged.
         using Peer = entities::VpnPeerEntity;
@@ -134,16 +128,19 @@ ruvia::task<void> VpnRouteService::update(
         if (!(co_await reserve.execute()).affected_rows()) {
             service::common::fail(kStateConflictErrorCode, "VPN Peer 已撤销", 409);
         }
+        auto updateBuilder = transaction.repository<entities::VpnRouteEntity>().update_builder();
+        updateBuilder.set(entities::VpnRouteEntity::column<"virtual_cidr">().set(virtualCidr)).set(entities::VpnRouteEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::VpnRouteEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
+        if (!(co_await updateBuilder.execute()).affected_rows()) {
+            service::common::fail(kNotFoundErrorCode, "VPN 路由不存在", 404);
+        }
         networkId = std::move(*current).take<"network_id">();
     };
-    try {
-        co_await db(c).in_transaction(change);
-    } catch (...) {
-        if (!networkId.empty() && infra::database::commitUncertain(std::current_exception())) {
+    co_await infra::database::commitOrRecover(infra::database::onRow<entities::VpnRouteEntity>(c, id), change, [&] {
+        if (!networkId.empty()) {
             common::changed(c, message::vpn::kHubReleaseTopic);
+            common::changed(c, message::live::topic::kVpn, networkId);
         }
-        throw;
-    }
+    });
     if (!networkId.empty()) {
         common::changed(c, message::live::topic::kVpn, networkId);
         co_await reconcileHub(c);

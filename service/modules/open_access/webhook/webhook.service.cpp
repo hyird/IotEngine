@@ -33,18 +33,12 @@ namespace {
 struct WebhookState final {
     std::string accessKeyId;
     std::string name;
-    std::string url;
-    std::string status;
-    std::int64_t timeout{ 5 };
-    bool skipTlsVerify{ false };
-    std::string headers;
-    std::set<std::string, std::less<>> events;
 };
 
 ruvia::task<WebhookState> requireWebhook(service::middleware::RequestContext& c, std::string_view id, std::string_view requiredAction = "write") {
     using Target = entities::OpenDeliveryTargetEntity;
     auto queryBuilder = db(c).repository<Target>().query_builder();
-    queryBuilder.select({ { "access_key_id", sql::text(Target::column<"access_key_id">().to_expr()) }, Target::column<"name">().select(), Target::column<"url">().select(), { "status", sql::text(Target::column<"status">().to_expr()) }, Target::column<"timeout_seconds">().select(), Target::column<"skip_tls_verify">().select(), { "headers", sql::text(Target::column<"headers">().to_expr()) }, { "event_types", sql::text(Target::column<"event_types">().to_expr()) } }).where(activeTarget("webhook", id));
+    queryBuilder.select({ { "access_key_id", sql::text(Target::column<"access_key_id">().to_expr()) }, Target::column<"name">().select() }).where(activeTarget("webhook", id));
     auto row = co_await queryBuilder.get_first();
     if (!row) {
         service::common::fail(kNotFoundErrorCode, "Webhook 不存在", 404);
@@ -52,12 +46,6 @@ ruvia::task<WebhookState> requireWebhook(service::middleware::RequestContext& c,
     WebhookState state;
     state.accessKeyId = std::move(*row).take<"access_key_id">();
     state.name = std::move(*row).take<"name">();
-    state.url = std::move(*row).take<"url">();
-    state.status = std::move(*row).take<"status">();
-    state.timeout = row->get<"timeout_seconds">();
-    state.skipTlsVerify = row->get<"skip_tls_verify">();
-    state.headers = std::move(*row).take<"headers">();
-    state.events = parseStringArray(row->get<"event_types">());
     const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
     if (!actor.superadmin &&
         !co_await service::auth::ResourceAcl::hasAccess(c, actor, "open_webhook", id, requiredAction)) {
@@ -132,7 +120,7 @@ ruvia::task<CreatedWebhook> WebhookService::create(service::middleware::RequestC
             id
         );
     };
-    co_await writeTarget(c, { .keyId = accessKeyId, .grants = true }, insert);
+    co_await writeTarget(c, { .keyId = accessKeyId, .status = status, .events = &events, .grants = true }, insert);
     CreatedWebhook result;
     result.set<"id">(id).set<"accessKeyId">(accessKeyId).set<"name">(name).set<"url">(url).set<"status">(status).set<"timeoutSeconds">(timeout).set<"skipTlsVerify">(skipTlsVerify).set<"headers">(std::move(headerValues)).set<"eventTypes">(std::move(eventValues)).set<"hasSecret">(secret.has_value());
     co_return result;
@@ -149,39 +137,68 @@ ruvia::task<void> WebhookService::update(service::middleware::RequestContext& c,
         }
     }
     const auto name = trimAccessText(payload.get<"name">()).value_or(existing.name);
-    const auto url = trimAccessText(payload.get<"url">()).value_or(existing.url);
-    const auto status = trimAccessText(payload.get<"status">()).value_or(existing.status);
-    const auto timeout = payload.get<"timeoutSeconds">().value_or(existing.timeout);
-    const auto skipTlsVerify = payload.get<"skipTlsVerify">().value_or(existing.skipTlsVerify);
-    const auto headers = payload.get<"headers">() ? ruvia::to_json(*payload.get<"headers">()) : std::move(existing.headers);
-    const auto events = payload.get<"eventTypes">() ? accessStringSet(*payload.get<"eventTypes">()) : std::move(existing.events);
-    const bool secretProvided = payload.is_present<"secret">();
-    const auto secret = trimAccessText(payload.get<"secret">());
+    using Target = entities::OpenDeliveryTargetEntity;
+    const auto status = trimAccessText(payload.get<"status">());
+    const auto events = payload.get<"eventTypes">() ? std::optional(accessStringSet(*payload.get<"eventTypes">())) : std::nullopt;
     co_await ensureTargetNameAvailable(c, "webhook", accessKeyId, name, id);
-    const auto eventJson = ruvia::to_json(accessStrings(events));
+    TargetChange change{ .keyId = accessKeyId, .previousKeyId = existing.accessKeyId, .targetId = id, .status = status ? std::string_view(*status) : std::string_view{}, .events = events ? &*events : nullptr };
+    const auto url = trimAccessText(payload.get<"url">());
+    if (url) {
+        change.transportChanged.or_where(Target::column<"url">() != *url);
+    }
+    if (const auto timeout = payload.get<"timeoutSeconds">()) {
+        change.transportChanged.or_where(Target::column<"timeout_seconds">().to_expr() != *timeout);
+    }
+    if (const auto skip = payload.get<"skipTlsVerify">()) {
+        change.transportChanged.or_where(Target::column<"skip_tls_verify">() != *skip);
+    }
+    const auto headers = payload.get<"headers">() ? ruvia::db_expr::value(ruvia::to_json(*payload.get<"headers">())).cast(ruvia::db_data_type::jsonb) : ruvia::db_expr{};
+    if (payload.get<"headers">()) {
+        change.transportChanged.or_where(Target::column<"headers">().to_expr() != headers);
+    }
+    const auto secret = trimAccessText(payload.get<"secret">());
     const auto encryptedSecret = secret
         ? service::common::encryptPersistedSecret(service::common::masterSecretKey(c), "open_delivery_target:webhook:secret:" + std::string(id), *secret)
         : std::string{};
+    if (payload.is_present<"secret">()) {
+        change.transportChanged.or_where(secret ? sql::boolean(true).is_true() : Target::column<"secret">().is_not_null());
+    }
     auto apply = [&](ruvia::db_transaction& tx) -> ruvia::task<void> {
-        auto updateBuilder = tx.repository<entities::OpenDeliveryTargetEntity>().update_builder();
-        updateBuilder.set(entities::OpenDeliveryTargetEntity::column<"access_key_id">().set(sql::uuid(accessKeyId)))
-            .set(entities::OpenDeliveryTargetEntity::column<"name">().set(name))
-            .set(entities::OpenDeliveryTargetEntity::column<"url">().set(url))
-            .set(entities::OpenDeliveryTargetEntity::column<"status">().set(status))
-            .set(entities::OpenDeliveryTargetEntity::column<"timeout_seconds">().set(timeout))
-            .set(entities::OpenDeliveryTargetEntity::column<"skip_tls_verify">().set(skipTlsVerify))
-            .set(entities::OpenDeliveryTargetEntity::column<"headers">().set(ruvia::db_expr::value(headers).cast(ruvia::db_data_type::jsonb)))
-            .set(entities::OpenDeliveryTargetEntity::column<"event_types">().set(ruvia::db_expr::value(eventJson).cast(ruvia::db_data_type::jsonb)))
-            .set(entities::OpenDeliveryTargetEntity::column<"updated_at">().set_now())
-            .where(activeTarget("webhook", id) && (entities::OpenDeliveryTargetEntity::column<"access_key_id">().to_expr() == sql::uuid(existing.accessKeyId)));
-        if (secretProvided) {
-            updateBuilder.set(entities::OpenDeliveryTargetEntity::column<"secret">().set_null_if_empty(encryptedSecret));
+        auto update = tx.repository<Target>().update_builder();
+        update.set(Target::column<"updated_at">().set_now())
+            .where(activeTarget("webhook", id) && Target::column<"access_key_id">() == existing.accessKeyId);
+        if (payload.get<"accessKeyId">()) {
+            update.set(Target::column<"access_key_id">().set(sql::uuid(accessKeyId)));
         }
-        if ((co_await updateBuilder.execute()).affected_rows() == 0) {
+        if (payload.get<"name">()) {
+            update.set(Target::column<"name">().set(name));
+        }
+        if (url) {
+            update.set(Target::column<"url">().set(*url));
+        }
+        if (status) {
+            update.set(Target::column<"status">().set(*status));
+        }
+        if (const auto timeout = payload.get<"timeoutSeconds">()) {
+            update.set(Target::column<"timeout_seconds">().set(*timeout));
+        }
+        if (const auto skip = payload.get<"skipTlsVerify">()) {
+            update.set(Target::column<"skip_tls_verify">().set(*skip));
+        }
+        if (payload.get<"headers">()) {
+            update.set(Target::column<"headers">().set(headers));
+        }
+        if (events) {
+            update.set(Target::column<"event_types">().set(ruvia::db_expr::value(ruvia::to_json(accessStrings(*events))).cast(ruvia::db_data_type::jsonb)));
+        }
+        if (payload.is_present<"secret">()) {
+            update.set(Target::column<"secret">().set_null_if_empty(encryptedSecret));
+        }
+        if ((co_await update.execute()).affected_rows() == 0) {
             service::common::fail(kNotFoundErrorCode, "Webhook 不存在", 404);
         }
     };
-    co_await writeTarget(c, { .keyId = accessKeyId, .previousKeyId = existing.accessKeyId }, apply);
+    co_await writeTarget(c, std::move(change), apply);
 }
 
 ruvia::task<void> WebhookService::remove(service::middleware::RequestContext& c, std::string_view id) {

@@ -141,6 +141,8 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
 
     std::vector<ProtocolAction> execute(ProtocolCommand request) override;
 
+    std::vector<ProtocolAction> cancelSend(std::string_view commandId) override;
+
     std::vector<ProtocolAction> deadline(std::uint64_t token) override;
 
     std::vector<ProtocolAction> disconnected(std::string_view reason) override;

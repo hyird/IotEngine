@@ -28,7 +28,7 @@
 #include "service/features/edge/control/control.processor.h"
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/gateway/gateway.entity.h"
-#include "service/features/edge/node_snapshot/node_snapshot.processor.h"
+#include "service/features/edge/node_snapshot/node_snapshot.entity.h"
 #include "service/features/edge/projection/projection.processor.h"
 #include "service/features/edge/serial_debug/serial_debug.processor.h"
 #include "service/features/edge/session/session.processor.h"
@@ -106,21 +106,19 @@ ruvia::task<void> storeDebugPacket(ruvia::upgraded_context& c, std::string_view 
     co_await packet_log::DebugPacketProcessor::recordPacket(redis(c), c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, c.worker_state<service::common::UuidV7State>(), linkId, deviceId, packet.direction(), "edge", packet.client_address(), std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(packet.payload().data()), packet.payload().size()), packet.observed_at_ms(), captureLink, captureDevice, std::string(nodeId) + ":" + service::common::uuidText(packet.packet_id()), packet.status(), packet.reason(), parsed.get(), packet.reply_to_packet_id().size() == 16 ? std::string(nodeId) + ":" + service::common::uuidText(packet.reply_to_packet_id()) : std::string{}, packet.has_parsed_value(), packet.payload_offset(), acquisitionId, nodeId, nodeName);
 }
 
-ruvia::task<void> saveLogResult(ruvia::upgraded_context& c, std::string_view nodeId, const pb::LogResult& result) {
-    if (result.request_id().size() != 16) {
-        co_return;
-    }
+ruvia::task<void> saveLogResult(ruvia::upgraded_context& c, const ConnectionIdentity& identity, const pb::LogResult& result) {
+    const auto& nodeId = identity.nodeId;
     service::edge_node::entities::NodeResultRecord record;
     if (!result.SerializeToString(&record.protobufBytes)) {
-        co_return;
+        throw std::runtime_error("cannot serialize node log result");
     }
     const auto id = service::common::uuidText(result.request_id());
     const auto& scope = c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
     const auto key = service::message::edge::logResultKey(scope, id);
     const auto snapshot = service::message::edge::logSnapshotKey(nodeId);
     const auto channel = service::message::live::channel(scope, service::message::live::topic::kEdgeLogs);
-    const std::string_view keys[]{ key, snapshot, channel };
-    const std::string_view args[]{ record.protobufBytes, result.success() ? "1" : "0", nodeId };
+    const std::string_view keys[]{ key, snapshot, channel, identity.sessionKey };
+    const std::string_view args[]{ record.protobufBytes, result.success() ? "1" : "0", nodeId, identity.lease };
     static const ruvia::redis_script script{ kSaveLogResultScript };
     const auto saved = co_await ruvia::redis(c).eval_script(script, keys, args);
     if (saved.kind() != ruvia::redis_value::kind_type::integer) {
@@ -129,16 +127,13 @@ ruvia::task<void> saveLogResult(ruvia::upgraded_context& c, std::string_view nod
 }
 
 template <typename Result>
-ruvia::task<void> saveNodeResult(ruvia::upgraded_context& c, std::string key, const Result& result) {
-    if (result.request_id().size() != 16) {
-        co_return;
-    }
+ruvia::task<void> saveNodeResult(ruvia::upgraded_context& c, const ConnectionIdentity& identity, std::string key, const Result& result) {
     service::edge_node::entities::NodeResultRecord record;
     if (!result.SerializeToString(&record.protobufBytes)) {
         throw std::runtime_error("cannot serialize node control result");
     }
-    const std::string_view keys[]{ key };
-    const std::string_view args[]{ record.protobufBytes };
+    const std::string_view keys[]{ key, identity.sessionKey };
+    const std::string_view args[]{ record.protobufBytes, identity.lease };
     static const ruvia::redis_script script{ kSaveNodeResultScript };
     const auto saved = co_await ruvia::redis(c).eval_script(script, keys, args);
     if (saved.kind() != ruvia::redis_value::kind_type::integer) {
@@ -297,15 +292,35 @@ ruvia::task<std::optional<FirmwareSource>> loadFirmwareSource(
     using ruvia::db_data_type;
     using ruvia::db_expr;
     auto firmwareBuilder = db(context).repository<Task>().query_builder("task");
-    firmwareBuilder.select({ Firmware::column<"storage_path">("firmware").select(), Firmware::column<"size_bytes">("firmware").select() })
+    firmwareBuilder.select({ Firmware::column<"storage_path">("firmware").select(), Firmware::column<"size_bytes">("firmware").select(), { "legacy", ruvia::pg_expr::json_get(Task::column<"request">("task").to_expr(), "sessionEpoch").is_null() } })
         .join<Firmware>(ruvia::db_join_type::inner, "firmware", Firmware::column<"id">("firmware").to_expr().cast(db_data_type::text) == ruvia::pg_expr::json_get_text(Task::column<"request">("task").to_expr(), "firmware_id"))
         .and_where(Task::column<"id">("task").to_expr() == db_expr::value(requestId).cast(db_data_type::uuid))
         .and_where(Task::column<"node_id">("task") == identity.nodeId)
         .and_where(Task::column<"task_type">("task") == "firmware")
         .and_where(deliveredControl(Task::column<"status">("task"), Task::column<"request">("task").to_expr(), identity.epoch));
-    auto row = co_await firmwareBuilder.get_first<Firmware>();
+    auto row = co_await firmwareBuilder.get_first<persistence::FirmwareTransferSource>();
     if (!row || row->get<"storage_path">().empty() || row->get<"size_bytes">() <= 0) {
         co_return std::nullopt;
+    }
+    if (row->get<"legacy">()) {
+        // 仅旧任务可能先请求分片、后报 accepted。第一次读取也要绑定代次，不能跨重连续传。
+        const auto body = Task::column<"request">().to_expr();
+        const auto status = Task::column<"status">();
+        const auto epoch = common::database::text(std::to_string(identity.epoch));
+        auto adopt = db(context).repository<Task>().update_builder();
+        adopt.set(Task::column<"request">().set(ruvia::pg_expr::jsonb_set(body, { "sessionEpoch" }, db_expr::call("to_jsonb", { epoch }))))
+            .set(status.set(db_expr::case_when({ { status == "pending", common::database::text("running") } }, status.to_expr())))
+            .where(Task::column<"id">() == requestId)
+            .and_where(Task::column<"node_id">() == identity.nodeId)
+            .and_where(Task::column<"task_type">() == "firmware")
+            .and_where(status.in({ "pending", "running", "accepted" }))
+            .and_where(ruvia::pg_expr::json_get(body, "delivery").is_null())
+            .and_where(ruvia::pg_expr::json_get(body, "sessionEpoch").is_null())
+            .and_where(persistence::ownsNode(identity));
+        if (!(co_await adopt.execute()).affected_rows()) {
+            co_return std::nullopt;
+        }
+        common::changed(context, message::live::topic::kEdge, identity.nodeId);
     }
     FirmwareSource source;
     source.sizeBytes = static_cast<std::uint64_t>(row->get<"size_bytes">());
@@ -338,14 +353,6 @@ ruvia::task<void> GatewayProcessor::ConnectionRegistration::bind(ruvia::upgraded
 
 GatewayProcessor::ConnectionRegistration::~ConnectionRegistration() {
     dispatcher_.unregisterSession(identity_.nodeId, identity_.epoch);
-}
-
-ruvia::task<Enrollment> GatewayProcessor::acceptHello(ruvia::upgraded_context& c, const pb::Hello& hello) {
-    auto enrollment = co_await projection::NodeSnapshotProjection::saveHello(c, hello, service::message::utcNowMilliseconds());
-    if (enrollment.nodeId.empty()) {
-        co_return co_await loadEnrollment(c, hello.imei());
-    }
-    co_return enrollment;
 }
 
 ConnectionIdentity GatewayProcessor::connectionIdentity(ruvia::upgraded_context& c, std::string nodeId, std::uint64_t epoch) {
@@ -406,17 +413,13 @@ ruvia::task<projection::Projected> GatewayProcessor::acceptPayload(
             co_await terminal_state::TerminalProcessor::saveTerminalClose(c, terminalIdentity, input.terminal_close());
             break;
         case pb::Envelope::kLogResult:
-            co_await saveLogResult(c, identity.nodeId, input.log_result());
+            co_await saveLogResult(c, identity, input.log_result());
             break;
         case pb::Envelope::kModbusGatewayResult:
-            if (input.modbus_gateway_result().request_id().size() == 16) {
-                co_await saveNodeResult(c, service::message::edge::modbusGatewayResultKey(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, identity.nodeId, service::common::uuidText(input.modbus_gateway_result().request_id())), input.modbus_gateway_result());
-            }
+            co_await saveNodeResult(c, identity, service::message::edge::modbusGatewayResultKey(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, identity.nodeId, service::common::uuidText(input.modbus_gateway_result().request_id())), input.modbus_gateway_result());
             break;
         case pb::Envelope::kLogLevelResult:
-            if (input.log_level_result().request_id().size() == 16) {
-                co_await saveNodeResult(c, service::message::edge::logLevelResultKey(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::common::uuidText(input.log_level_result().request_id())), input.log_level_result());
-            }
+            co_await saveNodeResult(c, identity, service::message::edge::logLevelResultKey(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::common::uuidText(input.log_level_result().request_id())), input.log_level_result());
             break;
         default:
             co_return co_await EdgeProjector::project(c, identity, node, input);
@@ -431,6 +434,9 @@ bool GatewayProcessor::queuedEnvelopeIsCurrent(
 ) {
     if (!isTerminal(envelope) && !isControl(envelope) && !isNodeIo(envelope) && !envelope.has_serial_debug_request()) {
         return true;
+    }
+    if (isControl(envelope) && (envelope.node_id().size() != 16 || common::uuidText(envelope.node_id()) != identity.nodeId)) {
+        return false;
     }
     if (envelope.session_epoch() == 0 || envelope.session_epoch() != identity.epoch ||
         envelope.protocol_version() != message::edge::kProtocolVersion) {
@@ -641,12 +647,13 @@ ruvia::task<pb::FirmwareChunk> GatewayProcessor::firmwareChunk(
     co_return chunk;
 }
 
-ruvia::task<Enrollment> GatewayProcessor::loadEnrollment(ruvia::upgraded_context& c, std::string_view imei) {
+ruvia::task<Enrollment> GatewayProcessor::loadEnrollment(ruvia::upgraded_context& c, std::string_view imei, std::uint64_t epoch) {
     using Node = service::edge_node::entities::EdgeNodeEntity;
     auto query = db(c).repository<Node>().query_builder();
     query.select({ Node::column<"id">().select(), Node::column<"enrollment_status">().select() })
         .where(Node::column<"platform_id">() == std::string_view(c.worker_state<service::edge::config::PlatformIdentity>().id))
         .and_where(Node::column<"imei">() == imei)
+        .and_where(persistence::helloEpoch(epoch))
         .lock({ .mode_ = ruvia::db_row_lock::share });
     const auto row = co_await query.get_first();
     if (!row) {

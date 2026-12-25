@@ -149,10 +149,15 @@ void verifyLiveView() {
     const latest::LiveDelta activity[]{ report(decode, "a", 400, R"({"values":{}})") };
     view.update(activity, view.generation());
     require(view.nextDeadline() == 600 && view.cached("a")->online(450), "empty activity failed to rearm online status");
+    const auto other = directory("b", "Modbus", R"({"registers":[]})");
+    (void)view.restore(other, nullptr, view.generation(), 450);
+    const latest::LiveDelta unaffected[]{ report(decode, "b", 410, R"({"values":{}})") };
+    view.update(unaffected, view.generation());
     const auto started = view.generation();
     const std::vector<std::string> changed{ "a" };
     view.invalidate(changed);
-    require(!view.cached("a") && !view.nextDeadline(), "invalidation left a stale deadline or snapshot");
+    require(!view.cached("a") && view.cached("b") && view.nextDeadline() == 610, "targeted invalidation dropped another device or retained a stale timer");
+    require(view.expire(610) == std::vector<std::string>{ "b" } && !view.nextDeadline(), "unrelated online timer was lost or fired twice");
     (void)view.restore(row, &state, started, 150);
     require(!view.cached("a"), "an in-flight checkpoint repopulated an invalidated entry");
     const auto recovering = view.generation();
@@ -242,6 +247,11 @@ void verifyLiveInterests() {
     delivery->include(a);
     delivery->include(unrelated);
     page.reset();
+    realtime.reset();
+    const auto recheck = endpoint.audience({ {}, "a", {} });
+    require(recheck.generation && !recheck.realtime && !recheck.history, "lost commit reply left a delivery-only view stale");
+    require(endpoint.audience({ {}, {}, "a" }).empty(), "history repair invalidated a realtime-only view");
+    realtime = hub->subscribe({ "realtime" }, "user", "session", {});
     auto sameTime = report(decode, "a", 102, R"({"values":{"x":{"value":4}}})", 150);
     sameTime.reportId = ruvia::uuid{ "00000000-0000-7000-8000-000000000002" };
     view.requireReport("a", *sameTime.reportId);

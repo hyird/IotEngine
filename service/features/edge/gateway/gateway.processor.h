@@ -44,10 +44,7 @@ class GatewayProcessor final {
         const ConnectionIdentity& identity_;
     };
 
-    // 优先使用 Hello 写回的注册状态；过时的 Hello 不会覆盖更新的节点快照。
-    static ruvia::task<Enrollment> acceptHello(ruvia::upgraded_context& c, const pb::Hello& hello);
-
-    static ruvia::task<Enrollment> loadEnrollment(ruvia::upgraded_context& c, std::string_view imei);
+    static ruvia::task<Enrollment> loadEnrollment(ruvia::upgraded_context& c, std::string_view imei, std::uint64_t epoch);
 
     [[nodiscard]] static ConnectionIdentity connectionIdentity(ruvia::upgraded_context& c, std::string nodeId, std::uint64_t epoch);
 

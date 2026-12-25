@@ -165,12 +165,22 @@ try {
     const renamed = detailSubscription.next();
     await request('PUT', `/v1/edge-nodes/${node}/name`, { name: `${tag}_renamed` });
     assert.equal((await renamed).data.name, `${tag}_renamed`);
-    await detailSubscription.close();
     const nameStamp = () => db`SELECT updated_at::text AS stamp FROM edge_node WHERE id=${node}`;
     const renamedAt = await nameStamp();
     await request('PUT', `/v1/edge-nodes/${node}/name`, { name: `${tag}_renamed` });
     assert.deepEqual(await nameStamp(), renamedAt, 'repeated rename must not rewrite the row');
     await request('PUT', `/v1/edge-nodes/${node}/group`, { groupId: groups[2] });
+    assert.equal((await detailSubscription.next()).data.groupId, groups[2]);
+    await request('PUT', `/v1/edge-nodes/groups/${groups[0]}`, {
+        name: `${tag}_unrelated`,
+        status: 'enabled',
+    });
+    await request('PUT', `/v1/edge-nodes/groups/${groups[2]}`, {
+        name: `${tag}_related`,
+        parentId: groups[1],
+        status: 'enabled',
+    });
+    assert.equal((await detailSubscription.next()).data.groupName, `${tag}_related`);
     const filtered = await request(
         'GET',
         `/v1/edge-nodes?page=1&pageSize=10&groupId=${groups[2]}&keyword=${tag}&status=approved`
@@ -185,6 +195,8 @@ try {
     );
     await request('DELETE', `/v1/edge-nodes/groups/${groups[2]}`, undefined, 17004);
     await request('PUT', `/v1/edge-nodes/${node}/group`, { groupId: '' });
+    assert.equal((await detailSubscription.next()).data.groupId, '');
+    await detailSubscription.close();
     assert(
         (await request('GET', `/v1/edge-nodes?groupId=ungrouped&keyword=${tag}`)).list.some(
             (row: { id: string }) => row.id === node
@@ -513,6 +525,9 @@ try {
         epoch = 0n,
         captures = 0,
         levelChanges = 0;
+    let captureId: Buffer | undefined;
+    const retiring = new Map<number, Buffer>();
+    let holdReplies = false;
     let gatewayChanges = 0,
         gatewayOrderChanges = 0;
     let gatewayDigest = Buffer.alloc(32, 0x11);
@@ -611,9 +626,18 @@ try {
                 // Managed requests below are completed explicitly, including after reconnect.
                 if (request.has(2)) sendNetworkResult(request.get(1) as Buffer);
             }
+            if (holdReplies) {
+                for (const tag of [68, 74, 91]) {
+                    if (message.has(tag)) {
+                        retiring.set(tag, decode(message.get(tag) as Buffer).get(1) as Buffer);
+                        return;
+                    }
+                }
+            }
             if (message.has(68)) {
                 captures++;
                 const request = decode(message.get(68) as Buffer);
+                captureId = request.get(1) as Buffer;
                 const line = Buffer.concat([
                     field(1, 1789516800000),
                     field(2, 'warn'),
@@ -1086,7 +1110,15 @@ try {
     assert.equal(lines[0].message, 'capture-1');
     assert.equal(lines[0].time, '2026-09-16T00:00:00Z');
     assert.equal(captures, 1);
+    // Neither an unsolicited capture nor a duplicate can overwrite the current snapshot.
+    assert(device && captureId);
+    for (const id of [bytes(crypto.randomUUID()), captureId]) {
+        device.send(envelope(69, Buffer.concat([field(1, id), field(2, 1)])));
+    }
     await request('PUT', `/v1/edge-nodes/${node}/logs/level`, { level: 'warn' });
+    const retained = await subscribe(`/v1/edge-nodes/events?nodeId=${node}&logs=true`, 'logs');
+    assert.deepEqual((await retained.next()).data.lines, lines);
+    await retained.close();
     assert.equal(levelChanges, 1);
     assert.equal(
         (await db`SELECT status->'log'->>'level' AS level FROM edge_node WHERE id=${node}`)[0]
@@ -1128,8 +1160,33 @@ try {
     }
     console.log('PASS ordinary Edge HTTP snapshots available');
 
+    holdReplies = true;
+    const pendingControls = Promise.all([
+        request('POST', `${detailPath}/logs/capture`, undefined, 17019, admin, 409),
+        request('PUT', `${detailPath}/logs/level`, { level: 'debug' }, 17019, admin, 409),
+        request('GET', gatewayPath, undefined, 17019, admin, 409),
+    ]);
+    await until(async () => retiring.size === 3, 'short controls did not reach the owner');
     await disconnect();
+    await pendingControls;
+    holdReplies = false;
     await connect(5, true);
+    // Old request IDs in valid successor envelopes are not responses to successor requests.
+    const capture = retiring.get(68),
+        level = retiring.get(74),
+        gatewayId = retiring.get(91);
+    assert(device && capture && level && gatewayId);
+    device.send(envelope(69, Buffer.concat([field(1, capture), field(2, 1)])));
+    device.send(envelope(75, Buffer.concat([field(1, level), field(2, 1), field(3, 'debug')])));
+    device.send(envelope(92, Buffer.concat([field(1, gatewayId), field(2, 1)])));
+    await request('GET', gatewayPath);
+    const afterHandoff = await subscribe(`/v1/edge-nodes/events?nodeId=${node}&logs=true`, 'logs');
+    assert.deepEqual((await afterHandoff.next()).data.lines, lines);
+    await afterHandoff.close();
+    assert.equal(
+        (await db`SELECT status#>>'{log,level}' AS level FROM edge_node WHERE id=${node}`)[0].level,
+        'info'
+    );
     const getManaged = async () => (await request('GET', detailPath)).capability.managedNetwork;
     await until(
         async () => (await request('GET', detailPath)).capability.networkConfigVersion === 5,

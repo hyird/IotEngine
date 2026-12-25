@@ -79,7 +79,6 @@ struct WorkerHeartbeat final {
 struct DeviceIntake final {
     const WorkerLinks& links;
     const gb28181::Config& gbConfig;
-    gb28181::GbProjectionRuntime& gbProjection;
     infra::WorkerTaskGroup<> tasks;
 
     void start(const infra::WorkerLaunch& launch) {
@@ -92,7 +91,7 @@ struct DeviceIntake final {
             std::exception_ptr failure;
             try {
                 if (gbConfig.enabled) {
-                    gb.emplace(loop, uuid, gbConfig, identity.index, links.gb, gbProjection);
+                    gb.emplace(loop, uuid, gbConfig, identity.index, links.gb, context);
                     co_await gb->initialize();
                 }
                 collector.initialize();
@@ -140,7 +139,6 @@ struct WorkerComponents final {
     edge::SessionDispatchRuntime sessionDispatcherRuntime;
     edge::gateway::FirmwareCleanupRuntime firmwareCleanup;
     vpn::VpnHubRuntime vpnHubRuntime;
-    gb28181::GbProjectionRuntime gbProjection;
     DeviceIntake intake;
     ComponentLifecycle componentLifecycle{ diagnostics };
     ComponentLifecycle intakeLifecycle{ diagnostics };
@@ -154,7 +152,7 @@ struct WorkerComponents final {
           telemetry(diagnostics, *links.policies),
           sessionDispatcherRuntime(links.signals->sessions, links.signals->io),
           firmwareCleanup(edgeConfig.firmwareDirectory, links.signals->firmware),
-          vpnHubRuntime(*vpnHub), intake{ links, gbConfig, gbProjection, {} } {
+          vpnHubRuntime(*vpnHub), intake{ links, gbConfig, {} } {
         diagnostics.identifyWorker(index);
         diagnostics.setGauge("iot_engine_workers", static_cast<std::int64_t>(budget.count));
         liveHub->setAuthRevoke([cache = authSessionCache](std::string_view kind, std::string_view targetId) {
@@ -239,7 +237,6 @@ void registerWorkerLifecycle(WorkerComponents& components, ruvia::web_worker_ref
     lifecycle.addRuntime("telemetry", components.telemetry, worker, { "outbox", "command-results", "open-access-delivery" });
     lifecycle.addRuntime("edge-dispatcher", components.sessionDispatcherRuntime, worker, { "live-queries", "telemetry" });
     lifecycle.addRuntime("vpn", components.vpnHubRuntime, worker, { "live-queries" });
-    lifecycle.addRuntime("gb28181-projector", components.gbProjection, worker, { "live-queries" });
     components.intakeLifecycle.addRuntime("collector", components.intake, worker, {});
 }
 

@@ -43,6 +43,21 @@
 #include "service/utils/expression.h"
 #include "service/utils/network.h"
 
+namespace service::edge::persistence {
+
+ruvia::db_predicate ownsNode(const gateway::ConnectionIdentity& identity, ruvia::db_row_lock mode) {
+    using Node = edge_node::entities::EdgeNodeEntity;
+    ruvia::db_query owner;
+    owner.select(Node::column<"id">().to_expr())
+        .from(Node::table_name())
+        .where(Node::column<"id">().to_expr() == common::database::uuid(identity.nodeId))
+        .and_where(helloEpoch(identity.epoch))
+        .lock({ .mode_ = mode });
+    return ruvia::db_predicate::exists(owner);
+}
+
+} // namespace service::edge::persistence
+
 namespace service::edge::projection {
 namespace {
 
@@ -261,7 +276,8 @@ ruvia::task<InventoryChanges> syncInventory(ruvia::db_transaction& transaction, 
 
 } // namespace
 
-ruvia::task<void> NodeSnapshotProjection::saveDtuStatus(ruvia::upgraded_context& context, std::string_view nodeId, const pb::DtuStatus& status) {
+ruvia::task<void> NodeSnapshotProjection::saveDtuStatus(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, const pb::DtuStatus& status) {
+    const auto& nodeId = identity.nodeId;
     if (status.channel_id().size() != 16) {
         co_return;
     }
@@ -277,12 +293,13 @@ ruvia::task<void> NodeSnapshotProjection::saveDtuStatus(ruvia::upgraded_context&
         co_return;
     }
     auto updateBuilder = dtuStatusUpdate(context, nodeId, service::common::uuidText(status.channel_id()), json, statusOnly);
+    updateBuilder.and_where(persistence::ownsNode(identity));
     if ((co_await updateBuilder.execute()).affected_rows() != 0) {
         common::changed(context, message::live::topic::kEdgeDtu, nodeId);
     }
 }
 
-ruvia::task<gateway::Enrollment> NodeSnapshotProjection::saveHello(ruvia::upgraded_context& context, const pb::Hello& hello, std::int64_t receivedAtMs) {
+ruvia::task<gateway::Enrollment> NodeSnapshotProjection::saveHello(ruvia::upgraded_context& context, const pb::Hello& hello, std::uint64_t epoch, std::int64_t receivedAtMs) {
     using Node = service::edge_node::entities::EdgeNodeEntity;
     const auto candidate = service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>());
     using service::common::database::boolean;
@@ -292,7 +309,7 @@ ruvia::task<gateway::Enrollment> NodeSnapshotProjection::saveHello(ruvia::upgrad
         return ruvia::db_expr::value(static_cast<std::int64_t>(value)).cast(ruvia::db_data_type::big_int);
     };
     const auto vpn = ruvia::pg_expr::jsonb_build_object({ text("supportsVpn"), boolean(false), text("wireguardVersion"), text(std::string_view{}), text("agentVersion"), text(std::string_view{}), text("publicKey"), text(std::string_view{}) });
-    const auto capability = ruvia::pg_expr::jsonb_build_object({ text("derivedOutputTypes"), boolean(hello.supports_derived_output_types()), text("modbusGatewayConfig"), boolean(hello.supports_modbus_gateway_config()), text("modbusGatewayOrder"), boolean(hello.supports_modbus_gateway_order()), text("modbusGateway"), boolean(hello.supports_modbus_gateway()), text("nodeIoControl"), boolean(hello.supports_node_io() && hello.supports_external_io() && hello.supports_external_io_milliamps() && hello.supports_raw_telemetry()), text("networkConfig"), boolean(hello.supports_network_config()), text("firmwareUpdate"), boolean(hello.supports_firmware_update()), text("firmwareStream"), boolean(hello.supports_firmware_stream()), text("platformConfig"), boolean(hello.supports_platform_config()), text("deviceConfig"), boolean(hello.supports_device_config()), text("networkConfigVersion"), integer(hello.network_config_version()), text("modemControl"), boolean(hello.supports_modem_control()), text("commandStartBefore"), boolean(hello.supports_command_start_before()), text("supportsExternalIo"), boolean(hello.supports_external_io() && hello.supports_external_io_milliamps() && hello.supports_raw_telemetry()), text("externalIo"), unsupportedExternalIo(), text("logs"), boolean(hello.supports_logs()), text("terminal"), boolean(false), text("serialDebug"), boolean(false), text("vpn"), vpn });
+    const auto capability = ruvia::pg_expr::jsonb_build_object({ text("helloEpoch"), text(std::to_string(epoch)), text("derivedOutputTypes"), boolean(hello.supports_derived_output_types()), text("modbusGatewayConfig"), boolean(hello.supports_modbus_gateway_config()), text("modbusGatewayOrder"), boolean(hello.supports_modbus_gateway_order()), text("modbusGateway"), boolean(hello.supports_modbus_gateway()), text("nodeIoControl"), boolean(hello.supports_node_io() && hello.supports_external_io() && hello.supports_external_io_milliamps() && hello.supports_raw_telemetry()), text("networkConfig"), boolean(hello.supports_network_config()), text("firmwareUpdate"), boolean(hello.supports_firmware_update()), text("firmwareStream"), boolean(hello.supports_firmware_stream()), text("platformConfig"), boolean(hello.supports_platform_config()), text("deviceConfig"), boolean(hello.supports_device_config()), text("networkConfigVersion"), integer(hello.network_config_version()), text("modemControl"), boolean(hello.supports_modem_control()), text("commandStartBefore"), boolean(hello.supports_command_start_before()), text("supportsExternalIo"), boolean(hello.supports_external_io() && hello.supports_external_io_milliamps() && hello.supports_raw_telemetry()), text("externalIo"), unsupportedExternalIo(), text("logs"), boolean(hello.supports_logs()), text("terminal"), boolean(false), text("serialDebug"), boolean(false), text("vpn"), vpn });
     const auto signal = ruvia::pg_expr::jsonb_build_object({ text("csq"), integer(hello.signal_csq()), text("rssiDbm"), integer(hello.signal_rssi_dbm()), text("percent"), integer(hello.signal_percent()) });
     const auto mobile = ruvia::pg_expr::jsonb_build_object({ text("available"), boolean(hello.modem_available()), text("simState"), text(simState(hello.sim_state())), text("iccid"), text(hello.iccid()), text("signal"), signal, text("registered"), boolean(hello.mobile_registered()), text("registrationStatus"), integer(hello.mobile_registration_status()), text("apn"), text(hello.apn()), text("operator"), text(hello.mobile_operator()), text("connected"), boolean(hello.mobile_connected()), text("ipv4"), text(hello.mobile_ipv4()) });
     const auto config = ruvia::pg_expr::jsonb_build_object({ text("activeVersion"), integer(hello.last_applied_config_version()), text("desiredVersion"), integer(0), text("state"), text("idle"), text("message"), text(std::string_view{}) });
@@ -437,6 +454,7 @@ ruvia::task<void> NodeSnapshotProjection::saveHeartbeat(ruvia::upgraded_context&
     previous.select({ Node::column<"id">().as("node_id"), modem.as("old_modem"), connection.as("old_connection"), configuration.as("old_config"), log.as("old_log"), { "confirmed", confirmed } })
         .from(Node::table_name())
         .where(Node::column<"id">().to_expr() == uuid(nodeId))
+        .and_where(persistence::helloEpoch(identity.epoch))
         .and_where(Node::column<"last_seen_at">().is_null() || Node::column<"last_seen_at">().to_expr() <= receivedAt)
         .lock({ .mode_ = ruvia::db_row_lock::update });
     const auto changed = modem.is_distinct_from(Expr::table_column("previous", "old_modem")) ||
@@ -531,13 +549,9 @@ ruvia::task<bool> NodeSnapshotProjection::saveCapabilities(ruvia::upgraded_conte
         using service::common::database::text;
         const auto negotiated = ruvia::pg_expr::json_text_equals(capabilityColumn, "supportsExternalIo", "true");
         const auto ioValue = db_expr::case_when({ { negotiated, db_expr::value(ruvia::to_json(io)).cast(db_data_type::jsonb) } }, unsupportedExternalIo());
-        std::vector<ruvia::db_expr> capabilityFields{
+        const auto acquisition = ruvia::pg_expr::jsonb_build_object({
             text("protocols"),
             db_expr::value(ruvia::to_json(supported)).cast(db_data_type::jsonb),
-            text("terminal"),
-            (ruvia::db_expr::value(report.ttyd_available())).cast(ruvia::db_data_type::boolean),
-            text("serialDebug"),
-            (ruvia::db_expr::value(report.supports_serial_debug())).cast(ruvia::db_data_type::boolean),
             text("dtu"),
             (ruvia::db_expr::value(report.supports_dtu())).cast(ruvia::db_data_type::boolean),
             text("derivedPoints"),
@@ -546,13 +560,20 @@ ruvia::task<bool> NodeSnapshotProjection::saveCapabilities(ruvia::upgraded_conte
             (ruvia::db_expr::value(derivedLevel)).cast(ruvia::db_data_type::integer),
             text("externalIo"),
             ioValue,
+        });
+        const auto withAcquisition = ruvia::pg_expr::json_concat(capabilityColumn, acquisition);
+        std::vector<ruvia::db_expr> capabilityFields{
+            text("terminal"),
+            (ruvia::db_expr::value(report.ttyd_available())).cast(ruvia::db_data_type::boolean),
+            text("serialDebug"),
+            (ruvia::db_expr::value(report.supports_serial_debug())).cast(ruvia::db_data_type::boolean),
         };
         if (report.has_vpn()) {
             capabilityFields.push_back(text("vpn"));
             capabilityFields.push_back(ruvia::pg_expr::jsonb_build_object({ text("supportsVpn"), ruvia::db_expr::value(report.vpn().supports_vpn()).cast(ruvia::db_data_type::boolean), text("wireguardVersion"), text(report.vpn().wireguard_version()), text("agentVersion"), text(report.vpn().agent_version()), text("publicKey"), text(vpnPublicKey) }));
         }
         // The report replaces this section in full. Missing or invalid data no longer authorizes network presets.
-        const auto withoutManagedNetwork = capabilityColumn - text("managedNetwork");
+        const auto withoutManagedNetwork = withAcquisition - text("managedNetwork");
         auto updatedCapability = withoutManagedNetwork;
         if (const auto reported = report.has_managed_network() ? managedNetwork(report.managed_network()) : std::nullopt) {
             using Type = ruvia::db_data_type;
@@ -578,9 +599,11 @@ ruvia::task<bool> NodeSnapshotProjection::saveCapabilities(ruvia::upgraded_conte
         current.select({
                            { "new_session", newSession },
                            { "changed", capabilityColumn.is_distinct_from(proposed) },
+                           { "configuration_changed", capabilityColumn.is_distinct_from(withAcquisition) },
                            { "vpn_changed", vpnChanged },
                        })
             .where(Node::column<"id">() == nodeId)
+            .and_where(persistence::helloEpoch(identity.epoch))
             .and_where(Node::column<"last_seen_at">().is_null() || Node::column<"last_seen_at">().to_expr() <= receivedTimestamp(receivedAtMs))
             .lock({ .mode_ = ruvia::db_row_lock::update });
         const auto delta = co_await current.get_first<persistence::CapabilityDelta>();
@@ -590,8 +613,8 @@ ruvia::task<bool> NodeSnapshotProjection::saveCapabilities(ruvia::upgraded_conte
 
         const auto inventory = co_await syncInventory(transaction, nodeId, report);
         const bool changed = delta->get<"changed">();
-        const bool configurationChanged = changed || delta->get<"new_session">();
-        if (configurationChanged) {
+        const bool configurationChanged = delta->get<"configuration_changed">() || delta->get<"new_session">();
+        if (changed || delta->get<"new_session">()) {
             auto update = transaction.repository<Node>().update_builder();
             update.set(Node::column<"capability">().set(ruvia::pg_expr::json_concat(changed ? proposed : capabilityColumn, ruvia::pg_expr::jsonb_build_object({ text("reportEpoch"), text(epoch) }))))
                 .where(Node::column<"id">() == nodeId);
@@ -610,21 +633,14 @@ ruvia::task<bool> NodeSnapshotProjection::saveCapabilities(ruvia::upgraded_conte
         enqueued = notifyVpn;
         co_return Outcome{ changed || inventory.any, configurationChanged };
     };
-    Outcome outcome;
-    try {
-        outcome = co_await ruvia::db(context).in_transaction(project);
-    } catch (...) {
-        if (enqueued && infra::database::commitUncertain(std::current_exception())) {
+    const auto outcome = co_await infra::database::commitAndNotify(infra::database::onRow<Node>(context, nodeId), project, [&](const Outcome& result) {
+        if (enqueued) {
             common::vpnOutboxReady(context);
         }
-        throw;
-    }
-    if (enqueued) {
-        common::vpnOutboxReady(context);
-    }
-    if (outcome.nodeChanged) {
-        common::changed(context, message::live::topic::kEdge, nodeId);
-    }
+        if (result.nodeChanged) {
+            common::changed(context, message::live::topic::kEdge, nodeId);
+        }
+    });
     co_return outcome.configurationChanged;
 }
 

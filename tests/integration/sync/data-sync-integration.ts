@@ -623,6 +623,14 @@ try {
         '20',
         'deadband sample moved the synced baseline'
     );
+    const insideSources = await sources();
+    assert.equal(insideSources[rule.id].value, '23', 'deadband hid a changed recovery value');
+    await sampleAcknowledged((await send(23, 1050)).recordId);
+    assert.deepEqual(
+        await sources(),
+        insideSources,
+        'an equal deadband sample rewrote its recovery key'
+    );
     const late = await send(500, -60000);
     await processed(late.recordId);
     assert.equal(commands().length, 1, 'late sample was written');
@@ -643,6 +651,9 @@ try {
     await ok('PUT', `/v1/sync/rules/${rule.id}`, rulePayload({ name: `${tag}-renamed` }));
     assert.deepEqual(await state(rule.id), beforeRename, 'renaming a rule erased its baseline');
     assert.deepEqual(await sources(), saved, 'renaming a rule discarded a valid recovery key');
+    await rulesApplied();
+    await sampleAcknowledged((await send(30, 2500)).recordId);
+    assert.deepEqual(await sources(), saved, 'rebinding an unchanged rule lost the stored source');
 
     // 禁用不写；重新启用后下一样本重新建立基线并写入。
     await ok('PUT', `/v1/sync/rules/${rule.id}`, rulePayload({ status: 'disabled' }));
@@ -728,8 +739,14 @@ try {
         failure.error.length > 0 && failure.command === null,
         `offline failure lacks an error: ${JSON.stringify(failure)}`
     );
+    const beforeRepeat = await sources();
     const repeated = await send(90, 6000);
     await processed(repeated.recordId);
+    assert.deepEqual(
+        await sources(),
+        beforeRepeat,
+        'an equal source refreshed submitted or rejected rules'
+    );
     const afterRepeat = await state(offlineRule.id);
     assert.equal(
         String(afterRepeat.synced_at),
@@ -753,12 +770,23 @@ try {
         })
     );
     await rulesApplied();
-    await send(90, 6500);
+    const rebound = await send(90, 6500);
     await until(async () => commands().length === 5, 'extended-function rule did not write');
     assert.deepEqual(commandValue(commands()[4]), { element: pointB, value: '47' });
     await until(
         async () => (await state(rule.id)).target_value === '47',
         'extended-function sync state missing'
+    );
+    const reboundSources = await sources();
+    assert.equal(
+        reboundSources[rule.id].frame,
+        rebound.recordId,
+        'a changed revision reused a stale key'
+    );
+    assert.deepEqual(
+        reboundSources[offlineRule.id],
+        beforeRepeat[offlineRule.id],
+        'rebinding a sibling replaced an unchanged recovery key'
     );
     console.log('PASS sync formulas evaluate the extended function library');
 
@@ -796,9 +824,34 @@ try {
             }
             await send(120, offset);
             await waitingForSubmission(tx, phase);
+            if (phase === 'rule') {
+                await until(
+                    async () => (await state(offlineRule.id)).source_value === '120',
+                    'an independent target waited for the first rule lock'
+                );
+                const waiting = await sources();
+                await sampleAcknowledged((await send(120, offset + 10)).recordId);
+                assert.deepEqual(
+                    await sources(),
+                    waiting,
+                    'a duplicate changed the waiting candidate'
+                );
+            }
             if (phase !== 'revision') {
                 const recovery = await send(90, offset + 50);
                 await sampleAcknowledged(recovery.recordId);
+                if (phase === 'rule') {
+                    await until(
+                        async () => (await state(offlineRule.id)).source_value === '90',
+                        'new work waited for a batch join behind another target'
+                    );
+                    const returned = await sources();
+                    assert.equal(
+                        returned[rule.id].frame,
+                        recovery.recordId,
+                        'a return during lock acquisition was not persisted'
+                    );
+                }
             }
         });
         if (phase === 'revision') {

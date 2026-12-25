@@ -13,13 +13,8 @@
 
 namespace service::protocol::internal {
 
-// 同一事务中由协议配置联动更新的 MQTT 地址或 IO 通道预留。
-struct BindingChanges final {
-    std::vector<std::string> devices;
-    std::optional<std::string> ioNodes;
-};
-
-ruvia::task<BindingChanges> validateConfigChange(
+// 返回实际改变通道预留的节点；设备投影统一由 Projection 发布。
+ruvia::task<std::optional<std::string>> validateConfigChange(
     middleware::RequestContext& c,
     ruvia::db_transaction& transaction,
     std::string_view id,

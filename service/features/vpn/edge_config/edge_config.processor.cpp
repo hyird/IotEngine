@@ -17,7 +17,6 @@
 #include <ruvia/redis_executor.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/database/advisory_lock.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/live/change.port.h"
 #include "service/common/messaging/envelope.h"
@@ -43,11 +42,6 @@ ruvia::task<void> applyConfigResult(ruvia::web_worker_context& context, const se
     using Route = service::vpn::entities::VpnRouteEntity;
     using PeerRow = service::vpn::entities::VpnPeerEntity;
     const auto peerId = result.get<"peerId">().view();
-    ruvia::db_query revision;
-    revision.select(PeerRow::column<"config_revision">().to_expr())
-        .from(PeerRow::table_name())
-        .where(PeerRow::column<"id">() == peerId)
-        .and_where(PeerRow::column<"status">() == "active");
     const auto applied = result.get<"applied">();
     const auto status = applied ? "active" : "error";
     const auto lastError = applied ? std::string_view{} : result.get<"errorMessage">().view();
@@ -56,7 +50,17 @@ ruvia::task<void> applyConfigResult(ruvia::web_worker_context& context, const se
     bool effectiveChange = false;
     std::string networkId;
     const auto project = [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnAddressAllocation);
+        // A receipt changes only this peer's routes, never the address pool.
+        // Lock the version before its routes, as in mapping and publication.
+        auto revision = transaction.repository<PeerRow>().query_builder();
+        revision.select({ PeerRow::column<"id">().select() })
+            .where(PeerRow::column<"id">() == peerId)
+            .and_where(PeerRow::column<"status">() == "active")
+            .and_where(PeerRow::column<"config_revision">() == result.get<"configVersion">())
+            .lock({ .mode_ = ruvia::db_row_lock::update });
+        if (!co_await revision.get_first()) {
+            co_return;
+        }
         auto updateBuilder = transaction.repository<Route>().update_builder("route");
         // Read the old status in the same statement. An updated error message
         // affects the page, not WireGuard AllowedIPs or the firewall.
@@ -68,8 +72,7 @@ ruvia::task<void> applyConfigResult(ruvia::web_worker_context& context, const se
             .and_where(Route::column<"edge_peer_id">("route") == peerId)
             .and_where(Route::column<"enabled">("route").is_true())
             .and_where(Route::column<"status">("route") != "disabled")
-            .and_where((Route::column<"status">("route") != status) || (Route::column<"last_error">("route") != lastError))
-            .and_where(ruvia::db_expr::subquery(revision) == ruvia::db_expr::value(result.get<"configVersion">()).cast(ruvia::db_data_type::big_int));
+            .and_where((Route::column<"status">("route") != status) || (Route::column<"last_error">("route") != lastError));
         updateBuilder.returning({ Route::column<"network_id">("route").select(), Route::column<"status">("previous").select() });
         auto changed = co_await updateBuilder.get_many();
         effectiveChange = std::ranges::any_of(changed, [status](const Route& route) {
@@ -80,7 +83,7 @@ ruvia::task<void> applyConfigResult(ruvia::web_worker_context& context, const se
             networkId = std::move(changed[0]).take<"network_id">();
         }
     };
-    co_await infra::database::commitAndNotify(db(context), project, [&] {
+    co_await infra::database::commitAndNotify(infra::database::onRow<PeerRow>(context, peerId), project, [&] {
         if (effectiveChange) {
             common::changed(context, message::vpn::kHubReleaseTopic);
         }
@@ -111,13 +114,12 @@ ruvia::task<void> queueEdgeConfig(
         std::string nodeId;
         std::string wire;
         std::string requestId;
-        std::string changedNetwork{};
+        bool created{};
     };
 
-    const auto dispatch = co_await db(c).in_transaction([&c, peerId, sessionEpoch, demanded](ruvia::db_transaction& configuration) -> ruvia::task<std::optional<Dispatch>> {
-        // Route mapping, revision publication and result projection use the
-        // same short SQL-only critical section. Redis dispatch follows commit.
-        co_await ruvia::pg_transaction(configuration).advisory_lock(service::message::lock::kVpnAddressAllocation);
+    const auto publish = [&c, peerId, sessionEpoch, demanded](ruvia::db_transaction& configuration) -> ruvia::task<std::optional<Dispatch>> {
+        // Serialize with mapping, receipts and expiry on the peer itself.
+        // Dispatch never allocates an address or a virtual subnet.
         const auto capability = ruvia::db_expr::call(
             "lower",
             { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_path_text(Node::column<"capability">("e").to_expr(), { "vpn", "supportsVpn" }), ruvia::db_expr::value("") }) }
@@ -287,15 +289,15 @@ ruvia::task<void> queueEdgeConfig(
             .set(PeerRow::column<"config_pending_by">().set_null())
             .set(PeerRow::column<"updated_at">().set_now())
             .where(PeerRow::column<"id">() == peerId);
-        revisionBuilder.returning({ PeerRow::column<"network_id">().select() });
-        auto networkId = co_await revisionBuilder.template get_scalar<std::string>();
-        co_return Dispatch{ .nodeId = std::move(nodeId), .wire = std::move(wire), .requestId = std::move(requestId), .changedNetwork = std::move(networkId).value() };
+        (void)co_await revisionBuilder.execute();
+        co_return Dispatch{ .nodeId = std::move(nodeId), .wire = std::move(wire), .requestId = std::move(requestId), .created = true };
+    };
+    const auto dispatch = co_await infra::database::commitAndNotify(infra::database::onRow<PeerRow>(c, peerId), publish, [&](const std::optional<Dispatch>& change) {
+        if (change && change->created) {
+            common::changed(c, message::live::topic::kEdge, change->nodeId);
+        }
     });
     if (dispatch) {
-        if (!dispatch->changedNetwork.empty()) {
-            common::changed(c, message::live::topic::kVpn, dispatch->changedNetwork);
-            common::changed(c, message::live::topic::kEdge, dispatch->nodeId);
-        }
         co_await service::edge::dispatch::enqueue(c, dispatch->nodeId, service::message::edge::vpnQueueKey(dispatch->nodeId), dispatch->wire, service::edge::Queue::Vpn);
         // Do not keep enqueuing an offline node's pending task on unrelated
         // changes. A gateway claim or superseding revision wins over this ACK.
@@ -331,6 +333,7 @@ ruvia::task<void> synchronizeEdgeDemand(Context& context, const DesktopDemand& d
         .limit(1);
     auto peersBuilder = db(context).template repository<service::vpn::entities::VpnPeerEntity>().query_builder("peer");
     peersBuilder.select({ { "id", (PeerRow::column<"id">("peer").to_expr()).cast(ruvia::db_data_type::text) } }).add_select({ { "previous_enabled", ruvia::db_expr::subquery(latest) } }).and_where(PeerRow::column<"peer_type">("peer") == "edge");
+    peersBuilder.and_where((PeerRow::column<"status">("peer") != "revoked") || PeerRow::column<"revoked_at">("peer").is_not_null());
     const auto rows = co_await peersBuilder.template get_many<persistence::EdgePeerDemand>();
     for (const auto& row : rows) {
         const auto& peerId = row.template get<"id">();

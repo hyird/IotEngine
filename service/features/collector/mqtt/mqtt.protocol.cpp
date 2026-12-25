@@ -1116,12 +1116,30 @@ auto Session::execute(ProtocolCommand request) -> std::vector<ProtocolAction> {
         }
         publication.commandId = request.id;
         publication.deviceId = request.deviceId;
-        return { std::move(publication), timer(kCommandBase + id, timeout) };
+        auto deadline = timer(kCommandBase + id, timeout);
+        deadline.commandId = request.id;
+        return { std::move(publication), std::move(deadline) };
     } catch (const std::invalid_argument& error) {
         return fail(error.what());
     } catch (const std::out_of_range& error) {
         return fail(error.what());
     }
+}
+
+auto Session::cancelSend(std::string_view commandId) -> std::vector<ProtocolAction> {
+    const auto found = std::ranges::find_if(outbound_, [&](const auto& item) {
+        return item.second.commandId == commandId;
+    });
+    if (found == outbound_.end()) {
+        return {};
+    }
+    const auto id = found->first;
+    if (found->second.qos == 2) {
+        // 已写入的发送检查点必须撤回，否则重连时会补发不存在的 PUBREL。
+        changes_.fields["s" + std::to_string(id)] = {};
+    }
+    outbound_.erase(found);
+    return { cancel(kCommandBase + id) };
 }
 
 auto Session::deadline(std::uint64_t token) -> std::vector<ProtocolAction> {

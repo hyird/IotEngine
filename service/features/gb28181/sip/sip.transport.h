@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include <ruvia/event_loop_ref.h>
@@ -50,8 +51,8 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
     // The Collector installs a local projection barrier. The handler
     // is invoked on this SipServer's event_loop after the local registry event
     // has been emitted.  It must eventually call the supplied completion with
-    // true only after that event and every preceding local projection are
-    // durable.  The completion may run from another thread; SipServer posts
+    // true only after the projections for this request are durable.
+    // The completion may run from another thread; SipServer posts
     // the final response back to this event_loop.
     void setAcknowledgementHandler(
         std::function<void(std::function<void(bool)>)> handler
@@ -117,6 +118,7 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
         ruvia::http_io_buffer pending;
         std::size_t headerScanOffset{ 0 };
         std::optional<std::size_t> packetSize;
+        std::unordered_set<std::string> registrations;
         std::deque<Write> writes;
     };
 

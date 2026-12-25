@@ -3,7 +3,6 @@
 
 #include <ruvia/db_pg_query.h>
 
-#include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
@@ -26,6 +25,9 @@ namespace service::protocol::internal {
 ruvia::task<std::string> ownedProtocol(middleware::RequestContext& c, std::string_view id, ruvia::db_transaction* transaction) {
     ruvia::db_find_options options;
     options.where_ = common::database::activeId<entities::ProtocolConfigEntity>(id);
+    if (transaction) {
+        options.lock_ = ruvia::db_lock_options{};
+    }
     const auto existing = co_await (transaction ? transaction->repository<entities::ProtocolConfigEntity>().find_first(options) : db(c).repository<entities::ProtocolConfigEntity>().find_first(options));
     if (!existing) {
         common::fail(kNotFoundErrorCode, "协议配置不存在", 404);
@@ -45,7 +47,6 @@ void validateNewConfig(middleware::RequestContext& c, std::string_view protocol,
 }
 
 ruvia::task<entities::ProtocolConfigEntity> lockConfig(ruvia::db_transaction& transaction, std::string_view id) {
-    co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
     ruvia::db_find_options options;
     options.where_ = service::common::database::activeId<entities::ProtocolConfigEntity>(id);
     options.lock_ = ruvia::db_lock_options{};
@@ -106,6 +107,9 @@ ruvia::task<Projection> stageUpdate(
 void Projection::notify(middleware::RequestContext& c, std::string_view id) const {
     if (!devices.empty()) {
         common::configurationChanged(c, devices);
+        // 同一方案的主设备和外部 IO 共用一次投影通知；UUID 列表超限时按全域重读。
+        const std::string_view ids = devices.size() < 37 * message::live::kMaximumIds ? std::string_view(devices) : std::string_view{};
+        common::changed(c, message::live::topic::kDevice, ids);
     }
     if (!events.empty()) {
         common::outboxReady(c);

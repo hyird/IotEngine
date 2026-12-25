@@ -1,15 +1,17 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
-#include <deque>
 #include <exception>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include <ruvia/operation_options.h>
@@ -18,7 +20,9 @@
 
 #include "service/common/gb28181/gb28181.message.h"
 #include "service/features/gb28181/gb28181.types.h"
+#include "service/features/gb28181/projection/projection_queue.h"
 #include "service/features/gb28181/sip/sip.protocol.h"
+#include "service/infra/logging/log.h"
 #include "service/infra/worker/wake.h"
 
 namespace service::gb28181 {
@@ -63,8 +67,8 @@ class Controls final {
             };
             if (origin.is_current()) {
                 deliver();
-            } else {
-                (void)origin.defer_completion(std::move(deliver));
+            } else if (!origin.defer_completion(std::move(deliver))) {
+                LOG_WARN << "[GB28181] control reply lost its originating Worker";
             }
         }
     };
@@ -76,7 +80,7 @@ class Controls final {
     }
 
     void close() {
-        std::deque<Item> cancelled;
+        std::list<Item> cancelled;
         std::shared_ptr<infra::WakeLatch> wake;
         {
             const std::lock_guard lock(mutex_);
@@ -99,15 +103,15 @@ class Controls final {
         std::weak_ptr<infra::WakeLatch> wake;
         {
             const std::lock_guard lock(mutex_);
-            // One item can be in flight in addition to the waiting items.
-            if (!worker_.accepting() || pending_.size() >= 1023) {
+            if (!worker_.accepting() || pending_.size() + active_.size() >= kCapacity) {
                 throw std::runtime_error("GB28181 Worker unavailable or overloaded");
             }
-            if (pending_.empty()) {
+            pending_.push_back({ std::move(payload), origin, reply });
+            // A nonempty queue may contain only blocked registrations.
+            if (std::exchange(waiting_, false)) {
                 worker = worker_;
                 wake = wake_;
             }
-            pending_.push_back({ std::move(payload), origin, reply });
         }
         if (worker.valid()) {
             auto notify = [wake] {
@@ -118,10 +122,12 @@ class Controls final {
             if (worker.is_current()) {
                 notify();
             } else if (!worker.defer_completion(std::move(notify))) {
+                cancelPending(reply);
                 throw std::runtime_error("GB28181 Worker detached");
             }
         }
         if (co_await reply->ready.wait(std::move(options)) != ruvia::wait_status::value) {
+            cancelPending(reply);
             throw std::runtime_error("GB28181 operation cancelled or timed out");
         }
         if (reply->failure) {
@@ -130,16 +136,34 @@ class Controls final {
         co_return std::move(reply->result);
     }
 
-    [[nodiscard]] ruvia::task<std::optional<Item>> next(ruvia::stop_token stop) {
+    // Only the accepting Worker selects and retires commands. Generations
+    // are unique on it; a slow transaction cannot consume other devices' slots.
+    [[nodiscard]] ruvia::task<std::optional<Item>> next(const ProjectionQueue& projections, ruvia::stop_token stop) {
         const auto wake = wake_;
         while (!stop.stop_requested()) {
             {
                 const std::lock_guard lock(mutex_);
-                if (!pending_.empty()) {
-                    auto item = std::move(pending_.front());
-                    pending_.pop_front();
-                    co_return std::move(item);
+                waitingForProjection_ = false;
+                if (active_.size() < kConcurrency) {
+                    const auto next = std::ranges::find_if(pending_, [&](const Item& item) {
+                        const auto generation = item.payload.owner.generation;
+                        if (active_.contains(generation)) {
+                            return false;
+                        }
+                        if (projections.busy(generation)) {
+                            waitingForProjection_ = true;
+                            return false;
+                        }
+                        return true;
+                    });
+                    if (next != pending_.end()) {
+                        active_.insert(next->payload.owner.generation);
+                        auto item = std::move(*next);
+                        pending_.erase(next);
+                        co_return std::move(item);
+                    }
                 }
+                waiting_ = true;
             }
             if (co_await wake->wait({ .stop_token_ = stop }) != ruvia::wait_status::value) {
                 break;
@@ -148,11 +172,45 @@ class Controls final {
         co_return std::nullopt;
     }
 
+    void finished(std::uint64_t generation) {
+        {
+            const std::lock_guard lock(mutex_);
+            active_.erase(generation);
+            if (pending_.empty() || !std::exchange(waiting_, false)) {
+                return;
+            }
+        }
+        wake_->notify();
+    }
+
+    void projectionFinished() {
+        if (waitingForProjection_ && wake_) {
+            wake_->notify();
+        }
+    }
+
   private:
+    void cancelPending(const std::shared_ptr<Reply>& reply) {
+        // A disconnected caller must not tie up a slot behind a long-running
+        // projection. An already dispatched command still owns its slot.
+        const std::lock_guard lock(mutex_);
+        const auto it = std::ranges::find_if(pending_, [&](const Item& item) {
+            return !item.reply.owner_before(reply) && !reply.owner_before(item.reply);
+        });
+        if (it != pending_.end()) {
+            pending_.erase(it);
+        }
+    }
+
+    static constexpr std::size_t kConcurrency = 32;
+    static constexpr std::size_t kCapacity = 1024;
     std::mutex mutex_;
     ruvia::worker_ref worker_;
     std::shared_ptr<infra::WakeLatch> wake_;
-    std::deque<Item> pending_;
+    std::list<Item> pending_;
+    std::unordered_set<std::uint64_t> active_;
+    bool waiting_{};
+    bool waitingForProjection_{};
 };
 
 // The SIP socket owns its registration. Only a fresh authenticated REGISTER

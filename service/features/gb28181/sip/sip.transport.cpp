@@ -882,7 +882,9 @@ void SipServer::removeTcpConnection(const TcpConnectionPtr& connection) {
     cancelDeadline(DeadlineKind::TcpIdle, connection->key);
 
     LOG_DEBUG << "[GB28181][SIP] TCP disconnected from " << connection->key;
-    for (const auto& deviceId : deviceRegistry_.onlineDeviceIds(connection->id)) {
+    // EOF belongs to the transport. It retires every remaining registration,
+    // but never a device which has already moved to another connection.
+    for (const auto& deviceId : connection->registrations) {
         const auto route = deviceRegistry_.findRouteSnapshot(deviceId);
         if (route && route->online && route->registration.tcpConnectionId == connection->id) {
             invalidateDeviceInLoop(deviceId, "tcp_connection_closed", false);
@@ -1236,6 +1238,9 @@ void SipServer::handleRegister(const SipMessage& message, const SipPeer& remote)
     }
     const auto lifetime = std::chrono::seconds(std::min(expires.value_or(sipConfig_.registrationTimeoutSeconds), sipConfig_.registrationTimeoutSeconds));
     deviceRegistry_.upsertRegistration(deviceId, remoteAddress, { tcpId, ruvia::deadline_after(lifetime) });
+    if (tcpId) {
+        remote.tcp->registrations.insert(deviceId);
+    }
     scheduleDeadline(DeadlineKind::Registration, deviceId, lifetime);
     LOG_INFO << "[GB28181][Register] Device registered, device=" << deviceId
              << ", remote=" << transportName(remote.transport) << " " << peerToString(remote)
@@ -2152,15 +2157,13 @@ bool SipServer::sendRequest(std::string request, const SipPeer& remote, const st
         return false;
     }
     if (tcp && !remote.tcp->writes.empty()) {
-        // Only valid requests can consume queue capacity or force a
-        // disconnect. Recheck the same ownership when this frame becomes first.
+        // Recheck ownership again when this frame reaches the physical writer.
         if (!deviceId.empty() && !registered(deviceId, generation)) {
             return false;
         }
         constexpr std::size_t kMaxTcpWriteQueueSize = 256;
         if (remote.tcp->writes.size() >= kMaxTcpWriteQueueSize) {
-            LOG_WARN << "[GB28181][SIP] Dropping overloaded TCP connection " << remote.tcp->key;
-            removeTcpConnection(remote.tcp);
+            LOG_WARN << "[GB28181][SIP] Rejecting write on overloaded TCP connection " << remote.tcp->key;
             return false;
         }
     }
@@ -2421,17 +2424,22 @@ void SipServer::invalidateDeviceInLoop(const std::string& deviceId, std::string 
     cancelDeadline(DeadlineKind::Catalog, deviceId);
     deviceRegistry_.markOffline(deviceId);
     closeDeviceSessions(deviceId);
-    if (closeTransport && device && device->registration.tcpConnectionId) {
+    bool closed = false;
+    if (device && device->registration.tcpConnectionId) {
         const auto found = tcpConnections_.find(device->remoteAddress);
         if (found != tcpConnections_.end() && found->second->id == *device->registration.tcpConnectionId) {
             const auto connection = found->second;
-            removeTcpConnection(connection);
+            connection->registrations.erase(deviceId);
+            if (closeTransport && connection->registrations.empty()) {
+                removeTcpConnection(connection);
+                closed = true;
+            }
         }
     }
 
     LOG_INFO << "[GB28181][SIP] Device session invalidated, device=" << deviceId
              << ", reason=" << (reason.empty() ? "unspecified" : reason)
-             << ", transport_closed=" << closeTransport;
+             << ", transport_closed=" << closed;
 }
 
 } // namespace service::gb28181::sip

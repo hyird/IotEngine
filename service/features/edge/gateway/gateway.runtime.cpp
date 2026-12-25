@@ -1,6 +1,7 @@
 #include "service/features/edge/gateway/gateway.runtime.h"
 
 #include <exception>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -13,12 +14,22 @@
 #include "service/features/edge/control/control.processor.h"
 #include "service/features/edge/gateway/gateway.processor.h"
 #include "service/features/edge/gateway/gateway.transport.h"
+#include "service/features/edge/node_snapshot/node_snapshot.processor.h"
 #include "service/features/edge/projection/projection.processor.h"
 #include "service/features/edge/task_result/task_result.processor.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/worker/uuid_v7.h"
 
 namespace service::edge::gateway {
+namespace {
+
+struct WriteTurn final {
+    ruvia::pool_lease_scheduler& writer;
+
+    ~WriteTurn() { writer.release(0); }
+};
+
+} // namespace
 
 void GatewayRuntime::InFlight::clear() noexcept {
     timer.cancel();
@@ -34,7 +45,7 @@ GatewayRuntime::LiveSession::LiveSession(ruvia::upgraded_context& connection, ru
           }
           abort();
       }),
-      queues(GatewayProcessor::egressQueues(owner.nodeId)), projectionFinished(connection.worker()) {}
+      queues(GatewayProcessor::egressQueues(owner.nodeId)), writer(1, connection.worker()), projectionFinished(connection.worker()) {}
 
 bool GatewayRuntime::LiveSession::running() const noexcept {
     return !scope.stop_requested() && !connectionStop.stop_requested() && !workerStop.stop_requested();
@@ -42,6 +53,8 @@ bool GatewayRuntime::LiveSession::running() const noexcept {
 
 void GatewayRuntime::LiveSession::stop() noexcept {
     scope.request_stop();
+    (void)writer.close();
+    projectionFinished.notify();
     renewalTimer.cancel();
     commandProbeTimer.cancel();
     configuration.clear();
@@ -78,15 +91,22 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
         co_await socket.close({ .code_ = kProtocolError, .reason_ = "invalid hello" });
         co_return;
     }
-    auto [nodeId, approved] = co_await GatewayProcessor::acceptHello(c, input.hello());
+    auto& directory = *c.worker_state<std::shared_ptr<SessionDirectory>>();
+    const auto epoch = GatewayProcessor::newSessionEpoch();
+    std::optional<SessionDirectory::Opening> opening(std::in_place, directory, input.hello().imei(), c.worker());
+    if (!co_await opening->ready(c.stop_token())) {
+        co_return;
+    }
+    auto [nodeId, approved] = co_await projection::NodeSnapshotProjection::saveHello(c, input.hello(), epoch, service::message::utcNowMilliseconds());
     if (nodeId.empty()) {
         co_await socket.close({ .reason_ = "registration removed" });
         co_return;
     }
-    auto session = GatewayProtocol::makeSession(nodeId, input.platform_id(), GatewayProcessor::newSessionEpoch());
+    auto session = GatewayProtocol::makeSession(nodeId, input.platform_id(), approved ? epoch : GatewayProcessor::newSessionEpoch());
     auto revision = input.hello().last_applied_config_version();
     if (!approved) {
-        SessionDirectory::EnrollmentWatch enrollment(*c.worker_state<std::shared_ptr<SessionDirectory>>(), nodeId);
+        opening.reset();
+        SessionDirectory::EnrollmentWatch enrollment(directory, nodeId);
         co_await sendEnrollment(c, socket, session);
 
         session.inboundSequence = input.sequence();
@@ -99,7 +119,11 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
             }
             session.inboundSequence = pending.sequence();
             if (enrollment.changed()) {
-                const auto refreshed = co_await GatewayProcessor::loadEnrollment(c, input.hello().imei());
+                opening.emplace(directory, input.hello().imei(), c.worker());
+                if (!co_await opening->ready(c.stop_token())) {
+                    co_return;
+                }
+                const auto refreshed = co_await GatewayProcessor::loadEnrollment(c, input.hello().imei(), epoch);
                 if (nodeId != refreshed.nodeId) {
                     co_await socket.close({ .reason_ = "registration removed" });
                     co_return;
@@ -109,6 +133,7 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
                     revision = pending.heartbeat().active_config_version();
                     break;
                 }
+                opening.reset();
             }
 
             auto heartbeat = makeEnvelope(c, session);
@@ -136,7 +161,7 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
         session = GatewayProtocol::approveSession(
             session,
             nodeId,
-            GatewayProcessor::newSessionEpoch()
+            epoch
         );
     }
 
@@ -197,14 +222,17 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
             },
         };
         co_await registration.bind(c, std::move(callbacks));
+        opening.reset();
         scheduleRenewal(live);
         // Reliable per-node queues may already contain work from while the
         // node was offline; connection establishment is itself a wakeup.
         live->queuesPending.set();
         requestFlush(live);
         for (;;) {
-            // 提交跟不上时停止读取，由 TCP 把背压传给节点。
-            co_await live->commits.available(live->connectionStop);
+            // 业务投影或提交跟不上时停止预读，由 TCP 把背压传给节点。
+            while (live->running() && live->inbound.size() >= LiveSession::kReadAhead) {
+                (void)co_await live->projectionFinished.wait({ .stop_token_ = live->connectionStop });
+            }
             if (!live->running()) {
                 break;
             }
@@ -217,27 +245,31 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
                 break;
             }
             session.inboundSequence = input.sequence();
+            if (input.has_pong()) {
+                if (live->commandProbeNonce && input.pong().nonce() == live->commandProbeNonce) {
+                    live->commandProbeTimer.cancel();
+                    live->commandProbeNonce = 0;
+                    live->commandProbeReady = true;
+                    live->commandProbeConfirmedAt = std::chrono::steady_clock::now();
+                    requestDrain(live, Queue::Command);
+                }
+                continue;
+            }
+            if (!admitConfiguration(*live, input)) {
+                continue;
+            }
             switch (GatewayProtocol::admit(session, input, service::message::utcNowMilliseconds())) {
                 case GatewayProtocol::Admission::Process:
-                    while (live->projecting && live->running()) {
-                        (void)co_await live->projectionFinished.wait({ .stop_token_ = live->connectionStop });
-                    }
-                    if (live->running()) {
-                        live->projecting = true;
-                        co_await handle(live, input);
-                        live->projecting = false;
-                        if (live->configurationPending) {
-                            requestConfigurationCheck(live);
-                        }
-                    }
+                    live->inbound.emplace_back(std::move(input));
+                    requestProjection(live);
                     break;
                 case GatewayProtocol::Admission::Acknowledge:
                     acknowledge(*live, input);
+                    requestFlush(live);
                     break;
                 case GatewayProtocol::Admission::Ignore:
                     break;
             }
-            requestFlush(live);
         }
     } catch (...) {
         sessionFailure = std::current_exception();
@@ -300,11 +332,23 @@ auto GatewayRuntime::sendSessionEnvelope(LiveSession& live, pb::Envelope& envelo
 }
 
 auto GatewayRuntime::requestFlush(const std::shared_ptr<LiveSession>& live) -> void {
-    if (!live->running() || (live->session.outbound.empty() && live->queuesPending.none())) {
+    if (!live->running()) {
         return;
     }
-    if (ruvia::lane_lease lease{ live->flushing }) {
-        live->scope.spawn(flushEgress(live, std::move(lease)));
+    if (!live->session.outbound.empty()) {
+        if (ruvia::lane_lease lease{ live->flushing }) {
+            live->scope.spawn(flushEgress(live, std::move(lease)));
+        }
+    }
+    // 各队列至多一个出队者、一个在途帧。认领数据库任务时不占用 WebSocket 写通道。
+    if (live->queuesPending.any()) {
+        for (const auto queue : { Queue::Configuration, Queue::Terminal, Queue::SerialDebug, Queue::Command, Queue::Vpn, Queue::Task }) {
+            const auto index = queueIndex(queue);
+            if (live->queuesPending.test(index) && !live->draining.test(index)) {
+                live->draining.set(index);
+                live->scope.spawn(drain(live, queue));
+            }
+        }
     }
 }
 
@@ -319,25 +363,75 @@ void GatewayRuntime::requestConfigurationCheck(const std::shared_ptr<LiveSession
     }
     live->configurationChanged = false;
     live->configurationPending = true;
-    if (!live->projecting) {
+    requestProjection(live);
+}
+
+void GatewayRuntime::requestProjection(const std::shared_ptr<LiveSession>& live) {
+    if (!live->projecting && live->running()) {
         live->projecting = true;
-        live->scope.spawn(checkConfiguration(live));
+        live->scope.spawn(project(live));
     }
 }
 
-ruvia::task<void> GatewayRuntime::checkConfiguration(std::shared_ptr<LiveSession> live) {
+ruvia::task<void> GatewayRuntime::project(std::shared_ptr<LiveSession> live) {
+    std::exception_ptr failure;
     try {
-        while (live->running() && std::exchange(live->configurationPending, false)) {
-            co_await projection::EdgeProjector::recoverConfiguration(live->context, live->acquisition);
+        while (live->running()) {
+            if (std::exchange(live->configurationPending, false)) {
+                const auto expired = std::exchange(live->expiredDelivery, 0);
+                co_await projection::EdgeProjector::recoverConfiguration(live->context, live->acquisition);
+                if (expired && live->configuration.generation == expired) {
+                    live->configuration.clear();
+                }
+            } else if (!live->inbound.empty()) {
+                co_await live->commits.available(live->scope.token());
+                if (!live->running()) {
+                    break;
+                }
+                co_await handle(live, live->inbound.front());
+                if (live->inbound.size() == LiveSession::kReadAhead) {
+                    live->projectionFinished.notify();
+                }
+                live->inbound.pop_front();
+                requestFlush(live);
+            } else {
+                break;
+            }
         }
-    } catch (const std::exception& error) {
-        if (live->running()) {
-            LOG_ERROR << "edge configuration recovery failed: node=" << live->identity.nodeId << " error=" << error.what();
-            live->abort();
-        }
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    if (failure) {
+        co_await failSession(*live, failure);
     }
     live->projecting = false;
-    live->projectionFinished.notify();
+}
+
+bool GatewayRuntime::admitConfiguration(LiveSession& live, const pb::Envelope& input) {
+    auto& delivery = live.configuration;
+    if (input.has_config_applied()) {
+        const auto& applied = input.config_applied();
+        if (!delivery.version || applied.revision() != delivery.version || applied.sha256() != delivery.id) {
+            return false;
+        }
+    } else if (input.has_config_rejected()) {
+        const auto rejected = input.config_rejected().revision();
+        if (!rejected || (rejected != delivery.version && rejected != live.sendingRevision)) {
+            return false;
+        }
+        if (rejected == live.sendingRevision) {
+            live.sendingRevision = 0;
+        }
+    } else {
+        return true;
+    }
+    // 在读到匹配回执时停止重投，不能让持久化等待行锁的时间计入设备响应超时。
+    if (live.expiredDelivery && live.expiredDelivery == delivery.generation) {
+        live.configurationPending = false;
+        live.expiredDelivery = 0;
+    }
+    delivery.clear();
+    return true;
 }
 
 void GatewayRuntime::observeConfiguration(const std::shared_ptr<LiveSession>& live, const pb::Envelope& input) {
@@ -356,15 +450,7 @@ void GatewayRuntime::observeConfiguration(const std::shared_ptr<LiveSession>& li
             requestConfigurationCheck(live);
         }
     } else if (input.has_config_applied()) {
-        const auto& applied = input.config_applied();
-        if (delivery.version != 0 && applied.revision() == delivery.version && applied.sha256() == delivery.id) {
-            active = applied.revision();
-            delivery.clear();
-            live->acquisition.invalidate();
-        }
-    } else if (input.has_config_rejected() && delivery.version != 0 && input.config_rejected().revision() == delivery.version) {
-        delivery.clear();
-        live->acquisition.invalidate();
+        active = input.config_applied().revision();
     }
 }
 
@@ -428,7 +514,8 @@ void GatewayRuntime::trackInFlight(const std::shared_ptr<LiveSession>& live, InF
         armTimer(live, slot.timer, transport::configurationTimeout(), [generation = ++slot.generation](const auto& current) {
             auto& pending = current->configuration;
             if (pending.generation == generation && pending.version != 0) {
-                pending.clear();
+                // 超时只触发核对，重投开始前仍能接收原版本迟到的有效回执。
+                current->expiredDelivery = generation;
                 requestConfigurationCheck(current);
             }
         });
@@ -469,49 +556,74 @@ auto GatewayRuntime::startCommandProbe(const std::shared_ptr<LiveSession>& live)
     GatewayProtocol::enqueue(live->session, probe);
 }
 
+ruvia::task<void> GatewayRuntime::failSession(LiveSession& live, std::exception_ptr failure) {
+    if (live.running()) {
+        LOG_ERROR << "edge session failed: node=" << live.identity.nodeId << " error=" << ruvia::exception_text(failure);
+        if ((co_await live.writer.acquire()).has_value()) {
+            const WriteTurn turn{ live.writer };
+            if (live.running()) {
+                live.stop();
+                try {
+                    co_await live.socket.close({ .code_ = ruvia::websocket_close_status::internal_error, .reason_ = "edge session failed" });
+                } catch (...) {
+                    live.socket.abort();
+                }
+            }
+        }
+    }
+    std::rethrow_exception(failure);
+}
+
 auto GatewayRuntime::flushEgress(std::shared_ptr<LiveSession> live, ruvia::lane_lease lease) -> ruvia::task<void> {
-    // Release before final_suspend: task-group retirement may run after a new wake.
     const auto active = std::move(lease);
-    auto& socket = live->socket;
-    const auto& queues = live->queues;
     std::exception_ptr failure;
     try {
-        while (live->running() && (!live->session.outbound.empty() || live->queuesPending.any())) {
+        if ((co_await live->writer.acquire()).has_value()) {
+            const WriteTurn turn{ live->writer };
             co_await flushReplies(*live);
-            // 取走本轮提示；每个挂起点到达的新提示留在会话中，下一轮继续。
-            const auto pending = std::exchange(live->queuesPending, QueueSet{});
-            if (pending.test(queueIndex(Queue::Configuration))) {
-                co_await drainQueue(live, Queue::Configuration, queues.configuration);
-            }
-            if (pending.test(queueIndex(Queue::Terminal))) {
-                co_await drainQueue(live, Queue::Terminal, queues.terminal);
-            }
-            if (pending.test(queueIndex(Queue::SerialDebug))) {
-                co_await drainQueue(live, Queue::SerialDebug, queues.serialDebug);
-            }
-            if (pending.test(queueIndex(Queue::Command)) && live->running()) {
-                co_await drainCommands(live);
-            }
-            if (pending.test(queueIndex(Queue::Vpn)) && live->running()) {
-                co_await drainVpn(live);
-            }
-            if (pending.test(queueIndex(Queue::Task))) {
-                co_await drainQueue(live, Queue::Task, queues.task);
-            }
         }
     } catch (...) {
         failure = std::current_exception();
     }
     if (failure) {
-        if (live->running()) {
-            live->stop();
-            try {
-                co_await socket.close({ .code_ = ruvia::websocket_close_status::internal_error, .reason_ = "edge egress failed" });
-            } catch (...) {
-                socket.abort();
+        co_await failSession(*live, failure);
+    }
+}
+
+ruvia::task<void> GatewayRuntime::drain(std::shared_ptr<LiveSession> live, Queue queue) {
+    const auto index = queueIndex(queue);
+    const auto& queues = live->queues;
+    std::exception_ptr failure;
+    try {
+        while (live->running() && live->queuesPending.test(index)) {
+            live->queuesPending.reset(index);
+            switch (queue) {
+                case Queue::Configuration:
+                    co_await drainQueue(live, queue, queues.configuration);
+                    break;
+                case Queue::Terminal:
+                    co_await drainQueue(live, queue, queues.terminal);
+                    break;
+                case Queue::SerialDebug:
+                    co_await drainQueue(live, queue, queues.serialDebug);
+                    break;
+                case Queue::Command:
+                    co_await drainCommands(live);
+                    break;
+                case Queue::Vpn:
+                    co_await drainVpn(live);
+                    break;
+                case Queue::Task:
+                    co_await drainQueue(live, queue, queues.task);
+                    break;
             }
         }
-        std::rethrow_exception(failure);
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    live->draining.reset(index);
+    if (failure) {
+        co_await failSession(*live, failure);
     }
 }
 
@@ -549,7 +661,7 @@ ruvia::task<void> GatewayRuntime::drainCommands(const std::shared_ptr<LiveSessio
     } else if (head == GatewayProcessor::CommandHead::Ready && live->running()) {
         // 只有可执行的队首才探活；探活成功前不认领物理命令。
         startCommandProbe(live);
-        co_await flushReplies(*live);
+        requestFlush(live);
     }
 }
 
@@ -580,51 +692,57 @@ ruvia::task<void> GatewayRuntime::drainQueue(const std::shared_ptr<LiveSession>&
             continue;
         }
         auto& envelope = item->envelope;
-        if (queue == Queue::Configuration && !envelope.has_config_begin()) {
-            // 重连时 Redis 可能只剩上代会话未取走的尾部。不能让孤立的提交帧把完整快照判为拒绝。
-            const auto revision = envelope.has_config_item() ? envelope.config_item().revision() : envelope.config_commit().revision();
-            if (!live->sendingRevision || live->sendingRevision != revision) {
-                continue;
-            }
-        }
         std::exception_ptr failure;
         bool writeStarted = false;
         try {
-            // SQL 认领和出队期间可能发生换代，也可能有序号更小的回执先入队。
-            const bool recheck = envelope.has_command_request() || envelope.has_vpn_config_request() ||
-                envelope.has_network_config_request() || envelope.has_firmware_update_request() || !session.outbound.empty();
-            if (!session.outbound.empty()) {
-                co_await flushReplies(*live);
-            }
-            if (live->running()) {
-                // 出队时已经校验原代次。在最终租约检查之前占用序号，之后到达的回执不会越过本帧。
-                GatewayProtocol::bindQueuedEnvelope(session, envelope);
-                if (recheck) {
-                    const auto owner = co_await ruvia::redis(c).get(live->identity.sessionKey);
-                    if (!owner || *owner != live->identity.lease) {
-                        live->abort();
+            // 等待写通道时还没有分配序号；接管或停机则按确定未发送结算。
+            const bool waited = live->writer.leased_count() != 0;
+            if ((co_await live->writer.acquire()).has_value()) {
+                const WriteTurn turn{ live->writer };
+                const bool recheck = waited || queue == Queue::Task || queue == Queue::Command || queue == Queue::Vpn || !session.outbound.empty();
+                if (!session.outbound.empty()) {
+                    co_await flushReplies(*live);
+                }
+                if (live->running()) {
+                    // 出队时已经校验原代次。在最终租约检查之前占用序号，之后到达的回执不会越过本帧。
+                    GatewayProtocol::bindQueuedEnvelope(session, envelope);
+                    if (recheck) {
+                        const auto owner = co_await ruvia::redis(c).get(live->identity.sessionKey);
+                        if (!owner || *owner != live->identity.lease) {
+                            live->abort();
+                        }
                     }
                 }
-            }
-            if (live->running() && GatewayProcessor::queuedEnvelopeIsCurrent(envelope, live->identity, service::message::utcNowMilliseconds())) {
-                if (envelope.has_config_begin()) {
-                    live->configuration.clear();
-                    live->sendingRevision = envelope.config_begin().revision();
-                    live->acquisition.invalidate();
+                if (live->running() && GatewayProcessor::queuedEnvelopeIsCurrent(envelope, live->identity, service::message::utcNowMilliseconds())) {
+                    // 队列可能只剩旧连接的尾部，或者写通道等待期间节点已拒绝本版本。
+                    if (queue == Queue::Configuration && !envelope.has_config_begin()) {
+                        const auto revision = envelope.has_config_item() ? envelope.config_item().revision() : envelope.config_commit().revision();
+                        if (!live->sendingRevision || live->sendingRevision != revision) {
+                            continue;
+                        }
+                    }
+                    if (envelope.has_config_begin()) {
+                        live->configuration.clear();
+                        live->sendingRevision = envelope.config_begin().revision();
+                        live->acquisition.invalidate();
+                    }
+                    auto wire = GatewayProtocol::serialize(envelope);
+                    if (queue == Queue::Task) {
+                        if (!NodeCommandDispatcher::admitControl(c, envelope)) {
+                            continue;
+                        }
+                        GatewayProtocol::trackControl(session, envelope, service::message::utcNowMilliseconds());
+                    }
+                    // 快速回执可能先于写协程恢复；必须在交给 socket 之前登记。
+                    if (slot) {
+                        trackInFlight(live, *slot, envelope);
+                    } else if (envelope.has_config_commit()) {
+                        live->sendingRevision = 0;
+                        trackInFlight(live, live->configuration, envelope);
+                    }
+                    writeStarted = true;
+                    co_await live->socket.binary(std::move(wire));
                 }
-                auto wire = GatewayProtocol::serialize(envelope);
-                if (queue == Queue::Task && !NodeCommandDispatcher::admitControl(c, envelope)) {
-                    continue;
-                }
-                // 快速回执可能先于写协程恢复；必须在交给 socket 之前登记。
-                if (slot) {
-                    trackInFlight(live, *slot, envelope);
-                } else if (envelope.has_config_commit()) {
-                    live->sendingRevision = 0;
-                    trackInFlight(live, live->configuration, envelope);
-                }
-                writeStarted = true;
-                co_await live->socket.binary(std::move(wire));
             }
         } catch (...) {
             failure = std::current_exception();
@@ -650,14 +768,6 @@ ruvia::task<void> GatewayRuntime::drainQueue(const std::shared_ptr<LiveSession>&
 auto GatewayRuntime::handle(const std::shared_ptr<LiveSession>& live, const pb::Envelope& input) -> ruvia::task<void> {
     auto& c = live->context;
     auto& session = live->session;
-    // 探测通过或上一条完成后才能取下一条。
-    if (input.has_pong() && live->commandProbeNonce != 0 && input.pong().nonce() == live->commandProbeNonce) {
-        live->commandProbeTimer.cancel();
-        live->commandProbeNonce = 0;
-        live->commandProbeReady = true;
-        live->commandProbeConfirmedAt = std::chrono::steady_clock::now();
-        live->queuesPending.set(queueIndex(Queue::Command));
-    }
     if (input.has_firmware_chunk_request()) {
         co_await sendFirmwareChunk(*live, input.firmware_chunk_request());
         co_return;

@@ -158,6 +158,8 @@ try {
     await api('PUT', '', { ...config, heartbeatIntervalSec: 86401 }, 400);
     await api('PUT', '', { ...config, heartbeatIntervalSec: -1 }, 400);
     await api('PUT', '', { ...config, northHost: 'tcp://127.0.0.1' }, 400);
+    await api('PUT', '', { ...config, channelId: channel.toUpperCase() });
+    assert.equal((await api('GET')).data.channels[0].channelId, channel);
     await api('PUT', '', { ...config, channelId: crypto.randomUUID() }, 409);
     assert.equal((await api('GET')).data.channels.length, 1);
     const before = (await db`SELECT count(*)::int AS count FROM telemetry_frame`)[0].count;

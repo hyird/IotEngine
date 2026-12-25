@@ -1,8 +1,10 @@
 #include "service/modules/vpn/peer/peer.service.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <exception>
+#include <optional>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -66,15 +68,14 @@ ruvia::task<void> validateAllowedRoutes(
     }
 }
 
-ruvia::task<void> syncEdgeRoutes(service::middleware::RequestContext& c, std::string_view peerId, std::string_view networkId, std::string_view edgeNodeId, std::int64_t reservationRevision = 0) {
-    service::message::vpn::EdgeRouteSync request;
-    request.set<"peerId">(peerId).set<"networkId">(networkId).set<"edgeNodeId">(edgeNodeId).set<"actorId">(std::string_view(c.userId)).set<"reservationRevision">(reservationRevision);
+ruvia::task<void> syncEdgeRoutes(service::middleware::RequestContext& c, std::string_view peerId, std::string_view networkId, std::string_view edgeNodeId, std::optional<message::vpn::EdgeRouteSync::Registration> registration = {}) {
+    const message::vpn::EdgeRouteSync request{ peerId, networkId, edgeNodeId, c.userId, registration };
     co_await service::common::requirePort<service::common::VpnControlPort>(c, "VPN control port is not registered")
         .syncEdgeRoutes(service::common::connectionContext(c), request);
 }
 
-ruvia::task<void> discardEdgePeer(service::middleware::RequestContext& c, std::string_view id, std::int64_t revision, std::string_view networkId) {
-    const auto removed = co_await db(c).in_transaction([id, revision](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+ruvia::task<void> discardEdgePeer(service::middleware::RequestContext& c, std::string_view id, std::int64_t revision, std::string_view edgeNodeId) {
+    const auto discard = [id, revision](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnAddressAllocation);
         auto removalBuilder = transaction.repository<entities::VpnPeerEntity>().delete_builder();
         removalBuilder.where(ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"peer_type">()) == "edge").and_where(ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"status">()) == "revoked");
@@ -82,10 +83,12 @@ ruvia::task<void> discardEdgePeer(service::middleware::RequestContext& c, std::s
             .and_where(entities::VpnPeerEntity::column<"revoked_at">().is_null())
             .and_where(entities::VpnPeerEntity::column<"config_revision">() == revision);
         co_return (co_await removalBuilder.execute()).affected_rows() != 0;
+    };
+    (void)co_await infra::database::commitAndNotify(infra::database::onRow<entities::VpnPeerEntity>(c, id), discard, [&](bool removed) {
+        if (removed) {
+            common::changed(c, message::live::topic::kEdge, edgeNodeId);
+        }
     });
-    if (removed) {
-        common::changed(c, message::live::topic::kVpn, networkId);
-    }
 }
 } // namespace
 
@@ -151,10 +154,12 @@ ruvia::task<std::string> VpnPeerService::create(service::middleware::RequestCont
         service::common::fail(kStateConflictErrorCode, "VPN 网络已停用", 409);
     }
     if (peerType == "edge") {
-        const auto vpnCapability = ruvia::pg_expr::json_path_text(service::edge_node::entities::EdgeNodeEntity::column<"capability">().to_expr(), { "vpn", "publicKey" });
-        auto edgeQueryBuilder = db(c).repository<service::edge_node::entities::EdgeNodeEntity>().query_builder();
-        edgeQueryBuilder.select({ { "public_key", ruvia::db_expr::coalesce({ vpnCapability, ruvia::db_expr::value("") }) }, { "approved_by", ruvia::db_expr::column(service::edge_node::entities::EdgeNodeEntity::column_name<"approved_by">()).cast(ruvia::db_data_type::text) } }).where(ruvia::db_expr::column(service::edge_node::entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(edgeNodeId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(service::edge_node::entities::EdgeNodeEntity::column_name<"enrollment_status">()) == "approved");
-        auto edgeNode = co_await edgeQueryBuilder.get_first<entities::EdgeVpnRegistration>();
+        using Node = service::edge_node::entities::EdgeNodeEntity;
+        auto edgeQueryBuilder = db(c).repository<Node>().query_builder();
+        edgeQueryBuilder.select({ Node::column<"approved_by">().select() })
+            .where(Node::column<"id">() == edgeNodeId)
+            .and_where(Node::column<"enrollment_status">() == "approved");
+        const auto edgeNode = co_await edgeQueryBuilder.get_first();
         if (!edgeNode) {
             service::common::fail(kNotFoundErrorCode, "Edge 节点不存在或尚未批准", 404);
         }
@@ -163,8 +168,8 @@ ruvia::task<std::string> VpnPeerService::create(service::middleware::RequestCont
             !co_await service::auth::ResourceAcl::hasAccess(c, actor, "edge_node", edgeNodeId, "write")) {
             service::common::fail(kPermissionDeniedErrorCode, "没有该 Edge 节点的操作权限", 403);
         }
-        auto reportedKey = std::move(*edgeNode).take<"public_key">();
-        publicKey = service::common::wireguard::validManagedKey(reportedKey) ? std::move(reportedKey) : std::string{};
+        // Only the capability locked with the mapping may supply an Edge key.
+        publicKey.clear();
         userId.clear();
     }
     const auto overlay = service::utils::network::parseCidr(network->get<"overlay_cidr">(), 16, 30);
@@ -176,7 +181,6 @@ ruvia::task<std::string> VpnPeerService::create(service::middleware::RequestCont
         co_await validateAllowedRoutes(c, networkId, *routes);
     }
     const bool edge = peerType == "edge";
-    const auto status = publicKey.empty() ? "pending" : "active";
     const auto allowedRoutesJson = routes ? ruvia::to_json(*routes) : ruvia::to_json(ruvia::model_array<ruvia::model_string>{});
     co_await reclaimBeforeAllocation(c, networkId);
 
@@ -186,89 +190,82 @@ ruvia::task<std::string> VpnPeerService::create(service::middleware::RequestCont
         std::int64_t revision;
     };
 
-    auto [id, reused, revision] = co_await db(c).in_transaction([&c, &networkId, &peerType, &edgeNodeId, &userId, &name, &publicKey, &allowedRoutesJson, &overlay, edge, status](ruvia::db_transaction& transaction) -> ruvia::task<Allocation> {
+    using Peer = entities::VpnPeerEntity;
+    const auto reserve = [&](ruvia::db_transaction& transaction) -> ruvia::task<Allocation> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnAddressAllocation);
         if (edge) {
-            const auto revokedFirst = ruvia::db_expr::case_when(
-                { { ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"status">()) == "revoked",
-                    ruvia::db_expr::value(1).cast(ruvia::db_data_type::integer) } },
-                ruvia::db_expr::value(0).cast(ruvia::db_data_type::integer)
-            );
-            auto existingQueryBuilder = transaction.repository<entities::VpnPeerEntity>().query_builder();
-            existingQueryBuilder.select({ { "id", ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"id">()).cast(ruvia::db_data_type::text) }, entities::VpnPeerEntity::column<"status">().select() }).where(ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"network_id">()) == ruvia::db_expr::value(networkId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"edge_node_id">()) == ruvia::db_expr::value(edgeNodeId).cast(ruvia::db_data_type::uuid)).order_by(revokedFirst).add_order_by(ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"created_at">()), ruvia::order_direction::desc);
-            existingQueryBuilder.add_select({ entities::VpnPeerEntity::column<"release_id">().select() });
-            auto existing = co_await existingQueryBuilder.get_first();
-            if (existing) {
-                if (existing->get<"status">() != "revoked" || !existing->is_null<"release_id">()) {
-                    service::common::fail(kAddressConflictErrorCode, "该 Edge 节点已经加入 VPN 网络", 409);
+            auto current = transaction.repository<Peer>().query_builder();
+            current.select({ Peer::column<"id">().select(), Peer::column<"status">().select(), Peer::column<"release_id">().select(), Peer::column<"revoked_at">().select(), Peer::column<"config_revision">().select() })
+                .where(Peer::column<"network_id">() == networkId)
+                .and_where(Peer::column<"edge_node_id">() == edgeNodeId);
+            if (auto existing = co_await current.get_first()) {
+                if (existing->get<"status">() != "revoked" || !existing->is_null<"release_id">() || existing->is_null<"revoked_at">()) {
+                    service::common::fail(kAddressConflictErrorCode, "该 Edge 节点已经加入 VPN 网络或正在注册", 409);
                 }
-                auto reusableEdgePeerId = std::move(*existing).take<"id">();
-                using Peer = entities::VpnPeerEntity;
-                auto reserve = transaction.repository<Peer>().update_builder();
-                reserve.set(Peer::column<"updated_at">().set(ruvia::pg_expr::clock_timestamp()))
-                    .set(Peer::column<"revoked_at">().set_null())
-                    .set(Peer::column<"config_revision">().increment(1))
-                    .where(Peer::column<"id">() == reusableEdgePeerId)
-                    .and_where(Peer::column<"status">() == "revoked")
-                    .and_where(Peer::column<"release_id">().is_null())
-                    .returning({ Peer::column<"config_revision">().select() });
-                auto generation = co_await reserve.get_scalar<std::int64_t>();
-                if (!generation) {
-                    service::common::fail(kAddressConflictErrorCode, "VPN Peer 正在撤销", 409);
-                }
-                co_return Allocation{ std::move(reusableEdgePeerId), true, *generation };
+                // A formal revocation already reserves this identity. Do not
+                // turn it into an expiring row or supersede its stop on failure.
+                const auto revision = existing->get<"config_revision">();
+                co_return Allocation{ std::move(*existing).take<"id">(), true, revision };
             }
         }
         auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
         const auto assigned = co_await allocateAddressFromDb(transaction, networkId, *overlay);
         const auto assignedText = service::utils::network::formatIpv4(assigned);
-        const std::array<std::string_view, 11> insertColumns{ entities::VpnPeerEntity::column_name<"id">(), entities::VpnPeerEntity::column_name<"network_id">(), entities::VpnPeerEntity::column_name<"peer_type">(), entities::VpnPeerEntity::column_name<"edge_node_id">(), entities::VpnPeerEntity::column_name<"user_id">(), entities::VpnPeerEntity::column_name<"name">(), entities::VpnPeerEntity::column_name<"public_key">(), entities::VpnPeerEntity::column_name<"assigned_ipv4">(), entities::VpnPeerEntity::column_name<"allowed_routes">(), entities::VpnPeerEntity::column_name<"status">(), entities::VpnPeerEntity::column_name<"revoked_at">() };
-        auto insertBuilder = transaction.repository<entities::VpnPeerEntity>().insert_builder();
+        const std::array<std::string_view, 10> insertColumns{
+            Peer::column_name<"id">(),
+            Peer::column_name<"network_id">(),
+            Peer::column_name<"peer_type">(),
+            Peer::column_name<"edge_node_id">(),
+            Peer::column_name<"user_id">(),
+            Peer::column_name<"name">(),
+            Peer::column_name<"public_key">(),
+            Peer::column_name<"assigned_ipv4">(),
+            Peer::column_name<"allowed_routes">(),
+            Peer::column_name<"status">()
+        };
+        auto insertBuilder = transaction.repository<Peer>().insert_builder();
         ruvia::db_values_builder insertValues(insertColumns);
-        insertValues.row({ ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid), ruvia::db_expr::value(networkId).cast(ruvia::db_data_type::uuid), ruvia::db_expr::value(peerType), ruvia::db_expr::null_if(ruvia::db_expr::value(edgeNodeId).cast(ruvia::db_data_type::text), ruvia::db_expr::value("").cast(ruvia::db_data_type::text)).cast(ruvia::db_data_type::uuid), ruvia::db_expr::null_if(ruvia::db_expr::value(userId).cast(ruvia::db_data_type::text), ruvia::db_expr::value("").cast(ruvia::db_data_type::text)).cast(ruvia::db_data_type::uuid), ruvia::db_expr::value(name), ruvia::db_expr::value(publicKey), ruvia::db_expr::value(assignedText).cast(ruvia::db_data_type::inet), ruvia::db_expr::value(allowedRoutesJson).cast(ruvia::db_data_type::jsonb), ruvia::db_expr::value(edge ? "revoked" : status), ruvia::db_expr::null().cast(ruvia::db_data_type::timestamp_tz) });
+        const auto optionalUuid = [](std::string_view value) {
+            return (value.empty() ? ruvia::db_expr::null() : ruvia::db_expr::value(value)).cast(ruvia::db_data_type::uuid);
+        };
+        insertValues.row({ ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid), ruvia::db_expr::value(networkId).cast(ruvia::db_data_type::uuid), ruvia::db_expr::value(peerType), optionalUuid(edgeNodeId), optionalUuid(userId), ruvia::db_expr::value(name), ruvia::db_expr::value(publicKey), ruvia::db_expr::value(assignedText).cast(ruvia::db_data_type::inet), ruvia::db_expr::value(allowedRoutesJson).cast(ruvia::db_data_type::jsonb), ruvia::db_expr::value(edge ? "revoked" : "active") });
         insertBuilder.insert_from(insertColumns, insertValues.query())
-            .returning({ entities::VpnPeerEntity::column<"config_revision">().select() });
-        const auto generation = co_await insertBuilder.get_scalar<std::int64_t>();
-        co_return Allocation{ std::move(id), false, *generation };
+            .returning({ Peer::column<"config_revision">().select() });
+        const auto revision = co_await insertBuilder.get_scalar<std::int64_t>();
+        co_return Allocation{ std::move(id), false, revision.value() };
+    };
+    // PostgreSQL's default updated_at is the transaction start. A conservative
+    // local deadline is rechecked against that clock before any deletion.
+    const auto expiry = std::chrono::steady_clock::now() + std::chrono::milliseconds(message::vpn::kEdgeReservationMs);
+    const auto track = [&] {
+        common::requirePort<common::VpnControlPort>(c, "VPN control port is not registered")
+            .trackReservation(common::connectionContext(c), expiry);
+    };
+    auto [id, reused, revision] = co_await infra::database::commitOrRecover(infra::database::onLock(c, message::lock::kVpnAddressAllocation), reserve, [&](const Allocation& result) {
+        if (!edge) {
+            common::changed(c, message::vpn::kHubReleaseTopic);
+        } else if (!result.reused) {
+            track();
+        }
     });
-    common::changed(c, message::live::topic::kVpn, networkId);
     if (edge) {
+        if (!reused) {
+            track();
+            common::changed(c, message::live::topic::kEdge, edgeNodeId);
+        }
         std::exception_ptr failure;
         try {
-            co_await syncEdgeRoutes(c, id, networkId, edgeNodeId, revision);
+            const message::vpn::EdgeRouteSync::Registration registration{ revision, name, allowedRoutesJson };
+            co_await syncEdgeRoutes(c, id, networkId, edgeNodeId, registration);
         } catch (...) {
             failure = std::current_exception();
         }
         if (failure) {
             if (!reused) {
-                co_await discardEdgePeer(c, id, revision, networkId);
+                co_await discardEdgePeer(c, id, revision, edgeNodeId);
             }
             std::rethrow_exception(failure);
         }
-        bool prepared = false;
-        const auto activate = [&c, &prepared, &name, &publicKey, &allowedRoutesJson, status, &id, revision](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-            co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnAddressAllocation);
-            auto reactivationBuilder = transaction.repository<entities::VpnPeerEntity>().update_builder();
-            reactivationBuilder.set(entities::VpnPeerEntity::column<"name">().set(name)).set(entities::VpnPeerEntity::column<"public_key">().set(publicKey)).set(entities::VpnPeerEntity::column<"allowed_routes">().set(ruvia::db_expr::value(allowedRoutesJson).cast(ruvia::db_data_type::jsonb))).set(entities::VpnPeerEntity::column<"status">().set(status)).set(entities::VpnPeerEntity::column<"revoked_at">().set_null()).set(entities::VpnPeerEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"peer_type">()) == "edge").and_where(ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"status">()) == "revoked");
-            reactivationBuilder.set(entities::VpnPeerEntity::column<"config_pending_by">().set(c.userId))
-                .set(entities::VpnPeerEntity::column<"config_revision">().increment(1))
-                .and_where(entities::VpnPeerEntity::column<"release_id">().is_null())
-                .and_where(entities::VpnPeerEntity::column<"revoked_at">().is_null())
-                .and_where(entities::VpnPeerEntity::column<"config_revision">() == revision);
-            if ((co_await reactivationBuilder.execute()).affected_rows() == 0) {
-                service::common::fail(kAddressConflictErrorCode, "该 Edge 节点已经加入 VPN 网络", 409);
-            }
-            prepared = true;
-        };
-        try {
-            co_await db(c).in_transaction(activate);
-        } catch (...) {
-            if (prepared && infra::database::commitUncertain(std::current_exception())) {
-                common::changed(c, message::vpn::kHubReleaseTopic);
-            }
-            throw;
-        }
-        common::changed(c, message::live::topic::kVpn, networkId);
     }
     co_await reconcileHub(c);
     co_await service::audit::recordSuccess(db(c), c.worker_state<service::common::UuidV7State>(), c.userId, reused ? "vpn.peer.reactivate" : "vpn.peer.create", "vpn_peer", id);
@@ -279,7 +276,7 @@ ruvia::task<void> VpnPeerService::revoke(service::middleware::RequestContext& c,
     using Peer = entities::VpnPeerEntity;
     service::common::requireUuid(kInvalidRequestErrorCode, id, "VPN Peer ID 无效");
     auto current = db(c).repository<Peer>().query_builder();
-    current.select({ Peer::column<"network_id">().select(), Peer::column<"status">().select(), Peer::column<"release_id">().select(), Peer::column<"config_revision">().select(), Peer::column<"edge_node_id">().select() })
+    current.select({ Peer::column<"id">().select(), Peer::column<"network_id">().select(), Peer::column<"status">().select(), Peer::column<"release_id">().select(), Peer::column<"config_revision">().select(), Peer::column<"edge_node_id">().select() })
         .where(Peer::column<"id">() == id);
     const auto snapshot = co_await current.get_first();
     if (!snapshot || (snapshot->get<"status">() == "revoked" && snapshot->is_null<"release_id">())) {
@@ -291,8 +288,7 @@ ruvia::task<void> VpnPeerService::revoke(service::middleware::RequestContext& c,
         co_await reconcileHub(c);
         co_return;
     }
-    bool prepared = false;
-    const auto revoke = [&c, &snapshot, &prepared, id](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    const auto revoke = [&c, &snapshot, id](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         auto update = transaction.repository<Peer>().update_builder();
         update.set(Peer::column<"status">().set("revoked"))
             .set(Peer::column<"revoked_at">().set_now())
@@ -307,17 +303,19 @@ ruvia::task<void> VpnPeerService::revoke(service::middleware::RequestContext& c,
         if (!(co_await update.execute()).affected_rows()) {
             service::common::fail(kStateConflictErrorCode, "VPN Peer 已变更，请刷新后重试", 409);
         }
-        prepared = true;
     };
-    try {
-        co_await db(c).in_transaction(revoke);
-    } catch (...) {
-        if (prepared && infra::database::commitUncertain(std::current_exception())) {
-            common::changed(c, message::vpn::kHubReleaseTopic);
+    const auto notify = [&] {
+        if (snapshot->is_null<"edge_node_id">()) {
+            common::changed(c, message::live::topic::kVpnDesktop, snapshot->get<"id">());
+        } else {
+            common::changed(c, message::live::topic::kVpn, snapshot->get<"network_id">());
         }
-        throw;
-    }
-    common::changed(c, message::live::topic::kVpn, snapshot->get<"network_id">());
+    };
+    co_await infra::database::commitOrRecover(infra::database::onRow<Peer>(c, id), revoke, [&] {
+        common::changed(c, message::vpn::kHubReleaseTopic);
+        notify();
+    });
+    notify();
     // One synchronous claim consumes both the durable release and Edge stop.
     // The Hub schedules its own retry only on failure.
     co_await reconcileHub(c);

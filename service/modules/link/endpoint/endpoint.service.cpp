@@ -116,6 +116,20 @@ ruvia::task<void> EdgeEndpoint::requireNodeSupport(ruvia::db_transaction& tx) co
             service::common::fail(kInvalidRequestErrorCode, "监听地址必须是所选网口地址", 400);
         }
     }
+    if (transport == "serial" || (transport == "tcp" && endpoint.get<"mode">()->view() == "TCP Server")) {
+        using Dtu = service::edge_node::entities::EdgeDtuEntity;
+        const auto config = ruvia::pg_column<Dtu, "config">();
+        auto channels = tx.repository<Dtu>().query_builder();
+        channels.where(Dtu::column<"node_id">() == nodeId && config.json_text_equals("enabled", "true"));
+        if (transport == "serial") {
+            channels.and_where(config.json_text_equals("southMode", "serial") && config.json_text_equals("serialPath", interfaceName));
+        } else {
+            channels.and_where(config.json_text_equals("southMode", "tcp_server") && config.json_text_equals("southPort", std::to_string(*endpoint.get<"port">())));
+        }
+        if (co_await channels.get_exists()) {
+            service::common::fail(kStateConflictErrorCode, "该串口或监听端口已被透传通道占用", 409);
+        }
+    }
 }
 
 std::string EdgeEndpoint::serialize() const {
@@ -139,10 +153,6 @@ std::string EdgeEndpoint::serialize() const {
 }
 
 ruvia::task<std::optional<entities::EndpointMatch>> EdgeEndpoint::find(ruvia::db_transaction& tx, std::string_view deviceId) const {
-    auto nodeLockBuilder = tx.repository<service::edge_node::entities::EdgeNodeEntity>().query_builder();
-    nodeLockBuilder.select({ service::edge_node::entities::EdgeNodeEntity::column<"id">().select() }).where(service::edge_node::entities::EdgeNodeEntity::column<"id">().to_expr() == sql::uuid(nodeId));
-    nodeLockBuilder.lock({ .mode_ = ruvia::db_row_lock::update });
-    (void)co_await nodeLockBuilder.get_scalar<std::string>();
     const auto existingEndpoint = entities::LinkEntity::column<"endpoint">().to_expr();
     auto sameSettings = (entities::LinkEntity::column<"protocol">() == protocol);
     auto compareSetting = [&](std::string_view key, std::string_view value, std::string_view fallback = "") {

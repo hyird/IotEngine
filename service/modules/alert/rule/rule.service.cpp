@@ -136,21 +136,27 @@ using Bindings = std::unordered_map<std::string, std::string>;
 
 ruvia::task<void> resolveAndRemove(middleware::RequestContext& c, ruvia::db_predicate rules, const Bindings& authorized) {
     rule::Changes changes;
-    co_await infra::database::commitAndNotify(db(c), [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    infra::database::CommitId xid;
+    co_await infra::database::commitAndNotify(infra::database::onCommit(c, xid), [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         auto remove = transaction.repository<Rule>().update_builder();
         remove.set(Rule::column<"deleted_at">().set_now())
             .set(Rule::column<"updated_at">().set_now())
             .where(rules)
             .and_where(Rule::column<"deleted_at">().is_null())
-            .returning({ Rule::column<"id">().select(), Rule::column<"device_id">().select(), Rule::column<"status">().select() });
-        for (auto& row : co_await remove.get_many()) {
-            const auto it = authorized.find(row.get<"id">());
-            if (it == authorized.end() || it->second != row.get<"device_id">()) {
+            .returning({ Rule::column<"id">().select(), { "device_id", sql::text(Rule::column<"device_id">().to_expr()) }, { "enabled", Rule::column<"status">() == "enabled" }, infra::database::CommitId::selection() });
+        for (const auto row : co_await remove.get_raw_many()) {
+            auto id = row.at("id").as<std::string>().value();
+            const auto device = row.at("device_id").as<std::string_view>().value();
+            const auto it = authorized.find(id);
+            if (it == authorized.end() || it->second != device) {
                 common::fail(kConflictErrorCode, "告警规则绑定已变更", 409);
             }
-            changes.rules.push_back(std::move(row).take<"id">());
-            if (row.get<"status">() == "enabled") {
-                changes.devices.push_back(std::move(row).take<"device_id">());
+            if (changes.rules.empty()) {
+                xid.observe(row.at("xid").as<std::string>().value());
+            }
+            changes.rules.push_back(std::move(id));
+            if (row.at("enabled").as<bool>().value()) {
+                changes.devices.emplace_back(device);
             }
         }
         if (!changes.rules.empty()) {
@@ -213,7 +219,7 @@ ruvia::task<void> AlertRuleService::create(service::middleware::RequestContext& 
     if (input.get<"status">().view() == "enabled") {
         changes.devices.push_back(ruvia::uuid{ input.get<"deviceId">().view() }.to_string());
     }
-    co_await infra::database::commitAndNotify(db(c), [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    co_await infra::database::commitAndNotify(infra::database::onRow<Device>(c, input.get<"deviceId">().view()), [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         auto queryBuilder = transaction.repository<Rule>().insert_builder();
         ruvia::db_values_builder queryValues(rule::kInsertColumns);
         queryValues.row({
@@ -270,7 +276,7 @@ ruvia::task<void> AlertRuleService::update(service::middleware::RequestContext& 
     }
     rule::Changes changes;
     changes.rules.emplace_back(id);
-    co_await infra::database::commitAndNotify(db(c), [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    co_await infra::database::commitAndNotify(infra::database::onRow<Rule>(c, id), [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         const auto binding = sql::activeId<Rule>(id) && (Rule::column<"device_id">() == previous);
         auto lock = transaction.repository<Rule>().query_builder();
         lock.select({ { "enabled", Rule::column<"status">() == "enabled" }, { "changed", changed } })

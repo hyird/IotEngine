@@ -57,6 +57,7 @@ class LiveCollection final {
     [[nodiscard]] std::string assignList(std::vector<Row> rows);
     [[nodiscard]] std::string assignPage(std::vector<Row> rows, std::int64_t total, std::optional<Pagination> pagination = std::nullopt);
     [[nodiscard]] bool contains(std::string_view id) const;
+    void appendIds(std::set<std::string, std::less<>>& ids) const;
 
     // `requested` contains changed ids; `rows` are those still visible in
     // this channel's scope, serialized in the snapshot row shape.
@@ -64,6 +65,7 @@ class LiveCollection final {
 
   private:
     bool paginated_;
+    bool hasOffPageRows_ = false;
     std::map<std::string, std::string, std::less<>> visible_;
 };
 

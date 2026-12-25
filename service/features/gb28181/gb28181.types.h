@@ -1,10 +1,13 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <variant>
-#include <vector>
+
+#include <ruvia/stop_token.h>
 
 #include "service/features/gb28181/device/device.types.h"
 #include "service/features/gb28181/media/media.types.h"
@@ -18,45 +21,29 @@ struct Owner final {
     friend bool operator==(Owner, Owner) = default;
 };
 
-// Consecutive changes need no allocation. A gap belongs to other aggregates,
-// even if their changes were queued between two snapshots of this one.
-struct ProjectionSequenceRange final {
-    struct Gap {
-        std::uint64_t first;
-        std::uint64_t last;
-    };
-
-    std::uint64_t first{ 0 };
-    std::uint64_t last{ 0 };
-    std::vector<Gap> gaps{};
-
-    void append(std::uint64_t sequence);
-    [[nodiscard]] bool overlaps(std::uint64_t after, std::uint64_t through) const;
-};
-
 struct DeviceProjection final {
     device::Device device;
-    device::DeviceChangeSet changes;
+    bool catalog{};
     Owner owner;
-    ProjectionSequenceRange sequences;
+};
+
+// An operator edit is not a device snapshot. It must affect its exact row,
+// and cannot be merged into an unrelated catalog or status update.
+struct RenameProjection final {
+    std::string deviceId;
+    std::string channelId;
+    std::string name;
+    Owner owner;
+    std::chrono::steady_clock::time_point deadline;
+    ruvia::stop_token stop;
 };
 
 struct StreamProjection final {
     media::StreamStatus stream;
     Owner owner;
-    ProjectionSequenceRange sequences;
 };
 
 using ProjectionCompletion = std::function<void(bool)>;
-
-// A barrier completes with true only when every projection sequence in
-// (after, through] has been durably confirmed.
-struct ProjectionBarrier final {
-    ProjectionCompletion complete;
-    std::uint64_t after{ 0 };
-    std::uint64_t through{ 0 };
-};
-
-using ProjectionEvent = std::variant<DeviceProjection, StreamProjection, ProjectionBarrier>;
+using ProjectionEvent = std::variant<DeviceProjection, RenameProjection, StreamProjection>;
 
 } // namespace service::gb28181

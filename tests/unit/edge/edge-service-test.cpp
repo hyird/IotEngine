@@ -15,6 +15,7 @@
 #include <ruvia/worker_pool.h>
 
 #include "service/common/edge/edge.message.h"
+#include "service/common/types/uuid.h"
 #include "service/features/edge/gateway/gateway.processor.h"
 #include "service/features/edge/gateway/gateway.protocol.h"
 #include "service/features/edge/session/session.processor.h"
@@ -176,8 +177,11 @@ int main() {
     try {
         testSessionDispatch();
         {
-            const service::edge::gateway::ConnectionIdentity session{ "node-1", 42, 3, {}, {} };
+            const service::edge::gateway::ConnectionIdentity session{ "00000000-0000-7000-8000-000000000002", 42, 3, {}, {} };
             service::edge::pb::Envelope envelope;
+            std::uint8_t node[16]{};
+            service::common::uuidBytes(session.nodeId, node);
+            envelope.set_node_id(node, sizeof(node));
             envelope.mutable_serial_debug_request();
             envelope.set_session_epoch(session.epoch);
             envelope.set_protocol_version(service::message::edge::kProtocolVersion);
@@ -236,6 +240,11 @@ int main() {
             checkControl();
             envelope.mutable_log_level_request();
             checkControl();
+            envelope.set_node_id(std::string(16, 'x'));
+            if (current(100000)) {
+                throw std::runtime_error("gateway rebound a control from another node");
+            }
+            envelope.set_node_id(node, sizeof(node));
             envelope.mutable_modbus_gateway_request();
             checkControl();
             auto& io = *envelope.mutable_command_request();
@@ -276,6 +285,31 @@ int main() {
             input.Clear();
             using service::edge::gateway::GatewayProtocol;
             using Admission = GatewayProtocol::Admission;
+            {
+                const std::string id(16, 'q');
+                service::edge::pb::Envelope request;
+                request.set_created_at_ms(1000);
+                request.mutable_log_request()->set_request_id(id);
+                GatewayProtocol::trackControl(session, request, 1100);
+                service::edge::pb::Envelope result;
+                result.mutable_log_level_result()->set_request_id(id);
+                if (GatewayProtocol::admit(session, result, 1200) != Admission::Ignore) {
+                    throw std::runtime_error("a reply of the wrong kind consumed the log request");
+                }
+                result.mutable_log_result()->set_request_id(id);
+                auto next = GatewayProtocol::approveSession(session, session.nodeId, 43);
+                if (GatewayProtocol::admit(next, result, 1200) != Admission::Ignore ||
+                    GatewayProtocol::admit(session, result, 1200) != Admission::Process ||
+                    GatewayProtocol::admit(session, result, 1201) != Admission::Ignore) {
+                    throw std::runtime_error("log snapshot was not tied to a single issued request on its original connection");
+                }
+                request.mutable_modbus_gateway_request()->set_request_id(id);
+                GatewayProtocol::trackControl(session, request, 10999);
+                result.mutable_modbus_gateway_result()->set_request_id(id);
+                if (GatewayProtocol::admit(session, result, 11000) != Admission::Ignore) {
+                    throw std::runtime_error("late Modbus response outlived the issuing request");
+                }
+            }
             auto sender = session;
             GatewayProtocol::stampEnvelope(sender, input, "00000000-0000-7000-8000-000000000003", 1000);
             auto* record = input.mutable_telemetry_batch()->add_records();

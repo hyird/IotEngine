@@ -426,6 +426,82 @@ async function routeOwnership() {
     console.log('PASS network-scoped Edge route ownership and cascading cleanup');
 }
 
+async function recoveredDeadlines() {
+    const staged = randomUUID(),
+        revoked = randomUUID(),
+        desktop = randomUUID(),
+        firstSweep = randomUUID(),
+        canary = randomUUID();
+    const key = `iot:vpn:desktop:sessions:${desktop}`;
+    const leaseFor = (ms: number) =>
+        presence.send('EVAL', [
+            `local t=redis.call('TIME'); local now=t[1]*1000+math.floor(t[2]/1000);
+             redis.call('ZADD',KEYS[1],now+tonumber(ARGV[1]),'renewing');
+             redis.call('PEXPIRE',KEYS[1],ARGV[1]); return 1`,
+            '1',
+            key,
+            String(ms),
+        ]);
+    const status = async (id: string) =>
+        (await db`SELECT status FROM vpn_peer WHERE id=${id}`)[0]?.status;
+    try {
+        await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES
+            (${staged},${platform},'900000000000061','approved'),
+            (${revoked},${platform},'900000000000062','approved')`;
+        await db`INSERT INTO vpn_peer(id,network_id,peer_type,user_id,name,public_key,assigned_ipv4,client_managed,updated_at)
+            VALUES (${desktop},${network},'windows',${user},'Renewing',${publicKey()},'100.96.0.61',TRUE,now()-interval '1 minute'),
+                   (${firstSweep},${network},'windows',${user},'Initial sweep',${publicKey()},'100.96.0.62',TRUE,now()-interval '1 minute')`;
+        await db`INSERT INTO vpn_peer(id,network_id,peer_type,edge_node_id,name,assigned_ipv4,status,updated_at,revoked_at,config_pending_by)
+            VALUES (${staged},${network},'edge',${staged},'Unfinished','100.96.0.63','revoked',now()-interval '42 seconds',NULL,NULL),
+                   (${revoked},${network},'edge',${revoked},'Stopped','100.96.0.64','revoked',now()-interval '1 minute',now()-interval '1 minute',${admin})`;
+        await db`INSERT INTO vpn_route(id,network_id,edge_peer_id,lan_interface,target_cidr,virtual_cidr)
+            VALUES (${randomUUID()},${network},${staged},'lan','192.168.91.0/24','172.31.91.0/24')`;
+        // The first full snapshot discovers a pre-existing reservation still
+        // within grace and an earlier Redis lease, as on a short restart.
+        await leaseFor(1500);
+        await otherEdgeAccess(false);
+        await waitForVpn(
+            async () => (await status(firstSweep)) === 'revoked',
+            'no recovery snapshot'
+        );
+        assert.equal(await status(staged), 'revoked');
+        assert.equal(await status(desktop), 'active');
+        await leaseFor(5500);
+        // This direct fixture is invisible to the snapshot. Any full Hub
+        // reconcile at the old lease deadline would also revoke this peer.
+        await db`INSERT INTO vpn_peer(id,network_id,peer_type,user_id,name,public_key,assigned_ipv4,client_managed,updated_at)
+            VALUES (${canary},${network},'windows',${user},'No sweep',${publicKey()},'100.96.0.65',TRUE,now()-interval '1 minute')`;
+        await waitForVpn(
+            async () => !(await status(staged)),
+            'abandoned registration was never reclaimed'
+        );
+        assert.equal((await db`SELECT 1 FROM vpn_route WHERE edge_peer_id=${staged}`).length, 0);
+        assert.equal(
+            await status(canary),
+            'active',
+            'renewal or temporary Edge cleanup triggered a full Hub sweep'
+        );
+        assert.equal(await status(desktop), 'active');
+        const [stop] =
+            await db`SELECT revoked_at,config_pending_by FROM vpn_peer WHERE id=${revoked}`;
+        assert.ok(stop.revoked_at);
+        assert.equal(stop.config_pending_by, admin, 'reclaim lost a durable stop');
+        await waitForVpn(
+            async () => (await status(desktop)) === 'revoked',
+            'renewed lease never expired'
+        );
+        assert.equal(await status(canary), 'revoked', 'actual lease loss did not reconcile');
+        await otherEdgeAccess(true);
+        console.log(
+            'PASS renewed desktop avoids Hub work; abandoned Edge and true lease loss wake independently'
+        );
+    } finally {
+        await presence.del(key);
+        await db`DELETE FROM edge_node WHERE id IN (${staged},${revoked})`;
+        await db`DELETE FROM vpn_peer WHERE id IN (${desktop},${firstSweep},${canary})`;
+    }
+}
+
 async function trailingDemand() {
     // The new idle Peer is invisible to the blocked snapshot. Only a later
     // reconciliation can reclaim it, without another RPC or a periodic sweep.
@@ -471,6 +547,7 @@ try {
     await db`INSERT INTO sys_resource_grant(id,subject_type,subject_id,resource_type,resource_id,actions,created_by)
         VALUES (${randomUUID()},'user',${user},'vpn_network',${network},'["control"]'::jsonb,${admin})`;
     await trailingDemand();
+    await recoveredDeadlines();
     for (const [edge, name, address, imei] of [
         [edgeA, 'Edge A', '100.96.0.20', imeiA],
         [edgeB, 'Edge B', '100.96.0.21', imeiB],
@@ -901,6 +978,13 @@ try {
     console.log(
         'PASS saved capability and preallocated mappings stay off, live selection enables VPN, last client closes it without reallocating'
     );
+    // Make an otherwise invisible database edit observable on the *next*
+    // snapshot. Payload deduplication alone cannot hide a redundant requery.
+    const observer = check(await enroll(publicKey(), []));
+    const observerPath = `/v1/vpn/desktop/peers/${observer.peerId}`;
+    const observing = await openStream(`${observerPath}/config/events`);
+    assert.deepEqual((await observing.next()).data.edgeNodeIds, []);
+    await db`UPDATE vpn_peer SET name='private desktop change' WHERE id=${observer.peerId}`;
     const sharedClient = check(await enroll(publicKey(), [edgeA]));
     const sharedA = await openStream(`/v1/vpn/desktop/peers/${peer}/config/events`);
     await sharedA.next();
@@ -934,6 +1018,17 @@ try {
     check(await request('DELETE', `/v1/vpn/desktop/peers/${sharedClient.peerId}`));
     await requestedState(false);
     sharedB.close();
+    const selection = check(await patch(observer.peerId.toUpperCase(), [edgeB]));
+    const observed = await observing.next();
+    assert.equal(observed.data.name, 'private desktop change');
+    assert.deepEqual(
+        observed.data.edgeNodeIds,
+        [edgeB],
+        'unrelated desktop open/close refreshed the observer'
+    );
+    assert.equal(observed.data.configRevision, selection.configRevision);
+    observing.close();
+    check(await request('DELETE', observerPath));
     console.log(
         'PASS two distinct clients share one enabled node; renewal sends no duplicate task and only the last user stops VPN'
     );

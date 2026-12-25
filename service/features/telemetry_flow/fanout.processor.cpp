@@ -21,19 +21,6 @@ void notify(live::LiveHub& hub, const message::RedisChannelScope& scope, std::st
     hub.notifySubscribers(message::live::channel(scope, name), ids == Changes::kEverything ? std::string_view{} : ids);
 }
 
-void deliver(ruvia::web_worker_context& context, live::LiveHub& hub, LiveEndpoint::Audience audience, const Changes& changes, std::span<const latest::LiveDelta> deltas) {
-    if (audience.generation && !deltas.empty()) {
-        context.worker_state<latest::LiveView>().update(deltas, audience.generation);
-    }
-    const auto& scope = context.worker_state<std::optional<common::WorkerIdentity>>().value().channels;
-    if (audience.realtime) {
-        notify(hub, scope, topic::kDeviceRealtime, changes.realtime);
-    }
-    if (audience.history) {
-        notify(hub, scope, topic::kDeviceHistory, changes.history);
-    }
-}
-
 void invalidate(latest::LiveView& view, std::string_view payload) {
     std::vector<std::string> ids;
     if (payload != Changes::kEverything) {
@@ -42,6 +29,25 @@ void invalidate(latest::LiveView& view, std::string_view payload) {
         }
     }
     view.invalidate(ids);
+}
+
+void deliver(ruvia::web_worker_context& context, live::LiveHub& hub, LiveEndpoint::Audience audience, const Changes& changes, std::span<const latest::LiveDelta> deltas) {
+    if (audience.generation) {
+        auto& view = context.worker_state<latest::LiveView>();
+        if (deltas.empty()) {
+            // 提交回包丢失，只能从库重建，不能把未确认的帧当作增量发布。
+            invalidate(view, changes.realtime);
+        } else {
+            view.update(deltas, audience.generation);
+        }
+    }
+    const auto& scope = context.worker_state<std::optional<common::WorkerIdentity>>().value().channels;
+    if (audience.realtime) {
+        notify(hub, scope, topic::kDeviceRealtime, changes.realtime);
+    }
+    if (audience.history) {
+        notify(hub, scope, topic::kDeviceHistory, changes.history);
+    }
 }
 
 } // namespace
@@ -104,7 +110,6 @@ ruvia::task<void> Fanout::maintain(ruvia::web_worker_context& context, infra::St
     const auto realtime = message::live::channel(owner.channels, topic::kDeviceRealtime);
     const auto history = message::live::channel(owner.channels, topic::kDeviceHistory);
     const auto device = message::live::channel(owner.channels, topic::kDevice);
-    const auto protocol = message::live::channel(owner.channels, topic::kProtocol);
     const auto wake = std::make_shared<infra::WakeLatch>(context.worker());
     endpoint.overflow->bind(context.worker(), wake);
 
@@ -118,15 +123,12 @@ ruvia::task<void> Fanout::maintain(ruvia::web_worker_context& context, infra::St
         wake->notify();
     });
 
+    // 方案变更由写入方按主方案和外部 IO 的实际引用发布设备 ID。
     const auto watcher = hub->watch(
-        { realtime, device, protocol },
-        [&](std::string_view channel, std::string_view data) {
+        { realtime, device },
+        [&](std::string_view, std::string_view data) {
             if (endpoint.devices->generation()) {
-                if (channel == protocol) {
-                    view.invalidate();
-                } else {
-                    invalidate(view, data);
-                }
+                invalidate(view, data);
             }
         },
         [&](bool) {

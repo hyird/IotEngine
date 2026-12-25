@@ -65,7 +65,7 @@ ruvia::json_value appendPoint(std::string_view previous, std::string_view pointI
 
 ruvia::task<void> ProtocolPointService::createDlt645Point(service::middleware::RequestContext& c, std::string_view id, const CreateDlt645PointBody& body) {
     (void)co_await internal::ownedProtocol(c, id);
-    const auto result = co_await infra::database::commitAndNotify(db(c), [&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<internal::Projection> {
+    const auto result = co_await infra::database::commitAndNotify(infra::database::onRow<entities::ProtocolConfigEntity>(c, id), [&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<internal::Projection> {
         const auto configuration = co_await internal::lockConfig(transaction, id);
         if (configuration.get<"protocol">() != "DLT645") {
             service::common::fail(16004, "此点位接口仅支持 DL/T645", 400);

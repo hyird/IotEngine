@@ -114,8 +114,8 @@ const envelope = (tag: number, payload: Buffer) =>
         field(8, sequence++),
         field(tag, payload),
     ]);
-async function reuse(buffer: Buffer, keepSettings = true) {
-    return fetch(`${apiBase}/v1/edge-nodes/${node}/firmware/reuse`, {
+async function reuse(buffer: Buffer, keepSettings = true, target = node) {
+    return fetch(`${apiBase}/v1/edge-nodes/${target}/firmware/reuse`, {
         method: 'POST',
         headers: { ...authorization, 'Content-Type': 'application/json' },
         body: JSON.stringify({ sha256: hash(buffer), sizeBytes: buffer.length, keepSettings }),
@@ -250,7 +250,7 @@ try {
         );
         assert.equal((chunk.get(5) as Buffer | undefined)?.length ?? 0, 0);
     }
-    const hit = await reuse(content, false);
+    const hit = await reuse(content, false, node.toUpperCase());
     assert.equal(hit.status, 200);
     assert.equal((await hit.json()).reused, true);
     await until(async () => commands.length === 2, 'Reused upgrade not delivered');
@@ -336,8 +336,7 @@ try {
     }
     await redis.send('DEL', [sessionKey]);
 
-    // Both commands must survive a disconnected owner and a completed outbox
-    // wake, not merely linger in the lossy Redis queue.
+    // Both commands must survive an offline owner without a Redis queue entry.
     assert.equal((await (await reuse(content, false)).json()).reused, true);
     const network = await fetch(`${apiBase}/v1/edge-nodes/${node}/network`, {
         method: 'POST',
@@ -356,14 +355,6 @@ try {
     );
     for (const row of pending) assert.match(row.request.delivery, /^v1:/);
     assert(!JSON.stringify(pending).includes('temp_route'));
-    async function waitForWakes(expected: number, failure: string) {
-        await until(async () => {
-            const [row] = await db`SELECT count(*)::int AS count FROM outbox_event
-                WHERE aggregate_id=${node} AND event_type='edge.task' AND published_at IS NOT NULL`;
-            return row.count === expected;
-        }, failure);
-    }
-    await waitForWakes(11, 'offline task wake did not settle');
     assert.equal(Number(await redis.send('LLEN', [queue])), 2, 'durable tasks leaked into Redis');
 
     // Hold the database claim long enough to replace the lease *before* the
@@ -389,16 +380,19 @@ try {
         ]);
         assert.equal(first.readyState, WebSocket.OPEN);
     });
-    await waitForWakes(12, 'the pre-write failure did not restore the task and commit a new wake');
+    // The old socket is aborted only after the claim. Its cleanup runs on
+    // the Worker lifetime and can still be committing after the close event.
+    await until(
+        async () =>
+            socket?.readyState === WebSocket.CLOSED &&
+            (
+                await db`SELECT id FROM edge_task WHERE node_id=${node} AND status='pending'
+                    AND request ? 'delivery' AND NOT (request ? 'sessionEpoch')`
+            ).length === 2,
+        'pre-write failure did not restore the requests for the next owner'
+    );
     assert.equal(commands.length, 9);
     assert.equal(networks.length, 0);
-    assert.equal(
-        (
-            await db`SELECT id FROM edge_task WHERE node_id=${node} AND status='pending'
-                AND NOT (request ? 'sessionEpoch')`
-        ).length,
-        2
-    );
     await redis.send('DEL', [sessionKey]);
     socket = await connect();
     await until(
@@ -421,6 +415,21 @@ try {
     const delivered = new Set(commands.map((item) => (item.get(1) as Buffer).toString('hex')));
     assert.equal(delivered.size, 11, 'an unacknowledged firmware command was replayed');
     assert.equal(networks.length, 1, 'an unacknowledged network command was replayed');
+    // A network change may itself force the node to reconnect before reporting.
+    socket.send(
+        envelope(
+            61,
+            Buffer.concat([field(1, bytes(pending[1].id)), field(2, 1), field(4, 'applied')])
+        )
+    );
+    await until(
+        async () =>
+            (
+                await db`SELECT 1 FROM edge_task WHERE id=${pending[1].id} AND node_id=${node}
+                    AND status='succeeded' AND result->>'message'='applied'`
+            ).length === 1,
+        'current owner could not settle a network change issued before reconnect'
+    );
     await disconnect();
     const old = new Date(Date.now() - 7200000);
     const orphan = path.join(directory, `${crypto.randomUUID()}.bin`),

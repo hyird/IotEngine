@@ -47,6 +47,65 @@ async function snapshot(stream: Awaited<ReturnType<typeof subscribe>>, eventName
     return JSON.parse(event.data).data;
 }
 
+async function checkRecordWindow(bearer: string) {
+    const roleId = crypto.randomUUID();
+    const groupId = crypto.randomUUID();
+    const target = crypto.randomUUID();
+    const [newest, middle, oldest] = [
+        crypto.randomUUID(),
+        crypto.randomUUID(),
+        crypto.randomUUID(),
+    ];
+    try {
+        await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${roleId},${roleId},${roleId},'["iot:alert:query"]'::jsonb)`;
+        await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(gen_random_uuid(),${deniedUser},${roleId})`;
+        await db`INSERT INTO device_group(id,name,created_by) VALUES(${groupId},${groupId},${admin})`;
+        await db`INSERT INTO sys_resource_grant(id,subject_type,subject_id,resource_type,resource_id,actions,created_by)
+            VALUES(gen_random_uuid(),'user',${deniedUser},'device_group',${groupId},'["read"]'::jsonb,${admin})`;
+        await db`INSERT INTO device(id,name,link_id,group_id,protocol_config_id,protocol_params,created_by)
+            VALUES(${target},${target},${link},${groupId},${model},'{"device_code":"3","slave_id":3,"modbus_mode":"TCP"}'::jsonb,${admin})`;
+        await db`INSERT INTO alert_record(id,device_id,severity,status,message,triggered_at) VALUES
+            (${newest},${target},'warning','active','first',now()),
+            (${middle},${target},'warning','active','second',now()-interval '1 day'),
+            (${oldest},${target},'warning','active','third',now()-interval '2 days')`;
+        const stream = await openSnapshotSubscription(
+            `/v1/alerts/events?deviceId=${target}&status=active&page=2&pageSize=1`,
+            bearer
+        );
+        streams.push(stream);
+        const expectWindow = async (total: number, expected: string[]) => {
+            const page = await snapshot(stream);
+            assert.equal(page.total, total);
+            assert.equal(page.totalPages, total);
+            assert.deepEqual(
+                page.list.map((row: { id: string }) => row.id),
+                expected
+            );
+        };
+        await expectWindow(3, [middle]);
+        const initial = await snapshot(stream, 'stats');
+        assert.equal(initial.total, 3);
+        assert.equal(initial.today_new, 1);
+        await request('POST', `/v1/alerts/records/${newest}/ack`);
+        await expectWindow(2, [oldest]);
+        assert.equal((await snapshot(stream, 'stats')).acknowledged, 1);
+        await request('PUT', '/v1/devices/order', { device_ids: [target], group_id: null });
+        await expectWindow(0, []);
+        assert.equal((await snapshot(stream, 'stats')).total, 0);
+        await request('PUT', '/v1/devices/order', { device_ids: [target], group_id: groupId });
+        await expectWindow(2, [oldest]);
+        assert.equal((await snapshot(stream, 'stats')).total, 3);
+        await stream.close();
+    } finally {
+        await db`DELETE FROM alert_record WHERE device_id=${target}`;
+        await db`DELETE FROM device WHERE id=${target}`;
+        await db`DELETE FROM sys_resource_grant WHERE resource_type='device_group' AND resource_id=${groupId}`;
+        await db`DELETE FROM device_group WHERE id=${groupId}`;
+        await db`DELETE FROM sys_user_role WHERE role_id=${roleId}`;
+        await db`DELETE FROM sys_role WHERE id=${roleId}`;
+    }
+}
+
 async function rule(suffix: string, condition: object, deviceId = device) {
     const name = `${prefix}-${suffix}`;
     await request('POST', '/v1/alerts/rules', {
@@ -179,6 +238,8 @@ async function checkActivity(offline: string) {
     await Bun.sleep(500);
     const at = Date.now();
     await publish(null);
+    // 不做告警求值的迟到帧不能撤销上次活动留下的离线截止。
+    await telemetry.report([{ device, at: at - 60000, values: { [point]: 80 } }]);
     assert.deepEqual(await statuses(offline), ['resolved']);
     await until(async () => {
         const [event] = await db`SELECT extract(epoch FROM triggered_at)*1000 AS at
@@ -317,6 +378,81 @@ async function checkRebind() {
     assert.deepEqual(await statuses(timer), ['resolved', 'resolved']);
 }
 
+async function checkIndependentDeadlines() {
+    const fault = `offline_${crypto.randomUUID().replaceAll('-', '')}`;
+    const attempts = `${fault}_attempts`;
+    await db.unsafe(`CREATE SEQUENCE ${attempts}`);
+    try {
+        await db.unsafe(`CREATE FUNCTION ${fault}() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF EXISTS(SELECT FROM alert_rule WHERE id=NEW.rule_id AND name='${prefix}-blocked') THEN
+                    PERFORM nextval('${attempts}');
+                    RAISE EXCEPTION 'invalid offline record' USING ERRCODE = '23514';
+                END IF;
+                RETURN NEW;
+            END $$`);
+        await db.unsafe(`CREATE TRIGGER ${fault} BEFORE INSERT ON alert_record
+            FOR EACH ROW WHEN (NEW.device_id = '${peerDevice}'::uuid) EXECUTE FUNCTION ${fault}()`);
+        await publish(null, peerDevice);
+        const first = await rule('blocked', { type: 'offline', duration: 1 }, peerDevice);
+        const later = await rule('independent', { type: 'offline', duration: 2 }, peerDevice);
+        await until(
+            async () => (await statuses(later)).includes('active'),
+            'one failed offline rule swallowed the next deadline on the same device',
+            5000
+        );
+        assert.deepEqual(await statuses(first), []);
+        // nextval 不随失败事务回滚；两个独立截止之间不能忙重试。
+        const [counter] = await db.unsafe(`SELECT last_value, is_called FROM ${attempts}`);
+        assert(counter.is_called && Number(counter.last_value) === 1);
+        await db.unsafe(`DROP TRIGGER ${fault} ON alert_record`);
+        await until(
+            async () => (await statuses(first)).includes('active'),
+            'the failed deadline did not retry after repair',
+            8000
+        );
+        assert.deepEqual(await statuses(first), ['active']);
+        assert.deepEqual(await statuses(later), ['active']);
+        await request('DELETE', '/v1/alerts/rules', { ids: [first, later] });
+    } finally {
+        await db.unsafe(`DROP TRIGGER IF EXISTS ${fault} ON alert_record`);
+        await db.unsafe(`DROP FUNCTION IF EXISTS ${fault}()`);
+        await db.unsafe(`DROP SEQUENCE IF EXISTS ${attempts}`);
+    }
+}
+
+async function checkDeviceCodeReview() {
+    await publish(null, peerDevice);
+    const timer = await rule('code', { type: 'offline', duration: 1 }, peerDevice);
+    // 旧编码的离线触发先在设备行上等待，再由写入语句复核并跳过。
+    await db.begin(async (tx) => {
+        await tx`SELECT id FROM device WHERE id=${peerDevice} FOR UPDATE`;
+        await until(
+            async () =>
+                (
+                    await tx`SELECT 1 FROM pg_locks WHERE relation='device'::regclass
+                    AND mode='RowShareLock' AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`
+                ).length > 0,
+            'offline transition never rechecked the device identity',
+            5000
+        );
+        await tx`UPDATE device SET protocol_params=protocol_params || '{"device_code":"3","slave_id":3}'::jsonb
+            WHERE id=${peerDevice}`;
+    });
+    await request('PUT', `/v1/devices/${peerDevice}`, { device_code: '4', slave_id: 4 });
+    await until(
+        async () => (await statuses(timer)).includes('active'),
+        'a device code change did not recheck the silent device'
+    );
+    const events = await db`SELECT payload->>'device_code' AS code FROM outbox_event
+        WHERE event_type='device.alert.triggered' AND payload #>> '{data,alert,ruleId}'=${timer}`;
+    assert.deepEqual(
+        events.map((row) => row.code),
+        ['4']
+    );
+    await request('DELETE', `/v1/alerts/rules/${timer}`);
+}
+
 async function checkAtomicCommit() {
     const condition = { type: 'threshold', elementKey: point, operator: '>', value: 50 };
     const rules = [await rule('wave-first', condition), await rule('wave-last', condition)];
@@ -398,6 +534,7 @@ try {
         VALUES(${link},${prefix},'Modbus','{"transport":"tcp","mode":"TCP Server","ip":"0.0.0.0","port":55209,"targets":[]}'::jsonb,${admin},'collector','disabled')`;
     await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
         VALUES(${device},${prefix},${link},${model},'{"device_code":"1","slave_id":1,"modbus_mode":"TCP"}'::jsonb,${admin})`;
+    await checkRecordWindow(deniedToken);
     await telemetry.attach(device);
     for (const conditions of [
         [],
@@ -663,6 +800,8 @@ try {
     await checkRecoveryWait();
     await checkAtomicCommit();
     await checkRebind();
+    await checkIndependentDeadlines();
+    await checkDeviceCodeReview();
     console.log(
         'PASS alert HTTP/SSE: rules/templates CRUD, trigger and acknowledgement pushes, shared records/stats SSE, pagination, thresholds, recovery, rate of change, offline activity, atomic commit and change storage'
     );

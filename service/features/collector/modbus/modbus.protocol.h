@@ -75,6 +75,8 @@ class Session final : public ProtocolSession,
 
     [[nodiscard]] std::vector<ProtocolAction> execute(ProtocolCommand command) override;
 
+    [[nodiscard]] std::vector<ProtocolAction> cancelSend(std::string_view commandId) override;
+
     [[nodiscard]] std::vector<ProtocolAction> deadline(std::uint64_t token) override;
 
   private:

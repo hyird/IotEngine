@@ -60,6 +60,21 @@ void SnapshotStore::publish(RuntimeSnapshot snapshot) {
         }
     }
     auto next = makeRuntimeSnapshot(std::move(snapshot));
+    // 新主动连接先由执行本次配置变更的 Worker 在本地认领。其他 Worker 此时
+    // 仍只看得到上一版，不会抢拨；已有目标由 TCP 认领表保留原连接及退避状态。
+    ApplySnapshot apply;
+    if (previous) {
+        std::lock_guard lock(mutex_);
+        for (const auto& reader : readers_) {
+            if (reader.worker.is_current()) {
+                apply = reader.apply;
+                break;
+            }
+        }
+    }
+    if (apply) {
+        apply(next);
+    }
     std::vector<Reader> readers;
     {
         std::lock_guard lock(mutex_);
@@ -67,12 +82,12 @@ void SnapshotStore::publish(RuntimeSnapshot snapshot) {
         current_ = std::move(next);
     }
     for (const auto& reader : readers) {
-        if (!reader.wake.expired()) {
-            (void)reader.worker.defer_completion([weak = reader.wake] {
+        if (!reader.wake.expired() && !reader.worker.is_current() && !reader.worker.defer_completion([weak = reader.wake] {
                 if (const auto wake = weak.lock()) {
                     wake->notify();
                 }
-            });
+            })) {
+            LOG_ERROR << "[Collector] configuration_wake_failed";
         }
     }
     if (previous && notify_) {
@@ -85,12 +100,12 @@ std::shared_ptr<const RuntimeSnapshot> SnapshotStore::current() const {
     return current_;
 }
 
-std::shared_ptr<const RuntimeSnapshot> SnapshotStore::subscribe(std::size_t index, ruvia::worker_ref worker, std::weak_ptr<infra::WakeLatch> wake) {
+std::shared_ptr<const RuntimeSnapshot> SnapshotStore::subscribe(std::size_t index, ruvia::worker_ref worker, std::weak_ptr<infra::WakeLatch> wake, ApplySnapshot apply) {
     std::lock_guard lock(mutex_);
     if (!current_) {
         throw std::logic_error("collector configuration is not ready");
     }
-    readers_.at(index) = { std::move(worker), std::move(wake) };
+    readers_.at(index) = { std::move(worker), std::move(wake), std::move(apply) };
     return current_;
 }
 

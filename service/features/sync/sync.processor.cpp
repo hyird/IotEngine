@@ -7,11 +7,13 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 #include <ruvia/db_installer.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_result.h>
+#include <ruvia/task_group.h>
 
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
@@ -21,6 +23,7 @@
 #include "service/features/command/submission/command_submitter.h"
 #include "service/features/configuration/configuration.types.h"
 #include "service/infra/database/commit.h"
+#include "service/infra/logging/log.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/sync/sync.tables.entity.h"
 
@@ -36,8 +39,7 @@ using State = device::entities::TelemetryStateEntity;
 RUVIA_MODEL(StoredSource, RUVIA_REQUIRED_FIELD(revision, ruvia::model_string), RUVIA_REQUIRED_FIELD(frame, ruvia::model_string), RUVIA_REQUIRED_FIELD(value, ruvia::model_string));
 using Sources = ruvia::model_map<StoredSource>;
 
-constexpr std::size_t kSubmitBatch = 16;
-constexpr auto kSubmitWindow = std::chrono::milliseconds(25);
+using Clock = SubmissionWindow::Clock;
 
 struct LockedRule final {
     RuleDefinition definition;
@@ -81,8 +83,13 @@ void selectRule(RuleQuery& query, const Rule& rule, std::string_view updatedAt) 
 ruvia::task<std::optional<LockedRule>> lockRule(ruvia::db_transaction& transaction, const Rule& rule, std::string_view updatedAt) {
     auto query = transaction.repository<RuleEntity>().query_builder();
     selectRule(query, rule, updatedAt);
+    // 即使全部名额都遇到长锁，也要及时还给本地池，让后到的独立目标和采集继续。
+    auto pipeline = transaction.pipeline();
+    pipeline.query("SELECT set_config('lock_timeout', '500ms', true)");
+    pipeline.query(query.query());
+    const auto results = co_await pipeline.flush();
     // 非有限或无法转换的历史数值按字段忽略，严格实体映射会拒绝整行。
-    const auto rows = co_await query.get_raw_many();
+    const auto& rows = results.back().rows();
     if (rows.empty()) {
         co_return std::nullopt;
     }
@@ -104,21 +111,26 @@ ruvia::task<std::optional<LockedRule>> lockRule(ruvia::db_transaction& transacti
 // 下发按目标设备串行。不同点位允许 A→B、B→A 同时存在，设备行总按 UUID 顺序加锁；
 // 源和目标是同一设备时直接取目标锁，避免两个事务从 SHARE 并发升级。
 ruvia::task<bool> lockSource(ruvia::db_transaction& transaction, const Rule& rule) {
-    auto devices = transaction.repository<Device>().query_builder();
-    devices.select({ Device::column<"id">().select() })
+    auto locks = transaction.pipeline();
+    if (rule.targetDeviceId < rule.sourceDeviceId) {
+        auto target = transaction.repository<Device>().query_builder();
+        target.select({ Device::column<"id">().select() }).where(Device::column<"id">() == rule.targetDeviceId);
+        ruvia::pg_query_builder(target).lock({ .mode_ = ruvia::pg_row_lock::no_key_update });
+        locks.query(target.query());
+    }
+    auto source = transaction.repository<Device>().query_builder();
+    source.select({ Device::column<"id">().select() })
         .where(common::database::activeId<Device>(rule.sourceDeviceId))
         .and_where(Device::column<"status">() == "enabled");
-    if (rule.sourceDeviceId < rule.targetDeviceId) {
-        devices.lock({ .mode_ = ruvia::db_row_lock::share });
-        co_return (co_await devices.get_scalar<ruvia::uuid>()).has_value();
+    if (rule.sourceDeviceId == rule.targetDeviceId) {
+        ruvia::pg_query_builder(source).lock({ .mode_ = ruvia::pg_row_lock::no_key_update });
+    } else {
+        // 共用源设备的不同目标只需共享源锁，与 UUID 的相对大小无关。
+        source.lock({ .mode_ = ruvia::db_row_lock::share });
     }
-    if (rule.targetDeviceId < rule.sourceDeviceId) {
-        devices.or_where(Device::column<"id">() == rule.targetDeviceId);
-    }
-    devices.order_by(Device::column<"id">().to_expr(), ruvia::order_direction::asc);
-    ruvia::pg_query_builder(devices).lock({ .mode_ = ruvia::pg_row_lock::no_key_update });
-    const auto locked = co_await devices.get_scalars<ruvia::uuid>();
-    co_return std::ranges::find(locked, ruvia::uuid{ rule.sourceDeviceId }) != locked.end();
+    locks.query(source.query());
+    const auto results = co_await locks.flush();
+    co_return !results.back().rows().empty();
 }
 
 service::collector::ElementDefinition targetElementFromModel(
@@ -240,21 +252,21 @@ void SynchronizationProcessor::bind(const std::shared_ptr<const RouteCatalog>& r
     if (routes_ == routes) {
         return;
     }
-    if (!pending_.empty()) {
-        LocalRoutes pending;
-        // 仅沿用同源、同版本的待办，确保交出设备时能从当前路由找到全部在途规则。
+    if (!active_.empty()) {
+        // 同源同版本沿用完整对象，包括已确认的死区基线、最近快照、在途与重试截止。
+        LocalRoutes retained;
         for (const auto& [device, entries] : *routes) {
             for (const auto& entry : entries) {
-                const auto previous = pending_.find(entry->rule.id);
-                if (previous != pending_.end() && previous->second->definition->rule.sourceDeviceId == device && previous->second->definition->updatedAt == entry->updatedAt) {
-                    pending.insert(*previous);
+                const auto previous = active_.find(entry->rule.id);
+                if (previous != active_.end() && previous->second->definition->rule.sourceDeviceId == device && previous->second->definition->updatedAt == entry->updatedAt) {
+                    retained.insert(active_.extract(previous));
                 }
             }
         }
-        active_ = pending;
-        pending_ = std::move(pending);
-    } else {
-        active_.clear();
+        for (const auto& [id, route] : active_) {
+            retire(*route);
+        }
+        active_ = std::move(retained);
     }
     restored_.clear();
     routes_ = routes;
@@ -275,6 +287,9 @@ std::optional<ruvia::json_value> SynchronizationProcessor::capture(std::string_v
         if (!value) {
             continue;
         }
+        if (const auto local = active_.find(route->rule.id); local != active_.end() && local->second->values.recorded(value->text)) {
+            continue;
+        }
         const auto& frame = found->second.frame->id;
         StoredSource stored;
         stored.set<"revision">(route->updatedAt).set<"frame">(frame).set<"value">(value->text);
@@ -287,26 +302,31 @@ std::optional<ruvia::json_value> SynchronizationProcessor::capture(std::string_v
     return ruvia::json_value::parse(ruvia::to_json(sources)).value();
 }
 
-void SynchronizationProcessor::compare(const std::shared_ptr<const RouteDefinition>& definition, SourceQueue::Candidate value) {
+void SynchronizationProcessor::compare(const std::shared_ptr<const RouteDefinition>& definition, SourceQueue::Candidate value, SubmissionWindow::Time now) {
     auto& route = active_[definition->rule.id];
     if (!route) {
         route = std::make_shared<Route>(definition, definition->deadband);
     }
-    const bool queued = route->values.pending();
-    route->values.compare(std::move(value.source), value.frameId, route->deadband);
-    if (queued != route->values.pending()) {
-        if (queued) {
-            pending_.erase(definition->rule.id);
-        } else {
-            pending_.insert_or_assign(definition->rule.id, route);
-        }
+    route->values.compare(std::move(value.source), std::move(value.frameId), route->deadband);
+    if (window_.update(route->slot, route->values.pending(), now) && wake_) {
+        wake_->notify();
     }
 }
 
 void SynchronizationProcessor::committed(std::vector<Update>& updates) {
+    if (updates.empty()) {
+        return;
+    }
     // 路由只由归属任务在两批之间重载，提交期间通知只标记失效。
+    const auto now = Clock::now();
     for (auto& update : updates) {
-        compare(update.route, std::move(update.candidate));
+        compare(update.route, std::move(update.candidate), now);
+    }
+}
+
+void SynchronizationProcessor::retire(Route& route) {
+    if (window_.update(route.slot, false, {}) && wake_) {
+        wake_->notify();
     }
 }
 
@@ -318,17 +338,20 @@ void SynchronizationProcessor::forget(std::string_view deviceId) {
     }
     for (const auto& route : found->second) {
         // 在途下发仍持有旧对象，重新接入时创建新队列。
-        pending_.erase(route->rule.id);
-        active_.erase(route->rule.id);
+        if (const auto local = active_.find(route->rule.id); local != active_.end()) {
+            retire(*local->second);
+            active_.erase(local);
+        }
     }
 }
 
 void SynchronizationProcessor::replay(const std::string& deviceId, const std::string& stored) {
     const auto sources = ruvia::parse_json<Sources>(stored).value();
+    const auto now = Clock::now();
     for (const auto& route : routes_->at(deviceId)) {
         const auto* source = sources.find(route->rule.id);
         if (source && source->get<"revision">().view() == route->updatedAt) {
-            compare(route, { sourceValueFromText(source->get<"value">().view()), std::string(source->get<"frame">().view()) });
+            compare(route, { sourceValueFromText(source->get<"value">().view()), std::string(source->get<"frame">().view()) }, now);
         }
     }
 }
@@ -358,119 +381,132 @@ ruvia::task<void> SynchronizationProcessor::recover(ruvia::db_executor database,
     }
 }
 
-ruvia::task<void> SynchronizationProcessor::submit(ruvia::web_worker_context& context, ruvia::stop_token stop) {
-    const auto current = [&](const std::shared_ptr<Route>& route) {
-        const auto it = pending_.find(route->definition->rule.id);
-        return it != pending_.end() && it->second == route;
-    };
-    const auto database = ruvia::db(context);
-    const command::CommandSubmitter submitter(context, stop);
-    std::vector<std::shared_ptr<Route>> work;
-    std::vector<std::string_view> targets;
-    work.reserve(kSubmitBatch);
-    targets.reserve(kSubmitBatch);
-    std::shared_ptr<Route> after;
-    std::exception_ptr failure;
-    while (!stop.stop_requested()) {
-        // 挂起期间 pending_ 可增删甚至替换同 ID 的路由，只保留本批引用，按最后处理的规则向后推进。
-        work.clear();
-        targets.clear();
-        for (auto it = after ? pending_.upper_bound(after->definition->rule.id) : pending_.begin(); it != pending_.end() && work.size() < kSubmitBatch; ++it) {
-            const auto& route = it->second;
-            // 等待预取和规则锁期间，即使源值回到旧基线也要保留，由锁内基线裁决。
-            route->values.forget();
-            work.push_back(route);
-            targets.emplace_back(route->definition->rule.targetDeviceId);
-        }
-        if (work.empty()) {
-            break;
-        }
+bool SynchronizationProcessor::current(const Route& route) const {
+    const auto it = active_.find(route.definition->rule.id);
+    return it != active_.end() && it->second.get() == &route;
+}
 
-        std::ranges::sort(targets);
-        targets.erase(std::ranges::unique(targets).begin(), targets.end());
-        const auto targetIndex = [&](std::string_view id) {
-            return static_cast<std::size_t>(std::ranges::lower_bound(targets, id) - targets.begin());
-        };
-        const auto prefetched = co_await submitter.prefetchTargets(targets);
-        const auto deadline = std::chrono::steady_clock::now() + kSubmitWindow;
-        for (const auto& route : work) {
-            // 不打断正在等待的行锁。慢事务结束后，余下规则重新预取路由。
-            if (stop.stop_requested() || (route != work.front() && std::chrono::steady_clock::now() >= deadline)) {
+ruvia::task<bool> SynchronizationProcessor::submitOne(ruvia::web_worker_context& context, Route& route, ruvia::stop_token stop) {
+    const auto& rule = route.definition->rule;
+    const command::CommandSubmitter submitter(context, stop);
+    const auto database = ruvia::db(context).with_options({ .stop_token_ = stop });
+    std::optional<SourceQueue::Candidate> item;
+    std::optional<std::string> skipped;
+    Outcome outcome;
+    bool prepared = false;
+    bool uncertain = false;
+    try {
+        const std::string_view target[]{ rule.targetDeviceId };
+        const auto prefetched = co_await submitter.prefetchTargets(target);
+        if (stop.stop_requested() || !current(route)) {
+            co_return false;
+        }
+        co_await database.in_transaction([&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+            auto locked = co_await lockRule(transaction, rule, route.definition->updatedAt);
+            if (!current(route)) {
+                co_return;
+            }
+            if (!locked) {
+                route.values = {};
+                co_return;
+            }
+            item = route.values.take();
+            route.deadband = locked->definition.deadband;
+            if (!changedBeyondDeadband(locked->synced, item->source, route.deadband)) {
+                skipped = std::move(locked->synced);
+                co_return;
+            }
+            const bool valid = co_await lockSource(transaction, rule);
+            if (!current(route)) {
+                co_return;
+            }
+            if (!valid) {
+                route.values = {};
+                item.reset();
+                co_return;
+            }
+            outcome = co_await write(submitter, transaction, rule, locked->definition, item->source, item->frameId, prefetched.front(), stop);
+            auto update = transaction.repository<RuleEntity>().update_builder();
+            recordOutcome(update, rule.id, item->source, outcome);
+            (void)co_await update.execute();
+            prepared = true;
+        });
+    } catch (const std::system_error& error) {
+        if (item && current(route)) {
+            route.values.retry(std::move(*item));
+        }
+        if (!stop.stop_requested()) {
+            LOG_WARN << "sync submission failed: rule=" << rule.id << " target=" << rule.targetDeviceId << " error=" << error.what();
+        }
+        if (!prepared || !infra::database::commitUncertain(std::current_exception())) {
+            co_return true;
+        }
+        uncertain = true;
+    }
+    if (uncertain) {
+        // 只有原事务结束后页面才能读到实际基线。命令复查仍按原幂等键去重。
+        if (co_await infra::database::awaitSettlement(infra::database::onRow<RuleEntity>(context, rule.id))) {
+            if (!outcome.commandId.empty()) {
+                submitter.uncertain(std::move(outcome.commandId), std::move(outcome.idempotencyLock));
+            }
+            common::changed(context, message::live::topic::kSync, rule.id);
+        }
+        co_return true;
+    }
+    if (item && current(route)) {
+        route.values.confirm(skipped ? std::move(*skipped) : std::move(item->source.text), route.deadband);
+    }
+    if (!outcome.commandId.empty()) {
+        submitter.announce(outcome.commandId, rule.targetDeviceId);
+    }
+    if (prepared) {
+        common::changed(context, message::live::topic::kSync, rule.id);
+    }
+    co_return false;
+}
+
+ruvia::task<void> SynchronizationProcessor::submit(ruvia::web_worker_context& context, infra::WakeLatch& wake, ruvia::stop_token stop) {
+    ruvia::task_group tasks(context.worker());
+    const ruvia::stop_group lifetime({ stop, tasks.token() });
+    const auto token = lifetime.token();
+    const auto attempt = [&](std::shared_ptr<Route> route) -> ruvia::task<void> {
+        try {
+            const bool retry = co_await submitOne(context, *route, token);
+            window_.finish(route->slot, current(*route) && route->values.pending(), retry, Clock::now());
+            wake.notify();
+        } catch (...) {
+            tasks.request_stop();
+            throw;
+        }
+    };
+
+    std::exception_ptr failure;
+    wake_ = &wake;
+    try {
+        while (!token.stop_requested()) {
+            const auto next = window_.take(Clock::now());
+            if (next.rule) {
+                const auto& route = active_.at(next.rule->id);
+                // 预取和等锁期间的回落也须保留，由规则行内的实际基线裁决。
+                route->values.forget();
+                tasks.spawn(attempt(route));
+                continue;
+            }
+            ruvia::operation_options options{ .stop_token_ = token };
+            if (next.deadline) {
+                options.timeout_.emplace(*next.deadline);
+            }
+            const auto status = co_await wake.wait(std::move(options));
+            if (status != ruvia::wait_status::value && status != ruvia::wait_status::timed_out) {
                 break;
             }
-            after = route;
-            if (!current(route)) {
-                continue;
-            }
-            const auto& rule = route->definition->rule;
-            std::optional<SourceQueue::Candidate> item;
-            std::optional<std::string> skipped;
-            Outcome outcome;
-            bool prepared = false;
-            try {
-                co_await database.in_transaction([&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-                    auto locked = co_await lockRule(transaction, rule, route->definition->updatedAt);
-                    if (!current(route)) {
-                        co_return;
-                    }
-                    if (!locked) {
-                        pending_.erase(rule.id);
-                        route->values = {};
-                        co_return;
-                    }
-                    item = route->values.take();
-                    route->deadband = locked->definition.deadband;
-                    if (!changedBeyondDeadband(locked->synced, item->source, route->deadband)) {
-                        skipped = std::move(locked->synced);
-                        co_return;
-                    }
-                    const bool valid = co_await lockSource(transaction, rule);
-                    if (!current(route)) {
-                        co_return;
-                    }
-                    if (!valid) {
-                        pending_.erase(rule.id);
-                        route->values = {};
-                        co_return;
-                    }
-                    const auto index = targetIndex(rule.targetDeviceId);
-                    outcome = co_await write(submitter, transaction, rule, locked->definition, item->source, item->frameId, prefetched[index], stop);
-                    auto update = transaction.repository<RuleEntity>().update_builder();
-                    recordOutcome(update, rule.id, item->source, outcome);
-                    (void)co_await update.execute();
-                    prepared = true;
-                });
-            } catch (...) {
-                if (item && current(route)) {
-                    route->values.retry(std::move(*item));
-                }
-                if (prepared && infra::database::commitUncertain(std::current_exception())) {
-                    // 只复查可能已持久化的命令。下次比较仍以规则行内的实际基线为准。
-                    if (!outcome.commandId.empty()) {
-                        submitter.uncertain(std::move(outcome.commandId), std::move(outcome.idempotencyLock));
-                    }
-                    common::changed(context, message::live::topic::kSync, rule.id);
-                }
-                // 单条规则的事务失败不能挡住后续规则；本轮结束后交给调用方按原截止重试。
-                if (!failure) {
-                    failure = std::current_exception();
-                }
-                continue;
-            }
-            if (!outcome.commandId.empty()) {
-                submitter.announce(outcome.commandId);
-            }
-            if (prepared) {
-                common::changed(context, message::live::topic::kSync, rule.id);
-            }
-            if (item && current(route)) {
-                route->values.confirm(skipped ? std::move(*skipped) : std::move(item->source.text), route->deadband);
-                if (!route->values.pending()) {
-                    pending_.erase(rule.id);
-                }
-            }
         }
+    } catch (...) {
+        failure = std::current_exception();
     }
+    wake_ = nullptr;
+    tasks.request_stop();
+    co_await tasks.join();
     if (failure) {
         std::rethrow_exception(failure);
     }

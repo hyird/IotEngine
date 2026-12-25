@@ -24,13 +24,11 @@ class DeviceRegistry {
     bool updateKeepaliveAndNeedsCatalog(const std::string& deviceId, std::chrono::steady_clock::time_point expiresAt);
     [[nodiscard]] bool registered(const std::string& deviceId, std::uint64_t generation) const;
     void updateCatalog(const std::string& deviceId, std::vector<Channel> channels);
-    [[nodiscard]] std::vector<std::string> onlineDeviceIds(std::optional<std::uint64_t> tcpConnectionId = {}) const;
+    [[nodiscard]] std::vector<std::string> onlineDeviceIds() const;
     std::optional<Device> findDevice(const std::string& deviceId) const;
     std::optional<DeviceRouteSnapshot>
     findRouteSnapshot(const std::string& deviceId, const std::string& channelId = {}) const;
     void markOffline(const std::string& deviceId);
-    bool updateDeviceName(const std::string& deviceId, std::string customName);
-    bool updateChannelName(const std::string& deviceId, const std::string& channelId, std::string customName);
 
   private:
     void notify(const Device& device, DeviceChange change) const;

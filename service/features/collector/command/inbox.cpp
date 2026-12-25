@@ -128,6 +128,39 @@ void Commands::Signal::notify() {
     }
 }
 
+void Commands::DeviceSchedule::request(ruvia::uuid device, Time at) {
+    const bool earlier = ordered_.empty() || at < ordered_.begin()->first;
+    const auto [entry, inserted] = devices_.try_emplace(device);
+    if (inserted) {
+        entry->second = ordered_.emplace(at, device);
+    } else if (at < entry->second->first) {
+        auto node = ordered_.extract(entry->second);
+        node.key() = at;
+        entry->second = ordered_.insert(std::move(node));
+    }
+    if (earlier) {
+        signal_.notify();
+    }
+}
+
+std::optional<Commands::Time> Commands::DeviceSchedule::next() const {
+    if (ordered_.empty()) {
+        return std::nullopt;
+    }
+    return ordered_.begin()->first;
+}
+
+std::span<const ruvia::uuid> Commands::DeviceSchedule::take(Time now, std::span<ruvia::uuid> storage) {
+    std::size_t count{};
+    while (count < storage.size() && !ordered_.empty() && ordered_.begin()->first <= now) {
+        const auto entry = ordered_.begin();
+        storage[count++] = entry->second;
+        devices_.erase(entry->second);
+        ordered_.erase(entry);
+    }
+    return storage.first(count);
+}
+
 bool Commands::recover() {
     const std::lock_guard lock(mutex_);
     return std::exchange(recover_, false);

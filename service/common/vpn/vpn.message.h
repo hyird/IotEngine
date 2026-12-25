@@ -12,6 +12,7 @@
 namespace service::message::vpn {
 
 inline constexpr std::int64_t kDesktopSessionLeaseMs{ 45000 };
+inline constexpr std::int64_t kEdgeReservationMs{ 45000 };
 inline constexpr std::int64_t kDesktopHandshakeGraceMs{ kDesktopSessionLeaseMs * 4 };
 
 inline std::string desktopSessionKey(std::string_view peerId) {
@@ -54,11 +55,20 @@ inline constexpr std::string_view kOutboxAggregate{ "vpn" };
 inline constexpr std::string_view kDefaultNetworkId{ "00000000-0000-7000-8000-000000000004" };
 inline constexpr std::string_view kDefaultNetworkName{ "iot-server" };
 
-// Reconcile vpn_route with the Edge bridge inventory of one edge peer.
-// actorId becomes vpn_route.created_by of newly mapped routes.
-// A nonzero reservationRevision identifies a staged registration rather
-// than an ordinary refresh of a live peer.
-RUVIA_MODEL(EdgeRouteSync, RUVIA_REQUIRED_FIELD(peerId, ruvia::model_string), RUVIA_REQUIRED_FIELD(networkId, ruvia::model_string), RUVIA_REQUIRED_FIELD(edgeNodeId, ruvia::model_string), RUVIA_REQUIRED_FIELD(actorId, ruvia::model_string), RUVIA_REQUIRED_FIELD(reservationRevision, std::int64_t));
+// 同 Worker 调用，字段由请求协程持有直到映射事务结束。注册时在同一事务激活。
+struct EdgeRouteSync final {
+    struct Registration final {
+        std::int64_t revision;
+        std::string_view name;
+        std::string_view allowedRoutesJson;
+    };
+
+    std::string_view peerId;
+    std::string_view networkId;
+    std::string_view edgeNodeId;
+    std::string_view actorId;
+    std::optional<Registration> registration;
+};
 
 // The Edge projector commits these operations with the source change.
 // Outbox delivery through the local VPN port is at least once.

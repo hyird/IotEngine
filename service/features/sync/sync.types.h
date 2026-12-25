@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -134,11 +137,18 @@ class SourceQueue final {
 
     [[nodiscard]] bool pending() const noexcept { return latest_.has_value(); }
 
+    // 最近落库的源值不一定是下发基线：死区内、等锁和提交期间都可能不同。
+    [[nodiscard]] bool recorded(std::string_view text) const noexcept { return stored_ && *stored_ == text; }
+
     void forget() noexcept { synced_.reset(); }
 
-    void compare(SourceValue source, const std::string& frameId, double deadband) {
+    void compare(SourceValue source, std::string frameId, double deadband) {
+        if (recorded(source.text)) {
+            return;
+        }
+        stored_ = source.text;
         if (changedBeyondDeadband(synced_, source, deadband)) {
-            latest_.emplace(std::move(source), frameId);
+            latest_.emplace(std::move(source), std::move(frameId));
         } else {
             latest_.reset();
         }
@@ -165,8 +175,93 @@ class SourceQueue final {
     }
 
   private:
+    std::optional<std::string> stored_;
     std::optional<std::string> synced_;
     std::optional<Candidate> latest_;
+};
+
+// Worker 内每条规则至多登记一次。按首次就绪时间、同批规则 ID 选取；
+// 只有同一目标需要等前一条完成，退避保留目标顺序但不占并发名额。
+class SubmissionWindow final {
+  public:
+    using Clock = std::chrono::steady_clock;
+    using Time = Clock::time_point;
+
+    struct Slot final {
+        const Rule& rule;
+        std::optional<Time> due{};
+        std::chrono::milliseconds delay{};
+        bool running{};
+    };
+
+    struct Next final {
+        const Rule* rule{};
+        std::optional<Time> deadline{};
+    };
+
+    // 在途对象由下发协程持有，目录换绑或交出设备也不能提前释放其目标。
+    bool update(Slot& slot, bool pending, Time now) {
+        if (slot.running || pending == slot.due.has_value()) {
+            return false;
+        }
+        if (pending) {
+            slot.due = now;
+            waiting_.emplace(Key{ now, slot.rule.id }, &slot);
+            return running_ < kCapacity && !held_.contains(slot.rule.targetDeviceId);
+        }
+        waiting_.erase(Key{ *slot.due, slot.rule.id });
+        slot.due.reset();
+        if (slot.delay.count()) {
+            held_.erase(slot.rule.targetDeviceId);
+            slot.delay = {};
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] Next take(Time now) {
+        if (running_ == kCapacity) {
+            return {};
+        }
+        for (auto it = waiting_.begin(); it != waiting_.end(); ++it) {
+            auto& slot = *it->second;
+            if (*slot.due > now) {
+                return { .deadline = slot.due };
+            }
+            const auto [owner, inserted] = held_.try_emplace(slot.rule.targetDeviceId, &slot);
+            if (!inserted && owner->second != &slot) {
+                continue;
+            }
+            waiting_.erase(it);
+            slot.due.reset();
+            slot.running = true;
+            ++running_;
+            return { .rule = &slot.rule };
+        }
+        return {};
+    }
+
+    void finish(Slot& slot, bool pending, bool retry, Time now) {
+        slot.running = false;
+        --running_;
+        if (pending && retry) {
+            slot.delay = slot.delay.count() ? std::min(slot.delay * 2, std::chrono::milliseconds(5000)) : std::chrono::milliseconds(100);
+        } else {
+            held_.erase(slot.rule.targetDeviceId);
+            slot.delay = {};
+        }
+        if (pending) {
+            update(slot, true, now + slot.delay);
+        }
+    }
+
+  private:
+    // 本地 PG 池至少有两个连接，不把大量等锁的事务压进池的等待队列。
+    static constexpr std::size_t kCapacity = 2;
+    using Key = std::pair<Time, std::string_view>;
+    std::map<Key, Slot*> waiting_;
+    std::map<std::string_view, Slot*> held_;
+    std::size_t running_{};
 };
 
 // 规则公式：可解析且唯一变量为 x。

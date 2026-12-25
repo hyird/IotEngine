@@ -39,13 +39,27 @@ using service::middleware::RequestContext;
 
 // Devices whose rows the changes may alter; nullopt when a topic changed as
 // a whole. Link, protocol, edge and group ids map to the devices showing them.
-ruvia::task<std::optional<ChangeSet::Ids>> changedDevices(RequestContext& request, const ChangeSet& changes) {
+ruvia::task<std::optional<ChangeSet::Ids>> changedDevices(RequestContext& request, const ChangeSet& changes, const LiveCollection& visible) {
     ChangeSet::Ids devices;
     std::vector<std::string> links;
     std::vector<std::string> protocols;
     std::vector<std::string> nodes;
     std::vector<std::string> groups;
     for (const auto& [name, ids] : changes.topics) {
+        // Runtime updates cannot grant visibility. Configuration in the
+        // same batch must still discover newly visible devices.
+        if (name == topic::kDeviceRealtime || name == topic::kDeviceState) {
+            if (!ids) {
+                visible.appendIds(devices);
+            } else {
+                for (const auto& id : *ids) {
+                    if (visible.contains(id)) {
+                        devices.insert(id);
+                    }
+                }
+            }
+            continue;
+        }
         if (!ids) {
             co_return std::nullopt;
         }
@@ -105,7 +119,7 @@ LiveChannel deviceRows(std::string event, std::vector<std::string> topics, LiveC
     };
     auto update = [&visible, read, snapshot, scope](RequestContext& request, const ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
         co_await service::middleware::requirePermission(request, "iot:device:query");
-        auto requested = co_await changedDevices(request, changes);
+        auto requested = co_await changedDevices(request, changes, visible);
         if (!requested) {
             co_return co_await snapshot(request);
         }
@@ -134,31 +148,51 @@ LiveChannel deviceRows(std::string event, std::vector<std::string> topics, LiveC
 LiveChannel realtimeChannel(LiveCollection& visible, common::LiveSubscription& subscription, const std::vector<std::string>* scope = nullptr) {
     // Group reparenting can change inherited visibility throughout the subtree.
     const auto view = scope ? DeviceQueryService::RealtimeView::ModbusGateway : DeviceQueryService::RealtimeView::Devices;
-    return deviceRows("realtime", { std::string(topic::kDeviceRealtime), std::string(topic::kDeviceState), std::string(topic::kDevice), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, visible, [view, &subscription](RequestContext& request, const std::vector<std::string>* ids) {
+    auto channel = deviceRows("realtime", { std::string(topic::kDeviceRealtime), std::string(topic::kDeviceState), std::string(topic::kDevice), std::string(topic::kDeviceAccess), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, visible, [view, &subscription](RequestContext& request, const std::vector<std::string>* ids) {
         return DeviceQueryService::realtime(request, ids, view, subscription);
     },
-                      scope);
+                              scope);
+    channel.onDenied = [&subscription] {
+        subscription.updateVisible({});
+    };
+    return channel;
 }
 
 // The dedicated Modbus stream also requires query permission and closes on
 // denial or disappearance. On the devices page commands fail independently.
-LiveChannel commandChannel(const std::string& ids, bool dedicated) {
-    auto snapshot = [&ids, dedicated](RequestContext& request) -> ruvia::task<std::string> {
+LiveChannel commandChannel(const std::string& ids, ChangeSet::Ids& devices, bool dedicated) {
+    auto snapshot = [&ids, &devices, dedicated](RequestContext& request) -> ruvia::task<std::string> {
         if (dedicated) {
             co_await service::middleware::requirePermission(request, "iot:device:query");
         }
-        co_return ruvia::to_json(service::common::ok<service::command::DeviceCommandStatusesResponse>(co_await service::command::CommandService::statuses(request, ids)));
-    };
-    auto update = [snapshot, subscribed = service::message::live::splitIds(ids)](RequestContext& request, const ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
-        const auto* changed = changes.find(topic::kCommand);
-        if (!changed || (*changed && std::ranges::none_of(subscribed, [changed](std::string_view id) {
-                return (*changed)->contains(id);
-            }))) {
-            co_return std::nullopt;
+        auto result = co_await service::command::CommandService::statuses(request, ids);
+        // An operation's device never changes. Keep its identity across a
+        // denial so only relevant moves can restore this subscription.
+        if (devices.empty()) {
+            for (const auto& status : result.get<"statuses">().value()) {
+                const auto id = status.get<"deviceId">()->view();
+                if (!devices.contains(id)) {
+                    devices.emplace(id);
+                }
+            }
         }
-        co_return co_await snapshot(request);
+        co_return ruvia::to_json(service::common::ok<service::command::DeviceCommandStatusesResponse>(std::move(result)));
     };
-    return { "commands", { std::string(topic::kCommand) }, std::move(snapshot), std::move(update), dedicated, dedicated, dedicated ? std::string{} : "commands:" + ids };
+    auto subscribed = service::message::live::splitIds(ids);
+    std::ranges::sort(subscribed);
+    return {
+        .event = "commands",
+        .topics = { std::string(topic::kCommand), std::string(topic::kDeviceAccess) },
+        .snapshot = std::move(snapshot),
+        .update = {},
+        .closeOnDenied = dedicated,
+        .closeOnNotFound = dedicated,
+        .scopeKey = dedicated ? std::string{} : "commands:" + ids,
+        .acceptsId = [&devices, subscribed = std::move(subscribed)](std::string_view name, std::string_view id) {
+            return name == topic::kDeviceAccess ? devices.empty() || devices.contains(id) : std::ranges::binary_search(subscribed, id);
+        },
+        .accessTopic = topic::kDeviceAccess,
+    };
 }
 
 std::vector<std::string> validatedIds(std::string_view input, std::size_t maximum) {
@@ -215,10 +249,13 @@ ruvia::task<void> DeviceLiveQuery::updateScope(ruvia::context& c, const DeviceSe
 std::vector<LiveChannel> DeviceLiveQuery::channels(std::string_view debugDeviceId, std::string_view commandIds, std::optional<DevicePageDataDto>* firstPage) {
     std::vector<LiveChannel> channels;
     channels.reserve(6); // Three base channels, packets, commands, and the middleware's user channel.
-    channels.push_back(deviceRows("devices", { std::string(topic::kDevice), std::string(topic::kDeviceState), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, devices_, [this](RequestContext& request, const std::vector<std::string>* ids) {
+    channels.push_back(deviceRows("devices", { std::string(topic::kDevice), std::string(topic::kDeviceAccess), std::string(topic::kDeviceState), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, devices_, [this](RequestContext& request, const std::vector<std::string>* ids) {
         return DeviceQueryService::list(request, ids, subscription_.get());
     }));
     channels.back().scopeKey = "devices";
+    channels.back().onDenied = [this] {
+        subscription_->updateVisible({});
+    };
     // The first batch visits devices then realtime before delivery, or stops
     // the stream. Disarm before awaiting, even on denial or a failed query.
     if (firstPage) {
@@ -259,30 +296,32 @@ std::vector<LiveChannel> DeviceLiveQuery::channels(std::string_view debugDeviceI
     }
 
     // A commands-only scope change does not trigger another packets snapshot.
-    if (debugDeviceId_ != debugDeviceId) {
-        debugDeviceId_ = debugDeviceId;
-        debugAuthorized_ = false;
-    }
+    debugDeviceId_ = debugDeviceId;
     if (!debugDeviceId_.empty()) {
-        auto snapshot = [this](RequestContext& request) -> ruvia::task<std::string> {
-            debugAuthorized_ = false;
-            co_await service::middleware::requirePermission(request, "iot:device:edit");
-            auto payload = ruvia::to_json(service::common::ok<DeviceDebugPacketsResponse>(co_await DeviceDebugService::packets(request, debugDeviceId_)));
-            debugAuthorized_ = true;
-            co_return payload;
-        };
-        auto update = [this, snapshot](RequestContext& request, const ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
-            const auto* changed = changes.find(topic::kPacketDebug);
-            if (!changed || (*changed && !(*changed)->contains(debugDeviceId_))) {
-                co_return std::nullopt;
-            }
-            co_return co_await snapshot(request);
-        };
-        channels.push_back({ "packets", { std::string(topic::kPacketDebug) }, std::move(snapshot), std::move(update), false, false, "packets:" + debugDeviceId_ });
+        channels.push_back({
+            .event = "packets",
+            .topics = { std::string(topic::kPacketDebug), std::string(topic::kDeviceAccess) },
+            .snapshot = [this](RequestContext& request) -> ruvia::task<std::string> {
+                co_await service::middleware::requirePermission(request, "iot:device:edit");
+                co_return ruvia::to_json(service::common::ok<DeviceDebugPacketsResponse>(co_await DeviceDebugService::packets(request, debugDeviceId_)));
+            },
+            .update = {},
+            .scopeKey = "packets:" + debugDeviceId_,
+            .acceptsId = [this](std::string_view, std::string_view id) {
+                return id == debugDeviceId_;
+            },
+            .accessTopic = topic::kDeviceAccess,
+            .renewLease = [this](ruvia::context& c) {
+                return DeviceDebugService::renewLease(ruvia::redis(c), debugDeviceId_);
+            },
+        });
     }
-    commandIds_ = commandIds;
+    if (commandIds_ != commandIds) {
+        commandDevices_.clear();
+        commandIds_ = commandIds;
+    }
     if (!commandIds_.empty()) {
-        channels.push_back(commandChannel(commandIds_, false));
+        channels.push_back(commandChannel(commandIds_, commandDevices_, false));
     }
     return channels;
 }
@@ -311,11 +350,6 @@ ruvia::task<void> DeviceLiveQuery::serve(ruvia::stream_context& c, const DeviceE
         },
         [&c] {
             (void)service::middleware::requireAuth(c);
-        },
-        [this, &c]() -> ruvia::task<void> {
-            if (debugAuthorized_) {
-                co_await DeviceDebugService::renewLease(ruvia::redis(c), debugDeviceId_);
-            }
         }
     );
 }
@@ -337,7 +371,8 @@ ruvia::task<void> ModbusDeviceLiveQuery::serveCommands(ruvia::stream_context& c,
     RequestContext preflight(c, service::middleware::requireAuth(c).userId);
     (void)co_await service::command::CommandService::statuses(preflight, scope);
     std::vector<LiveChannel> channels;
-    channels.push_back(commandChannel(scope, true));
+    ChangeSet::Ids devices;
+    channels.push_back(commandChannel(scope, devices, true));
     co_await service::middleware::serveLive(live, service::middleware::requireAuth(c).userId, std::move(channels), [&c] {
         (void)service::middleware::requireAuth(c);
     });

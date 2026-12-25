@@ -1,9 +1,11 @@
 #include "service/features/edge/terminal/terminal.processor.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <terminal.pb.h>
 #include <utility>
@@ -12,6 +14,7 @@
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/web_worker.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
@@ -62,8 +65,14 @@ ruvia::task<void> enqueueBrowserInput(ruvia::upgraded_context& c, const Terminal
     const std::string_view args[]{ binding.nodeSession, owner, encoded, kind, sequence, acknowledged };
     static const ruvia::redis_script enqueueScript{ kEnqueueBrowserInputScript };
     const auto result = co_await dispatch::writeQueue(c, binding.nodeId, redis(c).eval_script(enqueueScript, keys, args), Queue::Terminal);
-    if (result.kind() != ruvia::redis_value::kind_type::integer || result.integer() != 1) {
-        service::common::fail(17022, "终端已关闭、尚未就绪或指令队列已满", 409);
+    if (!result.is_integer()) {
+        infra::redis::throwReplyError("enqueue terminal input", result);
+    }
+    if (result.integer() < 0) {
+        common::fail(17019, "节点已断开或重新连接", 409);
+    }
+    if (result.integer() == 0) {
+        common::fail(17022, "终端已关闭、尚未就绪或指令队列已满", 409);
     }
 }
 
@@ -91,42 +100,36 @@ ruvia::task<std::int64_t> refreshSession(ruvia::upgraded_context& c, std::string
     co_return result.integer();
 }
 
-ruvia::task<void> enqueueInput(ruvia::upgraded_context& c, std::string_view nodeId, std::string_view session, const pb::Envelope& envelope) {
-    const auto wire = protocol::encode(envelope);
-    if (wire.empty()) {
-        throw std::runtime_error("edge terminal envelope encode failed");
-    }
-    // Terminal input gets its own downstream key: the shared egress list is
-    // head-trimmed by command dispatch, which would hand the node a terminal_data
-    // whose terminal_open it never saw. Overflow here drops the newest envelope
-    // instead, so whatever the node does receive stays a valid prefix.
-    const auto key = service::message::terminal::terminalInputKey(nodeId);
-    const auto current = message::edge::sessionKey(nodeId);
-    const std::string_view keys[]{ key, current };
-    const std::string_view arguments[]{ wire, "4096", "120", session };
-    static const ruvia::redis_script script{ kEnqueueInputScript };
-    const auto reply = co_await dispatch::writeQueue(c, nodeId, redis(c).eval_script(script, keys, arguments), Queue::Terminal);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::infra::redis::throwReplyError("enqueue edge terminal input", reply);
-    }
-    if (reply.integer() == 0) {
-        throw std::runtime_error("edge terminal input backlog exceeded");
+// Both close scripts release the owner only together with the epoch-bound
+// close. A full queue is a definite non-send; an I/O error is not.
+template <typename Context>
+ruvia::task<void> submitClose(Context& c, std::string_view node, const ruvia::redis_script& script, std::span<const std::string_view> keys, std::span<const std::string_view> args) {
+    using namespace std::chrono_literals;
+    auto delay = 25ms;
+    for (;;) {
+        const auto reply = co_await dispatch::writeQueue(c, node, redis(c).eval_script(script, keys, args), Queue::Terminal);
+        if (!reply.is_integer()) {
+            infra::redis::throwReplyError("close edge terminal", reply);
+        }
+        if (reply.integer() >= 0) {
+            co_return;
+        }
+        if (reply.integer() != -1) {
+            common::fail(17022, "终端不属于当前连接或已结束", 409);
+        }
+        dispatch::notifyNode(c, node, Queue::Terminal);
+        if (co_await ruvia::sleep_for(c.worker(), delay, c.stop_token()) != ruvia::sleep_status::elapsed) {
+            common::fail(17022, "终端关闭已中断", 503);
+        }
+        delay = (std::min)(delay * 2, 500ms);
     }
 }
 
-ruvia::task<void> closeTerminal(ruvia::web_worker_context& c, std::string_view node, std::string_view id, std::string_view user, std::string_view connection) {
+ruvia::task<void> closeTerminal(ruvia::web_worker_context& c, const TerminalBrowserRecord& binding, std::string_view id) {
+    const auto& node = binding.nodeId;
     const auto browserKey = TerminalBrowserRecord::key(id);
     const auto closedKey = TerminalBrowserRecord::closedKey(id);
-    const auto stored = co_await redis(c).get(browserKey);
-    if (!stored) {
-        (void)co_await redis(c).set(closedKey, "1", { .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::seconds(600)) });
-        co_return;
-    }
-    const auto binding = TerminalBrowserRecord::decode(*stored);
-    if (!binding || binding->userId != user || binding->connectionId != connection || binding->nodeId != node) {
-        common::fail(17022, "终端不属于当前连接或已结束", 409);
-    }
-    const auto state = session_state::parse(binding->nodeSession);
+    const auto state = session_state::parse(binding.nodeSession);
     if (!state) {
         common::fail(17022, "终端节点状态无效", 409);
     }
@@ -141,15 +144,10 @@ ruvia::task<void> closeTerminal(ruvia::web_worker_context& c, std::string_view n
     const auto readyKey = TerminalBrowserRecord::readyKey(id), inputSequence = TerminalBrowserRecord::inputSequenceKey(id);
     const auto outputAck = TerminalBrowserRecord::outputAckKey(id), remoteClosed = TerminalBrowserRecord::remoteClosedKey(id);
     const std::string_view keys[]{ nodeKey, ownerKey, browserKey, closedKey, queueKey, outputKey, ackKey, sequenceKey, readyKey, inputSequence, outputAck, remoteClosed };
-    const std::string_view arguments[]{ binding->nodeSession, *stored, wire };
+    const auto encoded = binding.encode();
+    const std::string_view arguments[]{ binding.nodeSession, encoded, wire };
     static const ruvia::redis_script script{ kCloseTerminalScript };
-    const auto reply = co_await dispatch::writeQueue(c, node, redis(c).eval_script(script, keys, arguments), Queue::Terminal);
-    if (!reply.is_integer()) {
-        infra::redis::throwReplyError("close edge terminal", reply);
-    }
-    if (reply.integer() < 0) {
-        common::fail(17022, "终端指令队列已满", 409);
-    }
+    co_await submitClose(c, node, script, keys, arguments);
 }
 
 ruvia::task<void> failTerminal(ruvia::upgraded_context& c, const ConnectionIdentity& session, std::string_view terminalId, std::string_view reason) {
@@ -171,21 +169,15 @@ ruvia::task<void> failTerminal(ruvia::upgraded_context& c, const ConnectionIdent
     const auto epoch = session_state::value(session.epoch, session.workerIndex, identity.instanceId);
     const auto topic = service::message::terminal::terminalEventTopic(identity.channels, session.nodeId, terminalId), ackTopic = service::message::terminal::terminalAckTopic(identity.channels, session.nodeId, terminalId);
     const auto current = message::edge::sessionKey(session.nodeId);
-    const std::string_view keys[]{ owner, output, inputAck, outputSequence, current };
-    const std::string_view args[]{ epoch, wire, topic, ackTopic };
+    const auto queue = message::terminal::terminalInputKey(session.nodeId);
+    auto close = protocol::outbound(infra::nextUuidV7(c.worker_state<common::UuidV7State>()), message::utcNowMilliseconds(), c.worker_state<config::PlatformIdentity>().id, session.nodeId, session.epoch);
+    close.mutable_terminal_close()->set_terminal_id(protocol::bytes(terminalBytes.data(), terminalBytes.size()));
+    close.mutable_terminal_close()->set_reason(std::string(reason));
+    const auto encoded = protocol::encode(close);
+    const std::string_view keys[]{ owner, output, inputAck, outputSequence, current, queue };
+    const std::string_view args[]{ epoch, wire, topic, ackTopic, encoded };
     static const ruvia::redis_script script{ kFailScript };
-    const auto result = co_await redis(c).eval_script(script, keys, args);
-    if (result.kind() != ruvia::redis_value::kind_type::integer) {
-        service::infra::redis::throwReplyError("close failed terminal", result);
-    }
-    if (result.integer() == 1) {
-        auto close = service::edge::protocol::outbound(service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()), service::message::utcNowMilliseconds(), c.worker_state<service::edge::config::PlatformIdentity>().id, session.nodeId, session.epoch);
-        close.mutable_terminal_close()->set_terminal_id(
-            protocol::bytes(terminalBytes.data(), terminalBytes.size())
-        );
-        close.mutable_terminal_close()->set_reason(std::string(reason));
-        co_await enqueueInput(c, session.nodeId, epoch, close);
-    }
+    co_await submitClose(c, session.nodeId, script, keys, args);
 }
 
 ruvia::task<void> saveTerminalFrame(ruvia::upgraded_context& c, const ConnectionIdentity& session, std::string_view terminalId, const webpb::WebTerminalFrame& frame) {
@@ -218,19 +210,20 @@ ruvia::task<void> saveTerminalFrame(ruvia::upgraded_context& c, const Connection
 
 } // namespace
 
-ruvia::task<std::string> TerminalProcessor::executeBrowserOperation(ruvia::upgraded_context& c, std::string_view operation, const service::message::terminal::Request& input, ruvia::stop_token stop) {
+ruvia::task<std::string> TerminalProcessor::executeBrowserOperation(ruvia::upgraded_context& c, common::EdgeDebugOperation op, const service::message::terminal::Request& input) {
+    const auto operation = op.name;
     const auto node = std::string(input.get<"nodeId">().view()), id = std::string(input.get<"sessionId">().view()), user = std::string(input.get<"userId">().view()), connection = std::string(input.get<"connectionId">().view());
     if (!ruvia::uuid::try_parse(node) || !ruvia::uuid::try_parse(id) || !ruvia::uuid::try_parse(user) || !ruvia::uuid::try_parse(connection)) {
         service::common::fail(17018, "终端会话身份无效", 400);
     }
     if (operation == "terminal-close") {
-        auto cleanup = [node, id, user, connection](ruvia::web_worker_context& worker) {
-            return closeTerminal(worker, node, id, user, connection);
+        auto cleanup = [id, binding = TerminalBrowserRecord{ user, connection, node, std::string(op.nodeSession) }](ruvia::web_worker_context& worker) {
+            return closeTerminal(worker, binding, id);
         };
         co_await c.worker_state<ruvia::web_worker_ref>().call(std::move(cleanup));
         co_return ruvia::json_object{}.take_string();
     }
-    if (stop.stop_requested()) {
+    if (op.stop.stop_requested()) {
         common::fail(17022, "终端操作已取消", 409);
     }
     const auto bindingKey = TerminalBrowserRecord::key(id);
@@ -254,33 +247,35 @@ ruvia::task<std::string> TerminalProcessor::executeBrowserOperation(ruvia::upgra
     };
     if (operation == "terminal-open") {
         const auto [columns, rows] = dimensions();
-        const auto current = co_await ruvia::redis(c).get(nodeKey);
-        const auto state = current ? session_state::parse(*current) : std::nullopt;
+        const auto state = session_state::parse(op.nodeSession);
         if (!state) {
             service::common::fail(17019, "节点当前离线", 409);
-        }
-        const TerminalBrowserRecord binding{ user, connection, node, std::string(*current) };
-        const auto encoded = binding.encode();
-        const std::string_view keys[]{ nodeKey, ownerKey, bindingKey, closedKey };
-        const std::string_view args[]{ binding.nodeSession, encoded };
-        static const ruvia::redis_script openScript{ kOpenTerminalScript };
-        const auto registered = co_await ruvia::redis(c).eval_script(openScript, keys, args);
-        if (registered.kind() != ruvia::redis_value::kind_type::integer || registered.integer() != 1) {
-            service::common::fail(17022, "终端打开已取消或节点已重连", 409);
         }
         auto open = envelope(state->epoch);
         auto* message = open.mutable_terminal_open();
         message->set_terminal_id(terminalBytes);
         message->set_columns(columns);
         message->set_rows(rows);
-        co_await enqueueBrowserInput(c, binding, id, open);
+        const auto encoded = TerminalBrowserRecord{ user, connection, node, std::string(op.nodeSession) }.encode();
+        const auto queue = service::message::terminal::terminalInputKey(node);
+        const auto wire = protocol::encode(open);
+        const std::string_view keys[]{ nodeKey, ownerKey, bindingKey, closedKey, queue };
+        const std::string_view args[]{ op.nodeSession, encoded, wire };
+        static const ruvia::redis_script script{ kOpenTerminalScript };
+        const auto registered = co_await dispatch::writeQueue(c, node, ruvia::redis(c).eval_script(script, keys, args), Queue::Terminal);
+        if (!registered.is_integer()) {
+            infra::redis::throwReplyError("open edge terminal", registered);
+        }
+        if (registered.integer() != 1) {
+            service::common::fail(17022, "终端打开已取消、节点已重连或指令队列已满", 409);
+        }
         service::message::terminal::OpenReply reply;
         reply.set<"id">(id);
         co_return ruvia::to_json(reply);
     }
     const auto stored = co_await ruvia::redis(c).get(bindingKey);
     const auto binding = stored ? TerminalBrowserRecord::decode(*stored) : std::nullopt;
-    if (!binding || binding->userId != user || binding->connectionId != connection || binding->nodeId != node) {
+    if (!binding || binding->userId != user || binding->connectionId != connection || binding->nodeId != node || binding->nodeSession != op.nodeSession) {
         service::common::fail(17022, "终端不属于当前连接或已结束", 409);
     }
     const auto state = session_state::parse(binding->nodeSession);
@@ -497,11 +492,7 @@ ruvia::task<void> TerminalProcessor::saveTerminalClose(ruvia::upgraded_context& 
 }
 
 common::EdgeTerminalPort terminalPort() {
-    return common::EdgeTerminalPort{
-        .executeTerminalOperation = [](ruvia::upgraded_context& c, std::string_view op, const message::terminal::Request& req) {
-            return TerminalProcessor::executeBrowserOperation(c, op, req, c.stop_token());
-        },
-    };
+    return common::EdgeTerminalPort{ .executeTerminalOperation = &TerminalProcessor::executeBrowserOperation };
 }
 
 } // namespace service::edge::terminal_state

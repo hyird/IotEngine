@@ -127,7 +127,16 @@ ruvia::task<void> MqttService::save(service::middleware::RequestContext& c, std:
         }
     };
     const std::string_view oldKey = current ? std::string_view(current->get<"access_key_id">()) : std::string_view{};
-    co_await writeTarget(c, { .keyId = keyId, .previousKeyId = oldKey }, apply);
+    TargetChange change{ .keyId = keyId, .previousKeyId = oldKey, .targetId = id.value_or(""), .status = payload.get<"status">().view(), .events = &events };
+    if (id) {
+        change.transportChanged = Target::column<"url">() != payload.get<"brokerUrl">().view() ||
+            Target::column<"timeout_seconds">().to_expr() != payload.get<"timeoutSeconds">() ||
+            sql::emptyText("username") != username;
+        if (passwordProvided) {
+            change.transportChanged.or_where(password.empty() ? Target::column<"password">().is_not_null() : sql::boolean(true).is_true());
+        }
+    }
+    co_await writeTarget(c, std::move(change), apply);
 }
 
 ruvia::task<void> MqttService::remove(service::middleware::RequestContext& c, std::string_view id) {

@@ -16,6 +16,7 @@
 #include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
+#include "service/infra/database/commit.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/vpn/control.internal.h"
 #include "service/modules/vpn/network/network.internal.h"
@@ -46,7 +47,7 @@ ruvia::task<std::string> ensureDefaultNetwork(service::middleware::RequestContex
     const auto hubListenPort = c.env().get<std::uint16_t>("VPN_HUB_LISTEN_PORT").value_or(51820);
     bool created = false;
     bool updated = false;
-    auto id = co_await db(c).in_transaction([&c, &hubPublicKey, &hubEndpoint, hubListenPort, &created, &updated](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+    const auto provision = [&c, &hubPublicKey, &hubEndpoint, hubListenPort, &created, &updated](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnDefaultNetwork);
         auto existingQueryBuilder = transaction.repository<Network>().query_builder();
         existingQueryBuilder
@@ -91,15 +92,16 @@ ruvia::task<std::string> ensureDefaultNetwork(service::middleware::RequestContex
             (void)co_await updateBuilder.execute();
         }
         co_return networkId;
+    };
+    co_return co_await infra::database::commitAndNotify(infra::database::onLock(c, message::lock::kVpnDefaultNetwork), provision, [&](const std::string& id) {
+        if (created && !c.userId.empty()) {
+            common::changed(c, message::live::topic::kAuth);
+        }
+        if (created || updated) {
+            common::changed(c, message::vpn::kHubReleaseTopic);
+            common::changed(c, message::live::topic::kVpn, id);
+        }
     });
-    if (created && !c.userId.empty()) {
-        common::changed(c, message::live::topic::kAuth);
-    }
-    if (created || updated) {
-        common::changed(c, message::vpn::kHubReleaseTopic);
-        common::changed(c, message::live::topic::kVpn, id);
-    }
-    co_return id;
 }
 
 // An enrollment may be the first request after a crash or an overdue timer.
@@ -114,10 +116,11 @@ ruvia::task<void> reclaimBeforeAllocation(service::middleware::RequestContext& c
     const auto idle = Peer::column<"updated_at">().to_expr() <= cutoff(service::message::vpn::kDesktopSessionLeaseMs);
     const auto staleClient = (Peer::column<"peer_type">() == "windows") && Peer::column<"client_managed">().is_true() &&
         (Peer::column<"status">() != "revoked") && (Peer::column<"last_handshake_at">().is_null() || Peer::column<"last_handshake_at">().to_expr() <= cutoff(service::message::vpn::kDesktopHandshakeGraceMs));
-    const auto staleEdge = (Peer::column<"peer_type">() == "edge") && (Peer::column<"status">() == "revoked") && Peer::column<"revoked_at">().is_null();
+    const auto staleEdge = (Peer::column<"peer_type">() == "edge") && (Peer::column<"status">() == "revoked") && Peer::column<"revoked_at">().is_null() &&
+        Peer::column<"release_id">().is_null() && (Peer::column<"updated_at">().to_expr() <= cutoff(message::vpn::kEdgeReservationMs));
     auto candidates = db(c).repository<Peer>().query_builder();
     candidates.where(Peer::column<"network_id">() == networkId)
-        .and_where(Peer::column<"release_id">().is_not_null() || (idle && (staleClient || staleEdge)));
+        .and_where(Peer::column<"release_id">().is_not_null() || (idle && staleClient) || staleEdge);
     if (co_await candidates.get_exists()) {
         co_await reconcileHub(c);
     }

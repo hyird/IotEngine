@@ -59,7 +59,7 @@ class CommandSubmitter final {
     // 同步的转换与编译必须使用同一份事务内模型；HTTP 重放则在查到旧 ID 时跳过加载。
     ruvia::task<configuration::DeviceModel> lockTarget(ruvia::db_transaction& transaction, std::string_view deviceId) const;
     ruvia::task<Accepted> submitInTransaction(ruvia::db_transaction& transaction, const CommandSubmission& submission, const PrefetchedTarget& prefetched, const configuration::DeviceModel* locked = nullptr) const;
-    void announce(std::string_view ids) const;
+    void announce(std::string_view ids, std::string_view deviceId) const;
     void uncertain(std::string ids, std::string idempotencyLock) const;
     ruvia::task<Accepted> submit(const CommandSubmission& submission);
 

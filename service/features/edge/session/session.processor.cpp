@@ -1,6 +1,7 @@
 #include "service/features/edge/session/session.processor.h"
 
 #include <exception>
+#include <iterator>
 #include <stdexcept>
 #include <utility>
 
@@ -39,6 +40,44 @@ void SessionDirectory::notify(SessionDispatcher& origin, std::string_view nodeId
         origin.deliver(nodeId, { epoch, QueueSet{}.set(queueIndex(queue)), false });
     } else {
         target.post(nodeId, epoch).queues.set(queueIndex(queue));
+    }
+}
+
+SessionDirectory::Opening::Opening(SessionDirectory& directory, const std::string& imei, ruvia::worker_ref worker) : directory_(directory) {
+    std::lock_guard lock(directory_.mutex_);
+    auto& openings = directory_.openings_;
+    if (openings.contains(imei)) {
+        wake_ = std::make_shared<infra::WakeLatch>(worker);
+    }
+    entry_ = openings.emplace(imei, Waiter{ std::move(worker), wake_ });
+}
+
+ruvia::task<bool> SessionDirectory::Opening::ready(ruvia::stop_token stop) {
+    if (!wake_) {
+        co_return !stop.stop_requested();
+    }
+    co_return co_await wake_->wait({ .stop_token_ = stop }) == ruvia::wait_status::value;
+}
+
+SessionDirectory::Opening::~Opening() {
+    Waiter next;
+    {
+        std::lock_guard lock(directory_.mutex_);
+        auto& openings = directory_.openings_;
+        if (openings.find(entry_->first) == entry_) {
+            const auto successor = std::next(entry_);
+            if (successor != openings.end() && successor->first == entry_->first) {
+                next = successor->second;
+            }
+        }
+        openings.erase(entry_);
+    }
+    if (next.worker.valid()) {
+        (void)next.worker.defer_completion([weak = std::move(next.wake)] {
+            if (const auto wake = weak.lock()) {
+                wake->notify();
+            }
+        });
     }
 }
 

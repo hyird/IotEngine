@@ -24,23 +24,32 @@ class DebugPacketProcessor {
             throw std::invalid_argument("invalid acquisition completion");
         }
         static constexpr std::string_view kScript = R"lua(
-if redis.call('EXISTS',KEYS[1])==0 then return 0 end
-local previous=redis.call('HGET',KEYS[1],'state')
-if previous and previous~='running' then return 0 end
+local round=KEYS[1]
+local previous=redis.call('HGET',round,'state')
+if previous~='running' then return 0 end
+-- A round can outlive its entry in one of the two bounded indexes.
+local ids={}
+for _,kind in ipairs({'link','device'}) do
+    local index=redis.call('HGET',round,kind..'_index')
+    if index and redis.call('ZSCORE',index,ARGV[2]) then
+        ids[#ids+1]=redis.call('HGET',round,kind..'_id')
+    end
+end
 local clock=redis.call('TIME')
 local now=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
-redis.call('HSET',KEYS[1],'state',ARGV[1],'finished_at_ms',now)
+redis.call('HSET',round,'state',ARGV[1],'finished_at_ms',now)
+if #ids>0 then redis.call('PUBLISH',KEYS[2],table.concat(ids,',')) end
 return 1
 )lua";
         std::string key(message::packet_log::kAcquisitionPrefix);
         key.append(acquisitionId);
-        const std::string_view keys[]{ key }, args[]{ state };
+        const auto channel = message::live::channel(scope, message::live::topic::kPacketDebug);
+        const std::string_view keys[]{ key, channel }, args[]{ state, acquisitionId };
         static const ruvia::redis_script script{ kScript };
         const auto result = co_await redis.eval_script(script, keys, args);
         if (result.is_error()) {
             infra::redis::throwReplyError("finish debug acquisition", result);
         }
-        co_await service::live::publish(redis, scope, service::message::live::topic::kPacketDebug);
     }
 
     template <typename Redis>
@@ -289,8 +298,11 @@ return changed and 1 or 0
                 infra::redis::throwReplyError("append debug packet", result);
             }
         }
-        std::vector<std::string> changedIds{ std::string(linkId) };
-        if (!deviceId.empty()) {
+        std::vector<std::string> changedIds;
+        if (captureLink) {
+            changedIds.emplace_back(linkId);
+        }
+        if (captureDevice && !deviceId.empty()) {
             changedIds.emplace_back(deviceId);
         }
         co_await service::live::publish(redis, scope, service::message::live::topic::kPacketDebug, changedIds);

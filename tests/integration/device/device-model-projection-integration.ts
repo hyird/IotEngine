@@ -1538,6 +1538,14 @@ try {
     const next = report(28);
     await receiveRealtime(() => livePoint()?.value === '28');
     assert.equal(realtime.get(preservedDevice)?.runtimeState, 'online');
+    // 创建无引用方案不会产生该设备的重读，不能取消已有订阅的在线截止。
+    const unused = `${tag}-unused`;
+    await http('POST', '/v1/protocols', {
+        protocol: 'Modbus',
+        name: unused,
+        config: configuration('Modbus', false).valid,
+    });
+    modelIds.push((await db`SELECT id FROM protocol_config WHERE name=${unused}`)[0].id);
     await receiveRealtime(() => realtime.get(preservedDevice)?.runtimeState === 'offline');
     assert.equal(livePoint().value, '28');
     await stream.close();

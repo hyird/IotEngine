@@ -7,11 +7,15 @@
 #include <utility>
 
 #include <ruvia/asio_bridge.h>
-#include <ruvia/task_group.h>
 
 #include "service/infra/logging/log.h"
 
 namespace service::collector {
+namespace {
+
+constexpr std::size_t kDispatchWindow = 16;
+
+} // namespace
 
 CollectorWorker::CollectorWorker(ruvia::event_loop_ref loop, common::UuidV7State& uuidState, ruvia::redis_executor redis, const common::WorkerIdentity& identity, Directory& directory, Commands& commands, SnapshotStore& snapshots, telemetry::Buffer& buffer)
     : identity_(identity), directory_(directory), commands_(commands), snapshots_(snapshots), worker_(loop.worker()), wake_(std::make_shared<infra::WakeLatch>(worker_)), scheduler_(loop),
@@ -36,33 +40,58 @@ void CollectorWorker::initialize() {
         tcp_.close(id, "device_re_registered");
     });
     commands_.bind(identity_.index, worker_, wake_);
-    sessions_.initialize(snapshots_.subscribe(identity_.index, worker_, wake_));
+    sessions_.initialize(snapshots_.subscribe(identity_.index, worker_, wake_, [this](const auto& next) {
+        applySnapshot(next);
+    }));
+}
+
+void CollectorWorker::applySnapshot(const std::shared_ptr<const RuntimeSnapshot>& next) {
+    const auto plan = sessions_.reconcile(next);
+    for (const auto& id : plan.affectedLinks) {
+        if (!next->findLink(id)) {
+            directory_.eraseLink(identity_.index, id);
+        }
+    }
+}
+
+ruvia::task<void> CollectorWorker::dispatch(message::ProtocolTask task, bool high) {
+    try {
+        co_await sessions_.dispatch(std::move(task), high);
+    } catch (const std::exception& error) {
+        LOG_ERROR << "[Collector] command_dispatch_failed: " << error.what();
+        dispatchFailure_ = std::current_exception();
+    } catch (...) {
+        LOG_ERROR << "[Collector] command_dispatch_failed: unknown error";
+        dispatchFailure_ = std::current_exception();
+    }
+    if (active_[high]-- == kDispatchWindow || dispatchFailure_) {
+        wake_->notify();
+    }
 }
 
 ruvia::task<void> CollectorWorker::run(ruvia::stop_token stop) {
     while (!stop.stop_requested()) {
+        if (dispatchFailure_) {
+            std::rethrow_exception(dispatchFailure_);
+        }
         const auto next = snapshots_.current();
         if (next != sessions_.snapshot()) {
-            const auto plan = sessions_.reconcile(next);
-            for (const auto& id : plan.affectedLinks) {
-                if (!next->findLink(id)) {
-                    directory_.eraseLink(identity_.index, id);
-                }
-            }
-            co_await sessions_.refresh(plan);
+            applySnapshot(next);
         }
         bool handled = false;
+        // 每个优先级独立限流。连接内仍在原 ingress 串行；只要有名额就继续取，
+        // 不等待同批慢连接。任务占用的字节直到命令回执结算才由 inbox 释放。
         for (const bool high : { true, false }) {
-            auto tasks = commands_.take(identity_.index, high, 16);
-            if (tasks.empty()) {
+            const auto free = kDispatchWindow - active_[high];
+            if (!free) {
                 continue;
             }
-            handled = true;
-            ruvia::task_group batch(worker_);
+            auto tasks = commands_.take(identity_.index, high, free);
             for (auto& task : tasks) {
-                batch.spawn(sessions_.dispatch(std::move(task), high));
+                handled = true;
+                ++active_[high];
+                dispatches_.spawn(dispatch(std::move(task), high));
             }
-            co_await batch.join();
         }
         if (!handled && co_await wake_->wait({ .stop_token_ = stop }) != ruvia::wait_status::value) {
             break;
@@ -77,6 +106,8 @@ ruvia::task<void> CollectorWorker::shutdown() {
     wake_->close();
     tcp_.stop();
     sessions_.stop();
+    // 命令可能仍排在等待遥测接管的 ingress 之后，先撤销 commitWaits 再排空。
+    co_await dispatches_.join();
     try {
         co_await sessions_.join();
     } catch (const std::exception& error) {

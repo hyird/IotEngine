@@ -66,8 +66,10 @@ ruvia::task<std::optional<entities::NodeResultRecord>> EdgeOperationService::req
     common::EdgeControlWindow window(session, startedAtMs, deadline, c.stop_token());
     service::infra::WakeLatch wake(c.worker());
     service::infra::WakeLatch confirmWake(c.worker());
+    const auto sessionKey = message::edge::sessionKey(nodeId);
+    // 只监听本次请求和本节点的接管/离线；普通续约与其他节点的变化不唤醒等待者。
     const auto watcher = hub->watch(
-        std::vector<std::string>{ key },
+        std::vector<std::string>{ key, sessionKey },
         [&wake](std::string_view, std::string_view) {
             wake.notify();
         },
@@ -76,6 +78,17 @@ ruvia::task<std::optional<entities::NodeResultRecord>> EdgeOperationService::req
             wake.notify();
         }
     );
+    // 结果就绪和接管通知可以乱序；初读、重连补读和最后一次补读都在同一租约下取值。
+    const auto readResult = [&]() -> ruvia::task<std::optional<entities::NodeResultRecord>> {
+        auto values = co_await redis(c).mget(sessionKey, key);
+        if (!values[0] || *values[0] != session) {
+            common::fail(17019, "节点连接已变更", 409);
+        }
+        if (!values[1]) {
+            co_return std::nullopt;
+        }
+        co_return entities::NodeResultRecord{ std::move(*values[1]) };
+    };
     bool requested = false;
     std::optional<entities::NodeResultRecord> result;
     while (!c.stop_token().stop_requested() && !deadline.expired()) {
@@ -95,8 +108,8 @@ ruvia::task<std::optional<entities::NodeResultRecord>> EdgeOperationService::req
         while (!c.stop_token().stop_requested() && !deadline.expired() && watcher->confirmed()) {
             bool transientError = false;
             try {
-                if (auto payload = co_await redis(c).get(key)) {
-                    result.emplace(entities::NodeResultRecord{ std::move(*payload) });
+                result = co_await readResult();
+                if (result) {
                     break;
                 }
             } catch (const ruvia::redis_error& error) {
@@ -122,9 +135,7 @@ ruvia::task<std::optional<entities::NodeResultRecord>> EdgeOperationService::req
     }
     if (!c.stop_token().stop_requested()) {
         if (!result) {
-            if (auto payload = co_await redis(c).get(key)) {
-                result.emplace(entities::NodeResultRecord{ std::move(*payload) });
-            }
+            result = co_await readResult();
         }
         (void)co_await redis(c).del(key);
     }

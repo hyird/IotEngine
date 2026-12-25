@@ -94,6 +94,8 @@ struct DeviceRules final {
     std::vector<std::string> keys;
     bool previous{};
     bool offline{};
+
+    [[nodiscard]] bool retains(const DeviceRules& prior, const Rule& rule) const;
 };
 
 using RuleIndex = std::map<std::string, DeviceRules, std::less<>>;
@@ -108,6 +110,9 @@ RUVIA_MODEL(TransitionRow, RUVIA_REQUIRED_FIELD(id, ruvia::uuid), RUVIA_REQUIRED
 
 } // namespace persistence
 
+// 仅隔离已明确回滚的纯截止；原始上报仍与全部告警一起提交。
+using DeferredRules = std::map<std::string, std::int64_t, std::less<>>;
+
 // 一个事务内的告警触发与恢复，连同对外事件一并写入。
 class AlertBatch final {
   public:
@@ -116,6 +121,9 @@ class AlertBatch final {
     void add(Transition transition, const Rule& rule, std::string_view deviceId, std::string_view deviceCode, const ruvia::json_value& detail, std::int64_t nowMs, std::int64_t occurredAtMs);
 
     [[nodiscard]] bool empty() const noexcept { return waves_.empty(); }
+
+    [[nodiscard]] std::int64_t defer(DeferredRules& rules, std::int64_t retryAt, std::int64_t splitAt) const;
+    ruvia::task<std::optional<std::string>> committedIds(ruvia::db_executor database) const;
 
     template <typename Database>
     void append(Database& database, ruvia::db_pipeline& pipeline) const {
@@ -168,7 +176,7 @@ class AlertEngine final {
     ruvia::task<void> prepare(ruvia::db_executor database, std::span<const std::string_view> deviceIds);
 
     // 无新点位时只处理离线规则。返回下一个尚未跨过的条件、静默或恢复边界。
-    [[nodiscard]] std::optional<std::int64_t> evaluate(const DeviceRules& rules, std::string_view deviceId, const PointValues& previous, const telemetry::DeviceState& state, std::int64_t occurredAtMs, std::span<const telemetry::FramePtr> frames, AlertBatch& batch);
+    [[nodiscard]] std::optional<std::int64_t> evaluate(const DeviceRules& rules, std::string_view deviceId, const PointValues& previous, const telemetry::DeviceState& state, std::int64_t occurredAtMs, std::int64_t now, std::span<const telemetry::FramePtr> frames, AlertBatch& batch, const DeferredRules* deferred);
 
   private:
     std::shared_ptr<const RuleIndex> rules_;

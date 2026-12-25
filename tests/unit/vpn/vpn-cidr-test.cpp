@@ -1,8 +1,11 @@
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #ifdef __linux__
 #include <net/if.h>
@@ -13,6 +16,7 @@
 #include "service/common/vpn/wireguard.h"
 #include "service/features/vpn/firewall/firewall.transport.h"
 #include "service/features/vpn/identity/identity.processor.h"
+#include "service/features/vpn/peers/peers.processor.h"
 #include "service/features/vpn/routes/routes.protocol.h"
 #include "service/features/vpn/wireguard/wireguard.transport.h"
 #include "service/modules/vpn/vpn.types.h"
@@ -28,9 +32,32 @@ void require(bool condition, std::string_view message) {
     std::exit(1);
 }
 
+void checkHubDeadlines() {
+    using namespace std::chrono_literals;
+    using Deadlines = service::vpn::HubDeadlines;
+    const Deadlines::Time start{};
+    Deadlines deadlines;
+    deadlines.addLease("still-live", start + 45s);
+    deadlines.addLease("renewed", start + 15s);
+    deadlines.reservationAt = start + 30s;
+    deadlines.reconcileAt = start + 50s;
+    require(deadlines.takeDueLeases(start + 14s).empty(), "no early lease probe");
+    auto due = deadlines.takeDueLeases(start + 15s);
+    require(due == std::vector<std::string>{ "renewed" }, "probe the due desktop, not the entire network");
+    deadlines.addLease(std::move(due.front()), start + 60s);
+    require(deadlines.next() == start + 30s, "a renewal cannot hide a staged Edge");
+    deadlines.reservationAt = Deadlines::Time::max();
+    require(deadlines.next() == start + 45s, "unrelated desktop expiry survives renewal");
+    require(deadlines.takeDueLeases(start + 45s) == std::vector<std::string>{ "still-live" }, "renewed desktop is not expired");
+    require(deadlines.next() == start + 50s, "idle deadline precedes the extended lease");
+    deadlines.reconcileAt = Deadlines::Time::max();
+    require(deadlines.next() == start + 60s, "extended lease has its own deadline");
+}
+
 } // namespace
 
 int main() {
+    checkHubDeadlines();
     namespace network = service::utils::network;
     require(network::parseIpv4("0.0.0.0") == 0U, "TCP wildcard address is valid IPv4");
     require(network::parseIpv4("192.0.2.255") == 0xc00002ffU && network::formatIpv4(0xc00002ffU) == "192.0.2.255", "IPv4 network byte order");

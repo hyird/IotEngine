@@ -28,7 +28,13 @@ let link = '',
     acknowledgements = 0,
     commands = 0;
 const commandMessageId = crypto.randomUUID();
-type Subscriber = { pending: Buffer; filters: Set<string>; receipts: Set<number> };
+let disconnectAfterPubcomp = false;
+type Subscriber = {
+    pending: Buffer;
+    filters: Set<string>;
+    receipts: Set<number>;
+    commandId?: number;
+};
 let subscriber: Bun.Socket<Subscriber> | undefined;
 let pendingResult:
     | {
@@ -142,7 +148,11 @@ const broker = Bun.listen<Subscriber>({
                             ].includes(filter)
                         );
                         socket.data.filters.add(filter);
-                        const qos = filter === 'factory/state' ? 2 : 1;
+                        const qos =
+                            filter === 'factory/state' ||
+                            (filter === 'factory/telemetry' && disconnectAfterPubcomp)
+                                ? 2
+                                : 1;
                         assert.equal(body[offset + 2 + size], qos);
                         granted.push(qos);
                         offset += 3 + size;
@@ -178,7 +188,16 @@ const broker = Bun.listen<Subscriber>({
                             control: { targetTemperature: 15, enabled: false },
                         });
                     ++commands;
-                    socket.write(Buffer.from([0x40, 2, body[2 + size], body[3 + size]]));
+                    assert.equal(header, disconnectAfterPubcomp ? 0x34 : 0x32);
+                    const id = body.subarray(2 + size, 4 + size);
+                    if (disconnectAfterPubcomp) {
+                        socket.data.commandId = id.readUInt16BE();
+                        socket.write(packet(0x50, id));
+                    } else socket.write(packet(0x40, id));
+                } else if (header === 0x62) {
+                    assert(disconnectAfterPubcomp);
+                    assert.equal(body.readUInt16BE(), socket.data.commandId);
+                    socket.end(packet(0x70, body));
                 } else throw Error(`unexpected MQTT packet ${header}`);
             });
         },
@@ -852,13 +871,15 @@ try {
         'device did not reconnect and acknowledge telemetry after report configuration changed'
     );
     assert.deepEqual(subscriber?.data.filters, new Set(['factory/telemetry']));
-    const command = await ok('POST', `/v1/devices/${devices[0]}/commands`, {
-        idempotency_key: crypto.randomUUID(),
-        elements: [
-            { elementId: point, value: '15' },
-            { elementId: enabledPoint, value: '0' },
-        ],
-    });
+    const sendControl = () =>
+        ok('POST', `/v1/devices/${devices[0]}/commands`, {
+            idempotency_key: crypto.randomUUID(),
+            elements: [
+                { elementId: point, value: '15' },
+                { elementId: enabledPoint, value: '0' },
+            ],
+        });
+    const command = await sendControl();
     assert.equal(command.command_ids.length, 1, 'one MQTT message must have one acknowledgement');
     await until(async () => commands === 1, 'MQTT command was not sent');
     await until(
@@ -867,6 +888,33 @@ try {
                 ?.status === 'SUCCEEDED',
         'MQTT command did not complete after PUBACK'
     );
+    const qos1Connection = subscriber;
+    disconnectAfterPubcomp = true;
+    await ok('PUT', `/v1/protocols/${model}`, {
+        config: { reports: [{ ...config.reports[0], qos: 2 }] },
+    });
+    await until(
+        async () =>
+            !!subscriber &&
+            subscriber !== qos1Connection &&
+            subscriber.data.receipts.has(7) &&
+            (await card()).connected === true,
+        'collector did not switch to the QoS 2 connection'
+    );
+    const confirmedConnection = subscriber;
+    const qos2 = await sendControl();
+    await until(
+        async () =>
+            (await db`SELECT status FROM command_operation WHERE id=${qos2.command_ids[0]}`)[0]
+                ?.status === 'SUCCEEDED',
+        'EOF during the PUBCOMP checkpoint lost a completed QoS 2 command'
+    );
+    await until(
+        () => !!subscriber && subscriber !== confirmedConnection && subscriber.data.receipts.has(7),
+        'collector did not resume delivery after PUBCOMP and EOF'
+    );
+    assert.equal(commands, 2, 'a completed control was replayed after EOF');
+    disconnectAfterPubcomp = false;
     const requestPoint = crypto.randomUUID();
     const responseConfig = {
         ...config,

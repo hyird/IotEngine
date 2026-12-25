@@ -77,12 +77,13 @@ function reading(id: string, input: TelemetrySample['values'][string]) {
 /** 建立一个已审批节点并保持会话，经真实 WebSocket 上报。节点自动应用每次下发的配置。 */
 export async function openTelemetrySource(
     db: Bun.SQL,
-    options: { baseUrl?: string } = {}
+    options: { baseUrl?: string; adminId?: string } = {}
 ): Promise<TelemetrySource> {
     const base = options.baseUrl ?? apiBase;
     const node = crypto.randomUUID();
     const identity = imei();
-    const token = await issueAccessToken(db);
+    const admin = options.adminId ?? ADMIN_USER_ID;
+    const token = await issueAccessToken(db, admin, { username: 'admin' });
     const devices = new Map<string, { protocol: number; link: string; original: string }>();
     const acknowledged = new Set<string>();
     const channel = crypto.randomUUID();
@@ -238,7 +239,7 @@ export async function openTelemetrySource(
                     port: 40000 + devices.size,
                 };
                 await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,edge_node_id,created_by)
-                    VALUES(${link},${link},${row.protocol},${endpoint}::jsonb,'enabled','edge',${node},${ADMIN_USER_ID})`;
+                    VALUES(${link},${link},${row.protocol},${endpoint}::jsonb,'enabled','edge',${node},${admin})`;
                 await db`UPDATE device SET link_id=${link},updated_at=now() WHERE id=${device}`;
                 devices.set(device, { protocol, link, original: row.link_id });
             }

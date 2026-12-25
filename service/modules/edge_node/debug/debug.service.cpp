@@ -1,12 +1,15 @@
 #include "service/modules/edge_node/debug/debug.service.h"
 
+#include <algorithm>
 #include <any>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -15,6 +18,8 @@
 #include <vector>
 
 #include <ruvia/operation_options.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
@@ -26,6 +31,7 @@
 #include "service/infra/worker/uuid_v7.h"
 #include "service/infra/worker/wake.h"
 #include "service/middleware/auth.h"
+#include "service/modules/edge_node/edge_node.error.h"
 
 namespace service::edge_node {
 
@@ -88,22 +94,27 @@ ruvia::task<debug::EventResult> DebugService::authenticateDebugConnection(debug:
 }
 
 DebugConnection::DebugConnection(ruvia::upgraded_context& context, ruvia::websocket& socket, const debug::EventRegistry<debug::EventContext>& registry)
-    : context_(context), socket_(socket), writes_(1, context.worker()), authWake_(context.worker()), tasks_(context.worker()), stop_({ context.stop_token(), tasks_.token() }),
+    : context_(context), socket_(socket), writes_(1, context.worker()), authWake_(context.worker()), nodeWake_(context.worker()), tasks_(context.worker()), stop_({ context.stop_token(), tasks_.token() }),
       registry_(registry),
       identity_{ service::infra::nextUuidV7(context.worker_state<service::common::UuidV7State>()) } {}
 
 ruvia::task<void> DebugConnection::run() {
-    // Authorization loss fails closed; watch the Worker's static auth channel.
+    // Confirm the static channels before any operation can bind a node lease.
     const auto hub = context_.worker_state<std::shared_ptr<service::common::LivePort>>();
     if (!hub) {
         throw std::runtime_error("edge debug authorization watcher requires the Worker live port");
     }
     const auto& scope = context_.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
     const auto revokeTopic = service::message::live::authRevokeChannel(scope);
+    const auto nodeTopic = service::message::live::channel(scope, service::message::live::topic::kEdge);
     service::infra::WakeLatch authConfirm(context_.worker());
     const auto authWatcher = hub->watch(
-        { service::message::live::channel(scope, service::message::live::topic::kAuth), revokeTopic },
-        [this, &revokeTopic](std::string_view channel, std::string_view payload) {
+        { service::message::live::channel(scope, service::message::live::topic::kAuth), revokeTopic, nodeTopic },
+        [this, &revokeTopic, &nodeTopic](std::string_view channel, std::string_view payload) {
+            if (channel == nodeTopic) {
+                nodeChanged(payload);
+                return;
+            }
             if (channel == revokeTopic) {
                 const auto event = service::message::live::decodeAuthRevoke(payload);
                 auto& principal = identity_.principal;
@@ -116,7 +127,10 @@ ruvia::task<void> DebugConnection::run() {
             }
             authWake_.notify();
         },
-        [this, &authConfirm](bool) {
+        [this, &authConfirm](bool ready) {
+            if (ready) {
+                nodeChanged({});
+            }
             authConfirm.notify();
             authWake_.notify();
         }
@@ -134,6 +148,7 @@ ruvia::task<void> DebugConnection::run() {
     bool malformed = false;
     try {
         tasks_.spawn(watchResourceAuthorization(authConfirm, *authWatcher));
+        tasks_.spawn(watchNodeSessions());
         while (!stop.stop_requested()) {
             auto frame = co_await socket_.read({ .stop_token_ = stop });
             if (!frame || stop.stop_requested()) {
@@ -259,6 +274,7 @@ ruvia::task<void> DebugConnection::execute(std::shared_ptr<debug::Operation> ope
     auto stop = operationStop.token();
     // Groups outlive every subscription, event context and wait using their
     // token; a subscription keeps the lifetime its first result returned.
+    std::shared_ptr<debug::ConnectionResource> subscriptionResource;
     std::optional<ruvia::stop_group> resourceStop;
     std::optional<ruvia::stop_group> resultStop;
     ruvia::stop_token resultLifetime;
@@ -288,7 +304,8 @@ ruvia::task<void> DebugConnection::execute(std::shared_ptr<debug::Operation> ope
             const auto id = body->get<"sessionId">().view();
             const auto found = resources_.find((terminal ? "terminal:" : "serial:") + std::string(id));
             if (found != resources_.end()) {
-                resourceStop.emplace(std::initializer_list<ruvia::stop_token>{ stop, found->second->lifetime.token() });
+                subscriptionResource = found->second;
+                resourceStop.emplace(std::initializer_list<ruvia::stop_token>{ stop, subscriptionResource->lifetime.token() });
                 stop = resourceStop->token();
             }
             topic = terminal ? service::message::terminal::terminalEventTopic(scope, node, id) : service::message::serial_debug::eventTopic(scope, node, id);
@@ -422,6 +439,13 @@ ruvia::task<void> DebugConnection::execute(std::shared_ptr<debug::Operation> ope
         code = 10004;
         message = "操作失败";
     }
+    // Losing the node ends just this subscription. Use the browser operation's
+    // token for the final error, not the resource token we just cancelled.
+    if (subscriptionResource && subscriptionResource->sessionLost) {
+        code = kNodeOfflineErrorCode;
+        message = "节点已断开或重新连接";
+        stop = operationStop.token();
+    }
     if (code && !stop.stop_requested() && !closing_) {
         try {
             co_await reject(request.id, code, message, stop);
@@ -433,6 +457,119 @@ ruvia::task<void> DebugConnection::execute(std::shared_ptr<debug::Operation> ope
     operation->completion.close();
 }
 
+void DebugConnection::nodeChanged(std::string_view ids) {
+    if (resources_.empty()) {
+        return;
+    }
+    const auto changed = ids.find(',') != ids.npos ? message::live::splitIds(ids) : std::vector<std::string_view>{};
+    bool affected = false;
+    for (const auto& [key, resource] : resources_) {
+        if (resource->nodeSession.empty() || resource->lifetime.stop_requested()) {
+            continue;
+        }
+        if (ids.empty() || ids == resource->node || std::ranges::find(changed, resource->node) != changed.end()) {
+            resource->checkSession = true;
+            affected = true;
+        }
+    }
+    if (affected) {
+        nodeWake_.notify();
+    }
+}
+
+ruvia::task<void> DebugConnection::watchNodeSessions() {
+    using namespace std::chrono_literals;
+    const auto stop = stop_.token();
+    auto delay = 25ms;
+    try {
+        while (co_await nodeWake_.wait({ .stop_token_ = stop }) == ruvia::wait_status::value && !stop.stop_requested()) {
+            // Snapshot only the affected resources before the read. An open on
+            // the next lease may already have completed when MGET resumes.
+            using Resource = std::pair<std::string, std::shared_ptr<debug::ConnectionResource>>;
+            std::map<std::string, std::vector<Resource>> pending;
+            for (const auto& [key, resource] : resources_) {
+                if (std::exchange(resource->checkSession, false)) {
+                    pending[message::edge::sessionKey(resource->node)].emplace_back(key, resource);
+                }
+            }
+            if (pending.empty()) {
+                continue;
+            }
+            std::vector<std::string_view> keys;
+            keys.reserve(pending.size());
+            for (const auto& [key, resources] : pending) {
+                keys.push_back(key);
+            }
+            try {
+                const auto current = co_await ruvia::redis(context_).with_options({ .stop_token_ = stop }).mget(std::span<const std::string_view>(keys));
+                std::size_t index = 0;
+                for (const auto& [key, resources] : pending) {
+                    const auto& lease = current[index++];
+                    for (const auto& [id, resource] : resources) {
+                        if (!resource->lifetime.stop_requested() && (!lease || *lease != resource->nodeSession)) {
+                            resource->sessionLost = true;
+                            resource->lifetime.request_stop();
+                        }
+                    }
+                }
+                for (const auto& [key, resources] : pending) {
+                    for (const auto& [id, resource] : resources) {
+                        if (!resource->sessionLost) {
+                            continue;
+                        }
+                        try {
+                            co_await closeResource(id, *resource);
+                        } catch (const common::HttpError& error) {
+                            if (error.status().value() != 409) {
+                                throw;
+                            }
+                            // A replaced binding is no longer ours to close.
+                            LOG_WARN << "retired edge debug resource " << id << " lost ownership: " << error.what();
+                            resources_.erase(id);
+                        }
+                    }
+                }
+                delay = 25ms;
+                continue;
+            } catch (const ruvia::redis_error& error) {
+                if (stop.stop_requested()) {
+                    break;
+                }
+                if (error.code() != ruvia::backend_error_code::io_error && error.code() != ruvia::backend_error_code::timeout) {
+                    throw;
+                }
+                LOG_WARN << "edge debug session check interrupted: " << error.what();
+                for (const auto& [key, resources] : pending) {
+                    for (const auto& [id, resource] : resources) {
+                        resource->checkSession = true;
+                    }
+                }
+            }
+            if (co_await ruvia::sleep_for(context_.worker(), delay, stop) != ruvia::sleep_status::elapsed) {
+                break;
+            }
+            delay = (std::min)(delay * 2, 500ms);
+            nodeWake_.notify();
+        }
+    } catch (const std::exception& error) {
+        if (!stop.stop_requested()) {
+            LOG_WARN << "edge debug session watcher failed: " << error.what();
+        }
+    }
+    if (!stop.stop_requested()) {
+        co_await close({ .code_ = ruvia::websocket_close_status::internal_error, .reason_ = "session watcher ended" });
+    }
+}
+
+ruvia::task<void> DebugConnection::closeResource(const std::string& key, debug::ConnectionResource& resource) {
+    const debug::Request request;
+    std::any state;
+    debug::EventContext event(context_, identity_, request, {}, resources_, state);
+    event.userId = resource.owner;
+    co_await resource.close(event);
+    resources_.erase(key);
+}
+
 ruvia::task<void> DebugConnection::closeResources(std::string_view retainedOwner) {
     std::vector<std::pair<std::string, std::shared_ptr<debug::ConnectionResource>>> closing;
     for (const auto& [id, resource] : resources_) {
@@ -442,13 +579,8 @@ ruvia::task<void> DebugConnection::closeResources(std::string_view retainedOwner
         }
     }
     for (const auto& [id, resource] : closing) {
-        const debug::Request request;
-        std::any state;
-        debug::EventContext event(context_, identity_, request, {}, resources_, state);
-        event.userId = resource->owner;
         try {
-            co_await resource->close(event);
-            resources_.erase(id);
+            co_await closeResource(id, *resource);
         } catch (const std::exception& error) {
             // Retain the stopped identity for a later cleanup attempt.
             // Collector leases also bound resources after process failure.

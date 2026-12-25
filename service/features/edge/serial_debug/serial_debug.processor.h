@@ -4,7 +4,6 @@
 #include <string_view>
 
 #include <ruvia/context.h>
-#include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 
 #include "service/common/edge/edge.message.h"
@@ -15,7 +14,7 @@ namespace service::edge::serial_debug {
 
 class SerialDebugProcessor final {
   public:
-    static ruvia::task<std::string> executeBrowserOperation(ruvia::upgraded_context& c, std::string_view operation, const service::message::serial_debug::Request& input, ruvia::stop_token stop = {});
+    static ruvia::task<std::string> executeBrowserOperation(ruvia::upgraded_context& c, common::EdgeDebugOperation operation, const service::message::serial_debug::Request& input);
     static ruvia::task<void> saveEvent(ruvia::upgraded_context& c, std::string_view nodeId, std::string_view nodeSession, const wire::SerialDebugEvent& event);
 };
 

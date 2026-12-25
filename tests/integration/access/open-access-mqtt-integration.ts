@@ -591,6 +591,62 @@ try {
             ).length > 0,
         'MQTT success was not persisted'
     );
+    // Wait until management authorization has finished, then block any attempted
+    // subscription reload. A rename or transport edit cannot stall acquisition.
+    for (const [id, path, body, value] of [
+        [webhook, `webhooks/${webhook}`, { name: `${name}_renamed` }, 26],
+        [webhook, `webhooks/${webhook}`, { timeoutSeconds: 8, name }, 27],
+        [
+            destination,
+            `mqtt-configs/${destination}`,
+            { ...config, password: undefined, name: `${name}_renamed` },
+            28,
+        ],
+        [
+            destination,
+            `mqtt-configs/${destination}`,
+            { ...config, password: undefined, timeoutSeconds: 3 },
+            24,
+        ],
+    ] as const) {
+        const gate = await db.reserve();
+        try {
+            await gate`BEGIN`;
+            await gate`SELECT id FROM open_delivery_target WHERE id=${id} FOR UPDATE`;
+            const change = request('PUT', `/v1/open-access/${path}`, body);
+            await until(
+                async () =>
+                    (
+                        await gate`SELECT 1 FROM pg_locks WHERE NOT granted
+                AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`
+                    ).length > 0,
+                'target edit did not reach the row lock',
+                4000
+            );
+            await db.begin(async (tx) => {
+                await tx`LOCK TABLE open_access_key_device IN ACCESS EXCLUSIVE MODE`;
+                await gate`COMMIT`;
+                await change;
+                await report(writePoint, value);
+                const readers = await tx`SELECT 1 FROM pg_stat_activity
+                    WHERE datname=current_database() AND pg_backend_pid()=ANY(pg_blocking_pids(pid))
+                    AND query LIKE '%data_until%' AND query LIKE '%image_until%'`;
+                assert.equal(
+                    readers.length,
+                    0,
+                    'transport edit invalidated the subscription snapshot'
+                );
+            });
+            await until(() => !!published(value), 'report stalled on a non-eligibility edit');
+            const message = published(value);
+            assert(message);
+            await waitForPublication(message.body.deliveryId);
+        } finally {
+            await gate`ROLLBACK`;
+            gate.release();
+        }
+    }
+
     // Hold the new binding's subscription read. The already subscribed device
     // must continue to commit while the newly bound peer waits for its first ACK.
     let firstReport: Promise<void> | undefined;
@@ -606,7 +662,8 @@ try {
             WHERE a.datname=current_database() AND a.usename=current_user
               AND l.relation='open_delivery_target'::regclass AND NOT l.granted
               AND ${holder.pid}::int=ANY(pg_blocking_pids(a.pid))
-              AND upper(ltrim(a.query)) LIKE 'SELECT DISTINCT%'`;
+              AND upper(ltrim(a.query)) LIKE 'SELECT%'
+              AND a.query LIKE '%data_until%' AND a.query LIKE '%image_until%'`;
         await until(
             async () => (await blockedReader()).length === 1,
             'the changed subscription did not reach its read barrier'
@@ -869,6 +926,62 @@ try {
         !(await request('GET', '/v1/open-access/mqtt-configs')).some(
             (row: { id: string }) => row.id === destination
         )
+    );
+    const grants: string[] = [];
+    try {
+        const grant = async (label: string, event: string) => {
+            const { id } = await request('POST', '/v1/open-access/keys', {
+                name: `${name}_${label}`,
+                scopes: ['device:realtime'],
+                deviceIds: [device],
+            });
+            grants.push(id);
+            await request('POST', '/v1/open-access/webhooks', {
+                accessKeyId: id,
+                name: `${name}_${label}`,
+                url: `http://127.0.0.1:${receiver.port}/events`,
+                eventTypes: [event],
+            });
+            return id;
+        };
+        const count = async () =>
+            (
+                await db`SELECT count(*)::int AS n FROM outbox_event
+            WHERE aggregate_type='telemetry' AND aggregate_id=${device}`
+            )[0].n;
+        const initialCount = await count();
+        await grant('image', 'device.image.reported');
+        await report(writePoint, 40);
+        assert.equal(await count(), initialCount, 'an image-only target generated a data event');
+        const first = await grant('early', 'device.data.reported');
+        const second = await grant('late', 'device.data.reported');
+        const start = Date.now();
+        for (const [id, ms] of [
+            [first, 1500],
+            [second, 4000],
+        ] as const) {
+            await request('PUT', `/v1/open-access/keys/${id}`, {
+                expiresAt: new Date(start + ms).toISOString(),
+            });
+        }
+        await Bun.sleep(Math.max(0, start + 1700 - Date.now()));
+        await report(writePoint, 41);
+        assert.equal(await count(), initialCount + 1, 'the earlier expiry masked the later grant');
+        await until(
+            () =>
+                webhookBodies.some((body) =>
+                    body.data.points?.some((p) => p.id === writePoint && p.value === 41)
+                ),
+            'the remaining data target missed its report'
+        );
+        await Bun.sleep(Math.max(0, start + 4200 - Date.now()));
+        await report(writePoint, 42);
+        assert.equal(await count(), initialCount + 1, 'an expired data grant generated an event');
+    } finally {
+        for (const id of grants) await request('DELETE', `/v1/open-access/keys/${id}`);
+    }
+    console.log(
+        'PASS independent image/data grants, latest expiry and transport-only target changes'
     );
     console.log(
         'PASS open MQTT: real Broker, telemetry/alert/command schema, auth rejection, retry, secret retention, scope revocation, CRUD and logs'

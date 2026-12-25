@@ -13,14 +13,16 @@ export interface SnapshotSubscription {
 
 export async function openSnapshotSubscription(
     path: string,
-    bearer: string,
+    credential: string | { accessKey: string },
     options?: { includeUser?: boolean; baseUrl?: string }
 ): Promise<SnapshotSubscription> {
     const controller = new AbortController();
     const response = await fetch((options?.baseUrl ?? apiBase) + path, {
         headers: {
             Accept: 'text/event-stream',
-            Authorization: `Bearer ${bearer}`,
+            ...(typeof credential === 'string'
+                ? { Authorization: `Bearer ${credential}` }
+                : { 'X-Access-Key': credential.accessKey }),
             ...(options?.includeUser ? { 'X-SSE-User': '1' } : {}),
         },
         signal: controller.signal,

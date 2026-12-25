@@ -3,7 +3,6 @@
 #include <cstdint>
 #include <map>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -56,8 +55,14 @@ struct DeviceCatalog final {
 
 using Catalog = std::map<std::string, DeviceCatalog, std::less<>>;
 
-// 有启用的上报投递目标的设备，用于跳过无订阅设备；授权和目标凭据总是在投递时读库。
-using BoundDevices = std::set<std::string, std::less<>>;
+// 同类订阅中最晚的授权截止；0 表示没有订阅，永久授权使用最大毫秒值。
+// 这里只决定是否生成事件，发送时仍逐目标复核权限。
+struct ReportEligibility final {
+    std::int64_t dataUntil{};
+    std::int64_t imageUntil{};
+};
+
+using BoundDevices = std::map<std::string, ReportEligibility, std::less<>>;
 
 } // namespace service::access::delivery
 

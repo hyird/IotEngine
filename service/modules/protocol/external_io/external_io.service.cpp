@@ -5,12 +5,15 @@
 #include <functional>
 #include <set>
 #include <utility>
+#include <vector>
 
 #include <ruvia/db_executor.h>
+#include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/decimal_text.h>
 
+#include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
 #include "service/modules/device/device.tables.entity.h"
@@ -134,7 +137,9 @@ ruvia::task<void> ProtocolExternalIoService::validateNodes(ruvia::db_transaction
     using Node = service::edge_node::entities::EdgeNodeEntity;
     auto query = transaction.repository<Node>().query_builder();
     query.select({ Node::column<"model">().select(), Node::column<"capability">().select() })
-        .where(Node::column<"id">().in(nodeIds));
+        .where(Node::column<"id">().in(nodeIds))
+        .order_by(Node::column<"id">().asc())
+        .lock({ .mode_ = ruvia::db_row_lock::share });
     const auto fetchedNodes = co_await query.get_many();
     if (fetchedNodes.size() != nodeIds.size()) {
         service::common::fail(16009, "关联边缘节点不存在", 409);
@@ -160,27 +165,39 @@ ruvia::task<void> ProtocolExternalIoService::requireExternalIoOutputs(
     if (!model.get<"points">()) {
         co_return;
     }
-    using Task = service::edge_node::entities::EdgeTaskEntity;
-    const auto pending = co_await transaction.repository<Task>().find({ .where_ = Task::column<"node_id">() == nodeId && Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() != std::string_view("succeeded") && Task::column<"status">() != std::string_view("failed") });
-    for (const auto& task : pending) {
-        const auto request = std::move(ruvia::parse_json<service::message::edge::IoTaskRequest>(task.get<"request">())).value();
-        for (const auto& point : *model.get<"points">()) {
-            if (point.get<"channel">().view() == request.get<"channel">().view()) {
-                service::common::fail(16009, "该 IO 通道存在未完成的节点控制，请等待结果", 409);
-            }
+    std::vector<std::string_view> outputs;
+    for (const auto& point : *model.get<"points">()) {
+        if (point.get<"kind">().view() == "DO") {
+            outputs.push_back(point.get<"channel">().view());
         }
     }
-    for (const auto& point : *model.get<"points">()) {
-        if (point.get<"kind">().view() != "DO") {
-            continue;
-        }
-        ruvia::db_find_options occupied;
-        occupied.where_ = Binding::column<"node_id">() == nodeId && Binding::column<"channel">() == point.get<"channel">().view() && Binding::column<"device_id">() != deviceId;
-        ruvia::db_find_options shared;
-        shared.where_ = Source::column<"node_id">() == nodeId && Source::column<"protocol_config_id">() == schemeId && Source::column<"device_id">() != deviceId;
-        if (co_await transaction.repository<Binding>().exists(occupied) || co_await transaction.repository<Source>().exists(shared)) {
-            service::common::fail(16009, "方案中的输出通道已被同节点的其他设备使用", 409);
-        }
+    if (outputs.empty()) {
+        co_return;
+    }
+    // 同 refresh_external_io_bindings：调用方先按节点排序，节点内按通道字节序取锁。
+    std::ranges::sort(outputs);
+    for (const auto channel : outputs) {
+        ruvia::db_query lock;
+        lock.select(ruvia::db_expr::call("iot_lock_io_output", { common::database::uuid(nodeId), common::database::text(channel) }));
+        (void)co_await transaction.query(lock);
+    }
+    using Task = service::edge_node::entities::EdgeTaskEntity;
+    ruvia::db_predicate controls;
+    for (const auto channel : outputs) {
+        controls.or_where(ruvia::pg_column<Task, "request">().json_text_equals("channel", channel));
+    }
+    ruvia::db_find_options pending;
+    pending.where_ = Task::column<"node_id">() == nodeId && Task::column<"task_type">() == service::message::edge::kIoTaskType &&
+        Task::column<"status">() != std::string_view("succeeded") && Task::column<"status">() != std::string_view("failed") && controls;
+    if (co_await transaction.repository<Task>().exists(pending)) {
+        service::common::fail(16009, "该 IO 通道存在未完成的节点控制，请等待结果", 409);
+    }
+    ruvia::db_find_options occupied;
+    occupied.where_ = Binding::column<"node_id">() == nodeId && Binding::column<"channel">().in(outputs) && Binding::column<"device_id">() != deviceId;
+    ruvia::db_find_options shared;
+    shared.where_ = Source::column<"node_id">() == nodeId && Source::column<"protocol_config_id">() == schemeId && Source::column<"device_id">() != deviceId;
+    if (co_await transaction.repository<Binding>().exists(occupied) || co_await transaction.repository<Source>().exists(shared)) {
+        service::common::fail(16009, "方案中的输出通道已被同节点的其他设备使用", 409);
     }
 }
 

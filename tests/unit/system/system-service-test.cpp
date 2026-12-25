@@ -673,6 +673,34 @@ void requireAuthSessionCacheAndLiveHub() {
     }
     require(subA->consumeOverflow() && subA->drain().empty(), "overflow beyond kMaxQueueDepth must collapse queue to overflow");
 
+    {
+        const auto scopedHub = std::make_shared<service::live::LiveHub>();
+        std::string active = "dev-1";
+        int notifications = 0;
+        const auto scoped = scopedHub->subscribe({ "topic:packet-debug", "topic:command" }, userA, sessionA1, [&] {
+            ++notifications;
+        },
+                                                 [&active](std::size_t index, std::string_view id) {
+                                                     return index == 0 && (id.empty() || id == active);
+                                                 });
+        scopedHub->dispatch("topic:packet-debug", active);
+        active = "dev-2";
+        for (std::size_t i = 0; i <= service::live::LiveHub::kMaxQueueDepth; ++i) {
+            scopedHub->dispatch("topic:packet-debug", "dev-1");
+            scopedHub->dispatch("topic:command", "disabled");
+        }
+        scopedHub->dispatch("topic:packet-debug", active);
+        scopedHub->dispatch("topic:packet-debug", {});
+        const auto messages = scoped->drain();
+        require(!scoped->consumeOverflow() && notifications == 3 && messages.size() == 3 && messages[0].second == "dev-1" && messages[1].second == "dev-2" && messages[2].second.empty(), "unrelated traffic evicted the current debug scope");
+        scopedHub->onSubscriptionLost();
+        scopedHub->onSubscriptionReady(true);
+        require(scoped->consumeOverflow(), "a scoped subscription skipped recovery");
+        scopedHub->dispatch("topic:packet-debug", "dev-1");
+        scopedHub->dispatch("topic:packet-debug", active);
+        const auto resumed = scoped->drain();
+        require(resumed.size() == 1 && resumed[0].second == active, "recovery lost the latest debug scope");
+    }
     const auto beforeScope = wakes;
     hub->dispatch("live:session:" + sessionA1, "scope");
     require(wakes == beforeScope && subA->drain().empty() && subB->drain().empty(), "a Pub/Sub message must not impersonate a directed scope update");

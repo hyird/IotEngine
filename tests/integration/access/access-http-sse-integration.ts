@@ -612,6 +612,12 @@ try {
             const initial = await frames.next();
             assert.equal(initial.event, 'snapshot');
             assert.equal(initial.id, '1');
+            // Neither a profile edit nor a management authorization refresh
+            // belongs to this key's revision sequence.
+            await request('PUT', `/v1/users/${user}`, { nickname: `${tag}_edited` });
+            await request('PUT', `/v1/roles/${role.id}`, {
+                permissions: ['iot:open-access:query'],
+            });
             await source.report([{ device: peer, values: { [point]: 77 } }]);
             // Keep the subject's update out of the peer's SSE coalescing window.
             await Bun.sleep(400);

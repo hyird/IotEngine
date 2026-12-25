@@ -311,6 +311,7 @@ iot_engine_configure_target(iot-engine-schema)
 
 add_library(iot-engine-core STATIC
     service/assembly/component_lifecycle.cpp
+    service/infra/database/commit.cpp
     service/features/alert/alert.processor.cpp
     service/features/collector/collector.processor.cpp
     service/features/collector/collector.protocol.cpp
@@ -976,6 +977,9 @@ iot_engine_add_integration(firmware/upload-startup-recovery-integration FIXTURE 
 iot_engine_add_integration_fixture(single-process MANAGED GB28181 SETTINGS VPN_HUB_ENABLED=true DB_POOL_SIZE_PER_WORKER=3)
 iot_engine_add_integration(system/runtime-single-process-integration FIXTURE single-process)
 iot_engine_add_integration(system/settlement-recovery-integration FIXTURE single-process)
+
+iot_engine_add_integration_fixture(commit-outcome MANAGED SETTINGS DB_POOL_SIZE_PER_WORKER=3 OUTBOX_RETENTION_DAYS=1)
+iot_engine_add_integration(system/commit-outcome-integration FIXTURE commit-outcome ENVIRONMENT IOT_TEST_DB_PROXY=1)
 
 iot_engine_add_integration_fixture(storage-policy MANAGED)
 iot_engine_add_integration(storage/storage-policy-integration FIXTURE storage-policy)

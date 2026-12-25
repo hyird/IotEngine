@@ -281,6 +281,21 @@ auto Session::execute(ProtocolCommand command) -> std::vector<ProtocolAction> {
     return dispatchNext();
 }
 
+auto Session::cancelSend(std::string_view commandId) -> std::vector<ProtocolAction> {
+    if (discovery_ && discovery_->commandId == commandId) {
+        const auto token = discovery_->deadlineToken;
+        discovery_.reset();
+        return { { .kind = ProtocolActionKind::CancelDeadline, .connectionId = connectionId_, .deadlineToken = token } };
+    }
+    if (!inflight_ || inflight_->command.id != commandId) {
+        return {};
+    }
+    std::vector<ProtocolAction> actions{ { .kind = ProtocolActionKind::CancelDeadline, .connectionId = connectionId_, .deadlineToken = inflight_->deadlineToken } };
+    inflight_.reset();
+    appendNext(actions);
+    return actions;
+}
+
 auto Session::deadline(std::uint64_t token) -> std::vector<ProtocolAction> {
     if (discovery_ && token == discovery_->deadlineToken) {
         auto completed = std::move(*discovery_);
@@ -810,7 +825,8 @@ auto Session::startReadback() -> std::vector<ProtocolAction> {
                .deviceCode = inflight_->device->code,
                .commandId = inflight_->command.id,
                .bytes = inflight_->command.readbackPayload,
-               .acquisitionId = inflight_->command.kind == "poll" ? pollCycles_[inflight_->device].id(connectionId_ + inflight_->device->id) : inflight_->command.id },
+               .acquisitionId = inflight_->command.kind == "poll" ? pollCycles_[inflight_->device].id(connectionId_ + inflight_->device->id) : inflight_->command.id,
+               .commandStep = CommandStep::Continuation },
              { .kind = ProtocolActionKind::ScheduleDeadline,
                .connectionId = connectionId_,
                .commandId = inflight_->command.id,

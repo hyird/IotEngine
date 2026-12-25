@@ -42,7 +42,8 @@ class LiveHub final : public common::LivePort, public std::enable_shared_from_th
         std::vector<std::string> channels,
         std::string userId,
         std::string sessionId,
-        std::function<void()> wake
+        std::function<void()> wake,
+        Interest interested = {}
     ) override;
 
     void configureChannels(std::string authRevoke, const std::vector<std::string>& staticChannels = {});

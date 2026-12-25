@@ -24,7 +24,8 @@ class SnapshotStore final {
 
     void publish(RuntimeSnapshot snapshot);
     [[nodiscard]] std::shared_ptr<const RuntimeSnapshot> current() const;
-    [[nodiscard]] std::shared_ptr<const RuntimeSnapshot> subscribe(std::size_t index, ruvia::worker_ref worker, std::weak_ptr<infra::WakeLatch> wake);
+    using ApplySnapshot = std::function<void(const std::shared_ptr<const RuntimeSnapshot>&)>;
+    [[nodiscard]] std::shared_ptr<const RuntimeSnapshot> subscribe(std::size_t index, ruvia::worker_ref worker, std::weak_ptr<infra::WakeLatch> wake, ApplySnapshot apply);
     void unsubscribe(std::size_t index);
     [[nodiscard]] std::shared_ptr<const RealtimeDeviceDefinition> realtimeDevice(std::string_view id) const;
 
@@ -32,6 +33,7 @@ class SnapshotStore final {
     struct Reader {
         ruvia::worker_ref worker;
         std::weak_ptr<infra::WakeLatch> wake;
+        ApplySnapshot apply;
     };
 
     mutable std::mutex mutex_;

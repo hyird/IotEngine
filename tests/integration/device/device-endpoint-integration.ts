@@ -4,6 +4,7 @@ import {
     ADMIN_USER_ID,
     ensureAuthSession,
     signAccessToken,
+    until,
 } from '../../fixtures/integration/integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
@@ -11,7 +12,7 @@ const actor: string | null = ADMIN_USER_ID;
 const admin = ADMIN_USER_ID;
 const tag = `protocol_http_${crypto.randomUUID()}`;
 const token = (userId) => signAccessToken(userId);
-async function request(method: string, path: string, data?: unknown, code = 0, raw = false) {
+async function send(method: string, path: string, data?: unknown, raw = false) {
     const headers = new Headers({ 'Content-Type': 'application/json', Accept: 'application/json' });
     if (actor) headers.set('Authorization', `Bearer ${token(actor)}`);
     const response = await fetch(apiBase + path, {
@@ -21,14 +22,18 @@ async function request(method: string, path: string, data?: unknown, code = 0, r
         signal: AbortSignal.timeout(15000),
     });
     const reply = await response.json();
+    assert.equal(response.ok, reply.code === 0, `${method} ${path}: ${JSON.stringify(reply)}`);
+    return reply;
+}
+async function request(method: string, path: string, data?: unknown, code = 0, raw = false) {
+    const reply = await send(method, path, data, raw);
     assert.equal(reply.code, code, `${method} ${path}: ${JSON.stringify(reply)}`);
-    assert.equal(response.ok, code === 0);
     return reply.data;
 }
 
 const node = crypto.randomUUID(),
     model = crypto.randomUUID();
-await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status,capability) VALUES(${node},'00000000-0000-7000-8000-000000000001','999999999999996','设备连接验收','approved','{"deviceConfig":true}'::jsonb)`;
+await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status,capability) VALUES(${node},'00000000-0000-7000-8000-000000000001','999999999999996','设备连接验收','approved','{"deviceConfig":true,"dtu":true}'::jsonb)`;
 await db`INSERT INTO edge_node_resource(node_id,kind,resource_key,available,ipv4,address_mode) VALUES
     (${node},'serial','/dev/ttyS1',true,NULL,NULL),
     (${node},'interface','br-lan',false,'192.168.1.1',NULL),
@@ -131,6 +136,159 @@ try {
     });
     const sibling = (await db`SELECT id,link_id FROM device WHERE name=${tag + 'shared'}`)[0];
     assert.equal(sibling.link_id, firstLink);
+    await request('PUT', `/v1/devices/${sibling.id}`, { slave_id: 1 }, 18006);
+    const dtu = {
+        channelId: crypto.randomUUID(),
+        name: 'serial relay',
+        enabled: true,
+        southMode: 'serial',
+        serialPath: endpoint.interface,
+        northHost: '127.0.0.1',
+        northPort: 35002,
+        maxClients: 1,
+        queueBytes: 4096,
+        serialFrameMs: 0,
+    };
+    await request('PUT', `/v1/edge-nodes/${node}/dtu`, dtu, 17006);
+
+    // A simultaneous removal of the target scheme wins before any device lock is taken.
+    const alternate = crypto.randomUUID();
+    await db`INSERT INTO protocol_config(id,name,protocol,config,created_by)
+        SELECT ${alternate},${alternate},protocol,config,created_by FROM protocol_config WHERE id=${model}`;
+    let retarget: Promise<unknown> | undefined;
+    try {
+        await db.begin(async (tx) => {
+            await tx`UPDATE protocol_config SET deleted_at=now() WHERE id=${alternate}`;
+            retarget = request(
+                'PUT',
+                `/v1/devices/${deviceId}`,
+                {
+                    protocol_config_id: alternate,
+                },
+                18003
+            ).then(
+                () => null,
+                (error) => error
+            );
+            await until(
+                async () =>
+                    (
+                        await tx`SELECT EXISTS (
+                        SELECT FROM pg_locks WHERE NOT granted
+                        AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                    ) AS waiting`
+                    )[0].waiting,
+                'device write did not protect the new protocol reference',
+                3000
+            );
+            await request('PUT', `/v1/devices/${deviceId}`, { remark: 'independent metadata' });
+        });
+        assert.equal(await retarget, null);
+        const [persisted] =
+            await db`SELECT protocol_config_id,remark FROM device WHERE id=${deviceId}`;
+        assert.equal(persisted.protocol_config_id, model);
+        assert.equal(persisted.remark, 'independent metadata');
+    } finally {
+        await db`DELETE FROM protocol_config WHERE id=${alternate}`;
+    }
+
+    const groups = [crypto.randomUUID(), crypto.randomUUID()];
+    const viewer = crypto.randomUUID();
+    await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${viewer},${viewer},'unused')`;
+    await db`INSERT INTO device_group(id,name,created_by)
+        VALUES(${groups[0]},${groups[0]},${admin}), (${groups[1]},${groups[1]},${admin})`;
+    const share = { subject_type: 'user', subject_id: viewer, access_level: 'view' };
+    const direct = `/v1/devices/${deviceId}/shares`;
+    const inherited = `/v1/devices/groups/${groups[0]}/shares`;
+    try {
+        const sameName = crypto.randomUUID();
+        const competing = await Promise.all(
+            groups.map((id) => send('PUT', `/v1/devices/groups/${id}`, { name: sameName }))
+        );
+        assert.deepEqual(competing.map((m) => m.code).sort(), [0, 18009]);
+        assert.equal((await db`SELECT id FROM device_group WHERE name=${sameName}`).length, 1);
+
+        // Opposite moves must observe a complete, acyclic tree after a lock wait.
+        const moves = await Promise.all(
+            groups.map((id, index) =>
+                send('PUT', `/v1/devices/groups/${id}`, { parent_id: groups[1 - index] })
+            )
+        );
+        assert.deepEqual(moves.map((m) => m.code).sort(), [0, 18009]);
+        const moved = moves.findIndex((m) => m.code === 0);
+        const [child] = await db`SELECT parent_id FROM device_group WHERE id=${groups[moved]}`;
+        assert.equal(child.parent_id, groups[1 - moved]);
+        await request('PUT', `/v1/devices/groups/${groups[moved]}`, { parent_id: '' });
+
+        await request('PUT', direct, {
+            shares: [{ ...share, subject_id: viewer.toUpperCase() }],
+        });
+        await request(
+            'PUT',
+            direct,
+            { shares: [share, { ...share, subject_id: viewer.toUpperCase() }] },
+            18010
+        );
+        assert.equal((await request('GET', direct))[0].subject_id, viewer);
+
+        let revoke: Promise<unknown> | undefined;
+        await db.begin(async (tx) => {
+            await tx`SELECT id FROM protocol_config WHERE id=${model} FOR UPDATE`;
+            await tx`SELECT id FROM device WHERE id=${deviceId} FOR UPDATE`;
+            await tx`SELECT id FROM edge_node WHERE id=${node} FOR UPDATE`;
+            await tx`SELECT id FROM link WHERE id=${firstLink} FOR UPDATE`;
+            revoke = request('PUT', `/v1/devices/${deviceId.toUpperCase()}/shares`, {
+                shares: [],
+            }).then(
+                () => null,
+                (error) => error
+            );
+            await until(
+                async () =>
+                    (
+                        await tx`SELECT EXISTS (
+                        SELECT FROM pg_locks WHERE NOT granted
+                        AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                    ) AS waiting`
+                    )[0].waiting,
+                'share revocation did not wait for the device row',
+                3000
+            );
+            // Neither the blocked revocation nor configuration locks may stall unrelated edits.
+            await request('PUT', inherited, { shares: [share] });
+            await request('PUT', `/v1/devices/${sibling.id}`, {
+                group_id: groups[0],
+                remark: 'independent edit',
+                sort_order: 81,
+            });
+            assert.equal(
+                (await request('GET', `/v1/devices/${sibling.id}/shares`))[0].inherited,
+                true
+            );
+            await request('PUT', '/v1/devices/order', {
+                device_ids: [sibling.id],
+                group_id: null,
+            });
+            assert.deepEqual(await request('GET', `/v1/devices/${sibling.id}/shares`), []);
+            const [saved] =
+                await tx`SELECT group_id,remark,protocol_params->>'sort_order' AS position
+                FROM device WHERE id=${sibling.id}`;
+            assert.equal(saved.group_id, null);
+            assert.equal(saved.remark, 'independent edit');
+            assert.equal(saved.position, '0');
+        });
+        assert.equal(await revoke, null);
+        assert.deepEqual(await request('GET', direct), []);
+        await request('PUT', `/v1/devices/groups/${groups[0].toUpperCase()}/shares`, {
+            shares: [],
+        });
+        assert.deepEqual(await request('GET', inherited), []);
+    } finally {
+        await db`DELETE FROM sys_resource_grant WHERE subject_type='user' AND subject_id=${viewer}`;
+        await db`UPDATE device SET group_id=NULL WHERE id=${sibling.id}`;
+        await db`DELETE FROM device_group WHERE id IN (${groups[0]},${groups[1]})`;
+        await db`DELETE FROM sys_user WHERE id=${viewer}`;
+    }
     const tcp = {
         transport: 'tcp',
         interface: 'br-lan',
@@ -165,6 +323,10 @@ try {
             (item: any) => item.id === firstLink
         )
     );
+    // Retiring the last member releases the serial port; an active DTU then owns it.
+    await request('PUT', `/v1/edge-nodes/${node}/dtu`, dtu);
+    await request('POST', '/v1/devices', { ...body, name: `${tag}_blocked` }, 15009);
+    await request('DELETE', `/v1/edge-nodes/${node}/dtu/${dtu.channelId}`);
     assert(nextPage.list.some((item: any) => item.id === changed.link_id));
     await request('DELETE', `/v1/devices/${deviceId}`);
     assert(

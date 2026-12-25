@@ -19,6 +19,7 @@
 
 #include "service/common/telemetry/frame.message.h"
 #include "service/features/sync/sync.types.h"
+#include "service/infra/worker/wake.h"
 
 namespace service::sync {
 
@@ -58,26 +59,29 @@ class SynchronizationProcessor final {
     // 消费协程在两批之间交出源设备；已挂起的下发不能再取走或覆盖重新接入后的候选。
     void forget(std::string_view deviceId);
 
-    [[nodiscard]] bool pending() const noexcept { return !pending_.empty(); }
-
-    // 下发全部待办。数据库故障时未完成的保留待办并抛出，由调用方退避重试。
-    ruvia::task<void> submit(ruvia::web_worker_context& context, ruvia::stop_token stop);
+    // 新候选、目标释放或最近一次重试到期时推进；只在停止时等待所有在途事务。
+    ruvia::task<void> submit(ruvia::web_worker_context& context, infra::WakeLatch& wake, ruvia::stop_token stop);
 
   private:
     struct Route final {
         std::shared_ptr<const RouteDefinition> definition;
         double deadband{};
         SourceQueue values;
+        SubmissionWindow::Slot slot{ definition->rule };
     };
 
-    void compare(const std::shared_ptr<const RouteDefinition>& definition, SourceQueue::Candidate value);
+    void compare(const std::shared_ptr<const RouteDefinition>& definition, SourceQueue::Candidate value, SubmissionWindow::Time now);
     void replay(const std::string& deviceId, const std::string& sources);
+    void retire(Route& route);
+    [[nodiscard]] bool current(const Route& route) const;
+    ruvia::task<bool> submitOne(ruvia::web_worker_context& context, Route& route, ruvia::stop_token stop);
 
     std::shared_ptr<const RouteCatalog> routes_;
     std::set<std::string_view> restored_;
     using LocalRoutes = std::map<std::string, std::shared_ptr<Route>, std::less<>>;
     LocalRoutes active_;
-    LocalRoutes pending_;
+    SubmissionWindow window_;
+    infra::WakeLatch* wake_{};
 };
 
 } // namespace service::sync

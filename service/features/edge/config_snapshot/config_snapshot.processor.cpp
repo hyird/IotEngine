@@ -22,6 +22,7 @@
 #include "service/features/edge/config_snapshot/config_snapshot.protocol.h"
 #include "service/features/edge/config_snapshot/revision.processor.h"
 #include "service/features/edge/edge.config.h"
+#include "service/features/edge/node_snapshot/node_snapshot.entity.h"
 #include "service/features/edge/session/session.processor.h"
 #include "service/infra/database/commit.h"
 #include "service/infra/redis/commands.h"
@@ -86,13 +87,18 @@ ruvia::task<std::string> ConfigSnapshotPublisher::stageSnapshot(ruvia::db_statem
 template <typename Context>
 ruvia::task<std::uint64_t> ConfigSnapshotPublisher::queueSnapshot(Context& c, std::string_view eventId) {
     Delivery delivery;
-    co_await db(c).in_transaction([&c, eventId, &delivery](ruvia::db_transaction& transaction) {
-        return prepare(c, transaction, eventId, delivery);
-    },
-                                  snapshotTransaction());
-    if (delivery.revisionChanged) {
-        common::changed(c, message::live::topic::kEdge, delivery.nodeId);
-    }
+    co_await infra::database::commitAndNotify(
+        infra::database::onRow<Outbox>(c, eventId),
+        [&c, eventId, &delivery](ruvia::db_transaction& transaction) {
+            return prepare(c, transaction, eventId, delivery);
+        },
+        [&] {
+            if (delivery.revisionChanged) {
+                common::changed(c, message::live::topic::kEdge, delivery.nodeId);
+            }
+        },
+        snapshotTransaction()
+    );
     if (!delivery.published) {
         co_await deliver(c, eventId, delivery);
     }
@@ -112,7 +118,7 @@ ruvia::task<std::uint64_t> ConfigSnapshotPublisher::queueSnapshot(Context& c, st
     co_return delivery.revision;
 }
 
-ruvia::task<bool> ConfigSnapshotPublisher::recover(ruvia::upgraded_context& c, std::string_view nodeId, const NodeConfiguration& current) {
+ruvia::task<bool> ConfigSnapshotPublisher::recover(ruvia::upgraded_context& c, std::string_view nodeId, std::uint64_t epoch, const NodeConfiguration& current) {
     using config::detail::Recovery;
     const auto desired = co_await config::detail::desiredQuery(db(c), nodeId).get_first<persistence::DesiredConfiguration>();
     if (!desired || config::detail::planRecovery(*desired, current) == Recovery::None) {
@@ -120,36 +126,36 @@ ruvia::task<bool> ConfigSnapshotPublisher::recover(ruvia::upgraded_context& c, s
     }
     Delivery delivery;
     std::string eventId;
-    try {
-        co_await db(c).in_transaction(
-            [&c, nodeId, &delivery, &eventId](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-                delivery = {};
-                delivery.nodeId = nodeId;
-                eventId.clear();
-                eventId = co_await prepareRecovery(c, transaction, delivery);
-            },
-            snapshotTransaction()
-        );
-    } catch (...) {
-        if (!eventId.empty() && infra::database::commitUncertain(std::current_exception())) {
-            common::outboxReady(c);
-        }
-        throw;
-    }
-    if (delivery.revisionChanged) {
-        common::changed(c, message::live::topic::kEdge, delivery.nodeId);
-    }
+    co_await infra::database::commitAndNotify(
+        infra::database::onRow<service::edge_node::entities::EdgeNodeEntity>(c, nodeId),
+        [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+            delivery = {};
+            delivery.nodeId = nodeId;
+            eventId.clear();
+            eventId = co_await prepareRecovery(c, transaction, delivery, epoch);
+        },
+        [&] {
+            if (delivery.revisionChanged) {
+                common::changed(c, message::live::topic::kEdge, delivery.nodeId);
+            }
+            if (!eventId.empty()) {
+                common::outboxReady(c);
+            }
+        },
+        snapshotTransaction()
+    );
     if (!eventId.empty()) {
-        common::outboxReady(c);
         co_await deliver(c, eventId, delivery);
     }
     co_return true;
 }
 
-ruvia::task<std::string> ConfigSnapshotPublisher::prepareRecovery(ruvia::upgraded_context& c, ruvia::db_transaction& transaction, Delivery& delivery) {
+ruvia::task<std::string> ConfigSnapshotPublisher::prepareRecovery(ruvia::upgraded_context& c, ruvia::db_transaction& transaction, Delivery& delivery, std::uint64_t epoch) {
     using config::detail::Recovery;
     co_await lockNode(transaction, delivery.nodeId);
-    const auto desired = co_await config::detail::desiredQuery(transaction, delivery.nodeId).get_first<persistence::DesiredConfiguration>();
+    auto query = config::detail::desiredQuery(transaction, delivery.nodeId);
+    query.and_where(persistence::helloEpoch(epoch, "node"));
+    const auto desired = co_await query.get_first<persistence::DesiredConfiguration>();
     if (!desired) {
         co_return std::string{};
     }
@@ -203,10 +209,18 @@ ruvia::task<std::string> ConfigSnapshotPublisher::insertRequest(ruvia::db_statem
         Outbox::column_name<"payload">(),
         Outbox::column_name<"available_at">()
     };
+    ruvia::db_query source;
+    source.select({ db_expr::value(eventId).cast(db_data_type::uuid), db_expr::value(service::common::kEdgeSnapshotEvent), db_expr::value("edge_node"), db_expr::value(nodeId), db_expr::value("sync"), db_expr::value(1), db_expr::value(payload).cast(db_data_type::jsonb), ruvia::pg_expr::clock_timestamp() + ruvia::pg_expr::call("make_interval", {}, delay) });
+    if (request.get<"manual">().value_or(false)) {
+        // 手动请求只有这一条 INSERT。用节点行作为提交回包丢失时的复查屏障。
+        using Node = service::edge_node::entities::EdgeNodeEntity;
+        source.from(Node::table_name()).where(Node::column<"id">() == nodeId).lock({ .mode_ = ruvia::db_row_lock::share });
+    }
     ruvia::db_query insert;
-    insert.insert_into(Outbox::table_name(), columns)
-        .values({ db_expr::value(eventId).cast(db_data_type::uuid), db_expr::value(service::common::kEdgeSnapshotEvent), db_expr::value("edge_node"), db_expr::value(nodeId), db_expr::value("sync"), db_expr::value(1), db_expr::value(payload).cast(db_data_type::jsonb), ruvia::pg_expr::clock_timestamp() + ruvia::pg_expr::call("make_interval", {}, delay) });
-    (void)co_await database.execute(insert);
+    insert.insert_into(Outbox::table_name(), columns).insert_from(std::move(source));
+    if (!(co_await database.execute(insert)).affected_rows()) {
+        service::common::fail(17001, "边缘节点不存在", 404);
+    }
     co_return eventId;
 }
 
@@ -334,17 +348,18 @@ ruvia::task<void> ConfigSnapshotPublisher::deliver(Context& c, std::string_view 
             .and_where(Outbox::column<"claim_id">().is_null())
             .and_where(Outbox::column<"published_at">().is_null())
             .and_where(Outbox::column<"dead_lettered_at">().is_null());
-        bool published;
+        std::exception_ptr failure;
+        bool published = false;
         try {
             published = (co_await ack.execute()).affected_rows() != 0;
         } catch (...) {
-            if (infra::database::commitUncertain(std::current_exception())) {
-                common::outboxPublished(c);
-            }
-            throw;
+            failure = std::current_exception();
         }
-        if (published) {
+        if (published || (failure && infra::database::commitUncertain(failure) && co_await infra::database::awaitSettlement(infra::database::onRow<Outbox>(c, eventId)))) {
             common::outboxPublished(c);
+        }
+        if (failure) {
+            std::rethrow_exception(failure);
         }
     }
 }

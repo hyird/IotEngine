@@ -9,15 +9,13 @@
 #include <ruvia/context.h>
 #include <ruvia/db_transaction.h>
 #include <ruvia/operation_options.h>
+#include <ruvia/stop_token.h>
 #include <ruvia/task.h>
-#include <ruvia/web_worker.h>
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/worker/port.h"
 
 namespace service::common {
-
-inline constexpr std::string_view kEdgeTaskEvent = "edge.task";
 
 // Only while the HTTP operation is waiting can the node Worker start a short control.
 struct EdgeControlWindow final {
@@ -52,15 +50,22 @@ struct EdgeTask final {
 struct EdgeNodePort final {
     ruvia::task<void> (*executeNodeOperation)(ruvia::context&, message::edge::NodeOperation, std::string_view, std::string_view, EdgeControlWindow*){};
     ruvia::task<void> (*stageTask)(ruvia::context&, ruvia::db_transaction&, EdgeTask){};
-    ruvia::task<void> (*deliverTask)(ruvia::web_worker_context&, std::string_view){};
+    void (*notifyTask)(ruvia::context&, std::string_view){};
 
     [[nodiscard]] explicit operator bool() const noexcept {
-        return executeNodeOperation && stageTask && deliverTask;
+        return executeNodeOperation && stageTask && notifyTask;
     }
 };
 
+// The browser Worker pins the same lease that the node queue checks atomically.
+struct EdgeDebugOperation final {
+    std::string_view name;
+    std::string_view nodeSession;
+    ruvia::stop_token stop;
+};
+
 struct EdgeSerialPort final {
-    ruvia::task<std::string> (*executeSerialOperation)(ruvia::upgraded_context&, std::string_view, const service::message::serial_debug::Request&){};
+    ruvia::task<std::string> (*executeSerialOperation)(ruvia::upgraded_context&, EdgeDebugOperation, const service::message::serial_debug::Request&){};
 
     [[nodiscard]] explicit operator bool() const noexcept {
         return executeSerialOperation;
@@ -68,7 +73,7 @@ struct EdgeSerialPort final {
 };
 
 struct EdgeTerminalPort final {
-    ruvia::task<std::string> (*executeTerminalOperation)(ruvia::upgraded_context&, std::string_view, const service::message::terminal::Request&){};
+    ruvia::task<std::string> (*executeTerminalOperation)(ruvia::upgraded_context&, EdgeDebugOperation, const service::message::terminal::Request&){};
 
     [[nodiscard]] explicit operator bool() const noexcept {
         return executeTerminalOperation;

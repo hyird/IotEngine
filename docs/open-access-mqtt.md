@@ -47,6 +47,8 @@ Topic 固定为 `iot/{deviceId}`，其中 `{deviceId}` 由平台替换为设备 
 | `device.alert.triggered` / `device.alert.resolved` | `device` 与告警事件字段，沿用 Webhook 告警结构 |
 | `device.command.accepted` / `device.command.updated` | `device` 和 `command`：`id`、`status`、`reason`、`elements`、`actual_values` |
 
+普通数据和图片分别按设备、事件类型和授权有效期判断。存在非空图片时只匹配图片订阅，图片为空时按普通数据处理。多个目标的授权分别到期，最后一个有效订阅到期后不再生成该类事件。投递和重试仍逐目标复核权限。改名只更新管理视图；调整地址、凭据、请求头或超时不会暂停设备采集。
+
 ## 控制请求和回执
 
 `POST /open-api/device/command`，请求头 `Content-Type: application/json` 和 `X-Access-Key`。AccessKey 必须具有 `device:command`，且包含目标设备。设备本身也必须允许远程控制。

@@ -110,6 +110,9 @@ ruvia::task<std::vector<LiveChannel>> EdgeLiveQuery::resolve(std::string_view sc
 }
 
 std::vector<LiveChannel> EdgeLiveQuery::channels(Scope scope) {
+    if (scope.nodeId != scope_.nodeId) {
+        detailGroup_.clear();
+    }
     if (scope.nodeId != scope_.nodeId || !scope.io) {
         ioPayload_.clear();
         boundDevices_.clear();
@@ -135,7 +138,21 @@ std::vector<LiveChannel> EdgeLiveQuery::channels(Scope scope) {
     if (id.empty()) {
         return result;
     }
-    result.push_back(nodeChannel("detail", topic::kEdge, "detail:" + id, &EdgeLiveQuery::detail));
+    result.push_back({
+        .event = "detail",
+        .topics = { std::string(topic::kEdge), std::string(topic::kEdgeGroup) },
+        .snapshot = [this](RequestContext& request) {
+            return detail(request);
+        },
+        .update = [this](RequestContext& request, const ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
+            if (!touches(changes, topic::kEdge, scope_.nodeId) &&
+                (detailGroup_.empty() || !touches(changes, topic::kEdgeGroup, detailGroup_))) {
+                co_return std::nullopt;
+            }
+            co_return co_await detail(request);
+        },
+        .scopeKey = "detail:" + id,
+    });
     if (scope_.io) {
         result.push_back({
             .event = "io",
@@ -225,7 +242,9 @@ ruvia::task<std::optional<std::string>> EdgeLiveQuery::updateInventory(RequestCo
 
 ruvia::task<std::string> EdgeLiveQuery::detail(RequestContext& request) {
     co_await requireQuery(request);
-    co_return ruvia::to_json(service::common::dataResponse(co_await EdgeInventoryService::detail(request, scope_.nodeId)));
+    auto node = co_await EdgeInventoryService::detail(request, scope_.nodeId);
+    detailGroup_ = node.get<"groupId">()->view();
+    co_return ruvia::to_json(service::common::dataResponse(std::move(node)));
 }
 
 ruvia::task<std::string> EdgeLiveQuery::dtu(RequestContext& request) {

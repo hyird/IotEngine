@@ -30,6 +30,7 @@ EventStreamRequest::EventStreamRequest(ruvia::stream_context& source) : context(
 namespace {
 
 using service::message::live::ChangeSet;
+namespace topic = service::message::live::topic;
 using Clock = std::chrono::steady_clock;
 inline constexpr ruvia::http_header_view kSseHeaders[]{ { "X-Accel-Buffering", "no" }, { "Cache-Control", "no-store" }, { "Vary", "Accept" } };
 constexpr auto kKeepaliveInterval = std::chrono::seconds(15);
@@ -55,9 +56,12 @@ bool cancelled(const LiveSubscription& subscription, const std::system_error& er
         (error.code() == ruvia::backend_error_code::cancelled || error.code() == std::errc::operation_canceled);
 }
 
-void appendUserChannel(std::vector<LiveChannel>& channels, const AuthenticatedUserSnapshot& user) {
+void appendUserChannel(std::vector<LiveChannel>& channels, const AuthenticatedUserSnapshot& user, const std::string& userId) {
     if (user.query) {
-        channels.push_back({ "user", {}, user.query, {} });
+        channels.push_back({ "user", { std::string(topic::kUserProfile) }, user.query, {} });
+        channels.back().acceptsId = [&userId](std::string_view, std::string_view id) {
+            return id == userId;
+        };
     }
 }
 
@@ -105,7 +109,6 @@ struct StreamLoop final {
     std::map<std::string, SentEvent, std::less<>> sent{};
     std::vector<PendingEvent> batch{};
     Clock::time_point nextKeepalive = Clock::now() + kKeepaliveInterval;
-    Clock::time_point nextRenewal = options.renewLease ? Clock::now() + kLeaseRenewalInterval : Clock::time_point::max();
     bool initial = true;
     bool recoveryPending = false;
 
@@ -114,7 +117,7 @@ struct StreamLoop final {
     ruvia::task<void> writeNumbered(const PendingEvent& event);
     ChannelResult queryFailure(std::string_view operation, const std::exception& error) const;
     ruvia::task<void> reloadScope();
-    ruvia::task<ChannelResult> execute(const LiveChannel& channel, const ChangeSet* update);
+    ruvia::task<ChannelResult> execute(LiveChannel& channel, const ChangeSet* update);
     ruvia::task<void> collect(const ChangeSet& changes, bool resend);
     ruvia::task<bool> verifySession();
     ruvia::task<bool> waitForChange(bool connected);
@@ -147,22 +150,39 @@ ChannelResult StreamLoop::queryFailure(std::string_view operation, const std::ex
 }
 
 ruvia::task<void> StreamLoop::reloadScope() {
-    options.channels = co_await options.resolveChannels(context, *scope);
-    appendUserChannel(options.channels, userSnapshot);
+    auto next = co_await options.resolveChannels(context, *scope);
+    appendUserChannel(next, userSnapshot, options.userId);
+    for (auto& channel : next) {
+        const auto previous = std::ranges::find(options.channels, channel.event, &LiveChannel::event);
+        if (previous != options.channels.end() && previous->scopeKey == channel.scopeKey) {
+            channel.paused = previous->paused;
+            channel.nextRenewal = previous->nextRenewal;
+        }
+    }
+    options.channels = std::move(next);
     std::erase_if(sent, [this](const auto& entry) {
         return std::ranges::find(options.channels, entry.first, &LiveChannel::event) == options.channels.end();
     });
 }
 
-ruvia::task<ChannelResult> StreamLoop::execute(const LiveChannel& channel, const ChangeSet* update) {
+ruvia::task<ChannelResult> StreamLoop::execute(LiveChannel& channel, const ChangeSet* update) {
     const auto operation = update ? "update" : "snapshot";
+    channel.paused = false;
+    const auto renewal = channel.nextRenewal;
+    channel.nextRenewal = Clock::time_point::max();
     try {
         RequestContext request(context, options.userId, subscription.stop_token());
         request.shareAuthorization(subscription.authorization);
         if (update) {
             co_return ChannelResult{ co_await channel.update(request, *update) };
         }
-        co_return ChannelResult{ co_await channel.snapshot(request) };
+        auto payload = co_await channel.snapshot(request);
+        if (channel.renewLease) {
+            // A read alone is not authorization to renew. The loop must
+            // still validate the session, scope and generation.
+            channel.nextRenewal = renewal == Clock::time_point::max() ? Clock::time_point::min() : renewal;
+        }
+        co_return ChannelResult{ std::move(payload) };
     } catch (const service::common::HttpError& error) {
         if (subscription.stop_token().stop_requested()) {
             co_return ChannelResult{};
@@ -171,6 +191,12 @@ ruvia::task<ChannelResult> StreamLoop::execute(const LiveChannel& channel, const
             throw;
         }
         const auto status = error.status().value();
+        if (status == 403 || (status == 404 && channel.acceptsId)) {
+            channel.paused = true;
+            if (channel.onDenied) {
+                channel.onDenied();
+            }
+        }
         const bool terminal = options.numbered || status == 401 || (channel.closeOnDenied && status == 403) || (channel.closeOnNotFound && status == 404);
         co_return ChannelResult{ failurePayload(error), terminal };
     } catch (const std::system_error& error) {
@@ -190,29 +216,34 @@ ruvia::task<ChannelResult> StreamLoop::execute(const LiveChannel& channel, const
 }
 
 ruvia::task<void> StreamLoop::collect(const ChangeSet& changes, bool resend) {
-    for (const auto& channel : options.channels) {
+    for (auto& channel : options.channels) {
         if (subscription.stop_token().stop_requested() || subscription.scopePending()) {
             co_return;
         }
         const auto prev = sent.find(channel.event);
         const bool scopeChanged = options.numbered ? revision == 0 : prev == sent.end() || prev->second.scopeKey != channel.scopeKey;
         ChangeSet relevant;
-        if (!resend && !scopeChanged) {
-            if (!channel.update) {
-                if (std::ranges::none_of(channel.topics, [&changes](const auto& topic) {
-                        return changes.find(topic) != nullptr;
-                    })) {
+        const bool expired = !channel.paused && channel.refreshAt && channel.refreshAt() <= Clock::now();
+        if (!resend && !scopeChanged && !expired) {
+            bool matched = false;
+            for (const auto& name : channel.topics) {
+                if (channel.paused && name != channel.accessTopic) {
                     continue;
                 }
-            } else {
-                for (const auto& topic : channel.topics) {
-                    if (const auto* ids = changes.find(topic)) {
-                        relevant.topics.emplace(topic, *ids);
-                    }
-                }
-                if (relevant.empty()) {
+                const auto* ids = changes.find(name);
+                if (!ids || (*ids && channel.acceptsId && std::ranges::none_of(**ids, [&](const auto& id) {
+                        return channel.acceptsId(name, id);
+                    }))) {
                     continue;
                 }
+                matched = true;
+                if (!channel.update || channel.paused) {
+                    break;
+                }
+                relevant.topics.emplace(name, *ids);
+            }
+            if (!matched) {
+                continue;
             }
         }
         auto result = co_await execute(channel, relevant.empty() ? nullptr : &relevant);
@@ -253,9 +284,13 @@ ruvia::task<bool> StreamLoop::verifySession() {
 ruvia::task<bool> StreamLoop::waitForChange(bool connected) {
     auto deadline = (std::min)(expires, nextKeepalive);
     if (connected) {
-        deadline = (std::min)(deadline, nextRenewal);
+        for (const auto& channel : options.channels) {
+            deadline = (std::min)(deadline, channel.nextRenewal);
+            if (!channel.paused && channel.refreshAt) {
+                deadline = (std::min)(deadline, channel.refreshAt());
+            }
+        }
     }
-    const auto generation = subscription.generation();
     std::string failure;
     try {
         if (options.numbered) {
@@ -270,12 +305,6 @@ ruvia::task<bool> StreamLoop::waitForChange(bool connected) {
             (void)options.numbered->credentialDeadline();
         } else if (connected || now >= nextKeepalive) {
             options.checkToken();
-        }
-        // Data writes postpone idle comments, never a real lease. Pending
-        // scope/auth changes must pass a fresh authorized batch first.
-        if (connected && now >= nextRenewal && subscription.ready() && generation == subscription.generation() && !subscription.scopePending()) {
-            co_await options.renewLease();
-            nextRenewal = Clock::now() + kLeaseRenewalInterval;
         }
         if (Clock::now() < nextKeepalive) {
             co_return true;
@@ -343,8 +372,20 @@ ruvia::task<void> StreamLoop::run() {
         if (!stream && !batch.empty() && !co_await commit()) {
             co_return;
         }
-        if (!options.numbered && (resend || scopeUpdated || !batch.empty()) && !co_await verifySession()) {
+        const auto now = Clock::now();
+        const bool renew = std::ranges::any_of(options.channels, [now](const auto& channel) {
+            return channel.nextRenewal <= now;
+        });
+        if (!options.numbered && (resend || scopeUpdated || renew || !batch.empty()) && !co_await verifySession()) {
             co_return;
+        }
+        if (renew) {
+            for (auto& channel : options.channels) {
+                if (channel.nextRenewal <= now && current()) {
+                    co_await channel.renewLease(context);
+                    channel.nextRenewal = Clock::now() + kLeaseRenewalInterval;
+                }
+            }
         }
         bool closeStream = false;
         for (auto& event : batch) {
@@ -414,13 +455,15 @@ ruvia::task<void> serveNumberedSnapshots(ruvia::stream_context& context, LiveCha
 
 ruvia::task<void> live_detail::serve(ruvia::stream_context& context, StreamOptions options, std::vector<std::string> extraTopics) {
     const auto userSnapshot = options.numbered ? AuthenticatedUserSnapshot{} : context.state().get<AuthenticatedUserSnapshot>();
-    appendUserChannel(options.channels, userSnapshot);
-    // LiveSubscription deduplicates the combined static and dynamic topics.
-    extraTopics.emplace_back(service::message::live::topic::kAuth);
+    appendUserChannel(options.channels, userSnapshot, options.userId);
+    // Access keys have their own authorization projection and invalidations.
+    if (!options.numbered) {
+        extraTopics.emplace_back(topic::kAuth);
+    }
     for (const auto& channel : options.channels) {
         extraTopics.insert(extraTopics.end(), channel.topics.begin(), channel.topics.end());
     }
-    LiveSubscription subscription(context, std::move(extraTopics), context.stop_token());
+    LiveSubscription subscription(context, std::move(extraTopics), options.channels, context.stop_token());
     while (!subscription.ready()) {
         if (co_await subscription.wait() == LiveWait::Stopped) {
             co_return;

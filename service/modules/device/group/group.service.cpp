@@ -1,8 +1,8 @@
 #include "service/modules/device/group/group.service.h"
 
-#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -14,10 +14,12 @@
 #include <ruvia/db_repository.h>
 #include <ruvia/entity_interop.h>
 
+#include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
 #include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device/device.error.h"
@@ -33,52 +35,92 @@ namespace {
 
 namespace sql = service::common::database;
 
-ruvia::task<void> validateParent(service::middleware::RequestContext& c, const std::optional<ruvia::model_string>& parent, std::optional<std::string_view> currentId) {
+ruvia::task<void> ensureNameAvailable(ruvia::db_transaction& tx, std::string_view name, std::string_view excluded = {}) {
     using Group = entities::DeviceGroupEntity;
-    if (!parent || parent->view().empty()) {
-        co_return;
+    co_await ruvia::pg_transaction(tx).advisory_lock(name, message::lock::kDeviceGroupNameSeed);
+    auto groups = tx.repository<Group>().query_builder();
+    groups.where(Group::column<"deleted_at">().is_null() && Group::column<"name">() == name);
+    if (!excluded.empty()) {
+        groups.and_where(Group::column<"id">() != excluded);
     }
-    if (!ruvia::uuid::try_parse(parent->view())) {
+    if (co_await groups.get_exists()) {
+        service::common::fail(kGroupConflictErrorCode, "设备分组名称已存在", 409);
+    }
+}
+
+std::string parentId(const std::optional<ruvia::model_string>& parent) {
+    if (!parent || parent->view().empty()) {
+        return {};
+    }
+    const auto parsed = ruvia::uuid::try_parse(parent->view());
+    if (!parsed) {
         service::common::fail(18008, "上级分组必须是 UUID", 400);
     }
-    if (currentId && parent->view() == *currentId) {
-        service::common::fail(18009, "上级分组不能是自身", 409);
-    }
-    if (!currentId) {
-        auto queryBuilder = db(c).repository<Group>().query_builder();
-        queryBuilder.where(sql::activeId<Group>(parent->view()));
-        if (!co_await queryBuilder.get_exists()) {
+    return parsed->to_string();
+}
+
+ruvia::task<void> lockGroup(ruvia::db_transaction& tx, std::string_view id, ruvia::db_row_lock mode) {
+    using Group = entities::DeviceGroupEntity;
+    auto group = tx.repository<Group>().query_builder();
+    group.select({ Group::column<"id">().select() }).where(sql::activeId<Group>(id)).lock({ .mode_ = mode });
+    if (!co_await group.get_scalar<std::string>()) {
+        if (mode == ruvia::db_row_lock::share) {
             service::common::fail(18008, "上级分组不存在", 400);
         }
-        co_return;
+        service::common::fail(kGroupNotFoundErrorCode, "设备分组不存在", 404);
     }
+}
+
+// 只锁移动的分组及候选祖先。相向移动按相同的 UUID 顺序取锁，等待后按锁定行的父引用重新判环。
+ruvia::task<bool> lockParentChange(ruvia::db_transaction& tx, std::string_view id, std::string_view parent) {
+    using Group = entities::DeviceGroupEntity;
+    const auto current = ruvia::uuid::try_parse(id).value().to_string();
     ruvia::db_query ancestorBase;
     ancestorBase
-        .select(Group::column<"id">("g").to_expr())
-        .select(Group::column<"parent_id">("g").to_expr())
+        .select({ Group::column<"id">("g").to_expr(), Group::column<"parent_id">("g").to_expr() })
         .from(Group::table_name(), "g")
-        .where((Group::column<"id">("g").to_expr() == sql::uuid(parent->view())) && Group::column<"deleted_at">("g").is_null());
+        .where((Group::column<"id">("g").to_expr() == sql::nullableUuid(parent)) && Group::column<"deleted_at">("g").is_null());
     ruvia::db_query ancestorStep;
     ancestorStep
-        .select(Group::column<"id">("p").to_expr())
-        .select(Group::column<"parent_id">("p").to_expr())
+        .select({ Group::column<"id">("p").to_expr(), Group::column<"parent_id">("p").to_expr() })
         .from(Group::table_name(), "p")
         .join(ruvia::db_join_type::inner, "group_ancestors", "a", Group::column<"id">("p") == Group::column<"parent_id">("a"))
         .where(Group::column<"deleted_at">("p").is_null());
     ancestorBase.combine(ruvia::db_set_operation::union_, ancestorStep);
 
     const std::array<ruvia::borrowed_text, 2> ancestorColumns{ { "id", "parent_id" } };
-    auto queryBuilder = db(c).repository<Group>().query_builder("a");
-    queryBuilder.with("group_ancestors", ancestorBase, { .recursive_ = true, .columns_ = ancestorColumns })
-        .select({ { "id", ruvia::db_expr::table_column("a", "id").cast(ruvia::db_data_type::text) } })
-        .from_cte("group_ancestors");
-    const auto ancestors = co_await queryBuilder.get_scalars<std::string>();
-    if (ancestors.empty()) {
-        service::common::fail(18008, "上级分组不存在", 400);
+    ruvia::db_query ancestors;
+    ancestors.select(ruvia::db_expr::column("id")).from("group_ancestors");
+    auto query = tx.repository<Group>().query_builder();
+    query.with("group_ancestors", ancestorBase, { .recursive_ = true, .columns_ = ancestorColumns })
+        .select({ Group::column<"id">().select(), Group::column<"parent_id">().coalesce_text() })
+        .where((Group::column<"id">() == id || Group::column<"id">().in(ancestors)) && Group::column<"deleted_at">().is_null())
+        .order_by(Group::column<"id">().asc())
+        .lock({ .mode_ = ruvia::db_row_lock::update });
+    const auto rows = co_await query.get_many();
+    std::map<std::string_view, std::string_view> parents;
+    for (const auto& row : rows) {
+        parents.emplace(row.get<"id">(), row.get<"parent_id">());
     }
-    if (std::ranges::find(ancestors, *currentId) != ancestors.end()) {
-        service::common::fail(18009, "上级分组不能是自身或其下级分组", 409);
+    const auto source = parents.find(current);
+    if (source == parents.end()) {
+        service::common::fail(kGroupNotFoundErrorCode, "设备分组不存在", 404);
     }
+    auto candidate = parent;
+    for (std::size_t depth = 0; !candidate.empty(); ++depth) {
+        if (candidate == current || depth == parents.size()) {
+            service::common::fail(18009, "上级分组不能是自身或其下级分组", 409);
+        }
+        const auto next = parents.find(candidate);
+        if (next == parents.end()) {
+            if (depth == 0) {
+                service::common::fail(18008, "上级分组不存在", 400);
+            }
+            service::common::fail(18009, "上级分组已变更，请刷新后重试", 409);
+        }
+        candidate = next->second;
+    }
+    co_return source->second != parent;
 }
 
 ruvia::task<void> requireGroupManageOwner(service::middleware::RequestContext& c, std::string_view id) {
@@ -116,14 +158,17 @@ ruvia::task<ruvia::model_boxed_array<DeviceGroupItemDto>> DeviceGroupService::li
 }
 
 ruvia::task<void> DeviceGroupService::create(service::middleware::RequestContext& c, const CreateDeviceGroupBody& body) {
-    co_await validateParent(c, body.get<"parentId">(), std::nullopt);
+    const auto parent = parentId(body.get<"parentId">());
     const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
-    co_await db(c).in_transaction([&c, &id, &body](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    infra::database::CommitId xid;
+    co_await infra::database::commitAndNotify(infra::database::onCommit(c, xid), [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+        co_await ensureNameAvailable(transaction, body.get<"name">().view());
         entities::DeviceGroupEntity group;
         ruvia::apply_model_patch(group, body);
         group.set<"id">(id).set<"created_by">(c.userId);
-        if (const auto& parent = body.get<"parentId">(); parent && !parent->view().empty()) {
-            group.set<"parent_id">(*parent);
+        if (!parent.empty()) {
+            co_await lockGroup(transaction, parent, ruvia::db_row_lock::share);
+            group.set<"parent_id">(parent);
         }
         if (const auto sort = body.get<"sortOrder">()) {
             group.set<"sort_order">(*sort);
@@ -131,7 +176,9 @@ ruvia::task<void> DeviceGroupService::create(service::middleware::RequestContext
         if (group.has_value<"remark">() && group.get<"remark">().empty()) {
             group.set_null<"remark">();
         }
-        (void)co_await transaction.repository<entities::DeviceGroupEntity>().insert(group);
+        auto insert = transaction.repository<entities::DeviceGroupEntity>().insert_builder();
+        insert.values(group);
+        (void)co_await xid.execute(insert);
         co_await service::auth::ResourceAcl::grantCreatorManage(
             transaction,
             c.worker_state<service::common::UuidV7State>(),
@@ -139,14 +186,15 @@ ruvia::task<void> DeviceGroupService::create(service::middleware::RequestContext
             "device_group",
             id
         );
-    });
-    common::changed(c, message::live::topic::kAuth);
-    common::changed(c, message::live::topic::kDeviceGroup, id);
+    },
+                                              [&] {
+                                                  common::changed(c, message::live::topic::kAuth);
+                                                  common::changed(c, message::live::topic::kDeviceGroup, id);
+                                              });
 }
 
 ruvia::task<void> DeviceGroupService::update(service::middleware::RequestContext& c, std::string_view id, const UpdateDeviceGroupBody& body) {
     co_await requireGroupManageOwner(c, id);
-    co_await validateParent(c, body.get<"parentId">(), id);
 
     using Group = entities::DeviceGroupEntity;
     Group changes;
@@ -161,39 +209,58 @@ ruvia::task<void> DeviceGroupService::update(service::middleware::RequestContext
     if (!changes.is_dirty() && !parent) {
         co_return;
     }
-    auto updateBuilder = db(c).repository<Group>().update_builder();
-    if (changes.is_dirty()) {
-        updateBuilder.set(changes);
-    }
-    if (parent) {
-        updateBuilder.set(Group::column<"parent_id">().set_null_if_empty(parent->view()));
-    }
-    updateBuilder.set(Group::column<"updated_at">().set_now()).where(Group::column<"id">() == id);
-    if ((co_await updateBuilder.execute()).affected_rows()) {
-        common::changed(c, message::live::topic::kDeviceGroup, id);
-    }
+    const auto next = parentId(parent);
+    (void)co_await infra::database::commitAndNotify(infra::database::onRow<Group>(c, id), [&](ruvia::db_transaction& tx) -> ruvia::task<bool> {
+        if (const auto& name = body.get<"name">()) {
+            co_await ensureNameAvailable(tx, name->view(), id);
+        }
+        auto update = tx.repository<Group>().update_builder();
+        if (changes.is_dirty()) {
+            update.set(changes);
+        }
+        bool moved = false;
+        if (parent) {
+            moved = co_await lockParentChange(tx, id, next);
+            update.set(Group::column<"parent_id">().set_null_if_empty(next));
+        }
+        update.set(Group::column<"updated_at">().set_now()).where(sql::activeId<Group>(id));
+        if (!(co_await update.execute()).affected_rows()) {
+            service::common::fail(kGroupNotFoundErrorCode, "设备分组不存在", 404);
+        }
+        co_return moved;
+    },
+                                                    [&](bool moved) {
+                                                        if (moved) {
+                                                            common::changed(c, message::live::topic::kDeviceAccess);
+                                                        }
+                                                        common::changed(c, message::live::topic::kDeviceGroup, id);
+                                                    });
 }
 
 ruvia::task<void> DeviceGroupService::remove(service::middleware::RequestContext& c, std::string_view id) {
     co_await requireGroupManageOwner(c, id);
-    ruvia::db_query childGroups;
-    childGroups.select(sql::integer(1))
-        .from(entities::DeviceGroupEntity::table_name())
-        .where((ruvia::db_expr::column(entities::DeviceGroupEntity::column_name<"parent_id">()) == sql::uuid(id)) && ruvia::db_expr::column(entities::DeviceGroupEntity::column_name<"deleted_at">()).is_null());
-    ruvia::db_query childDevices;
-    childDevices.select(sql::integer(1))
-        .from(entities::DeviceEntity::table_name())
-        .where((ruvia::db_expr::column(entities::DeviceEntity::column_name<"group_id">()) == sql::uuid(id)) && ruvia::db_expr::column(entities::DeviceEntity::column_name<"deleted_at">()).is_null());
-    auto usedBuilder = db(c).repository<entities::DeviceGroupEntity>().query_builder();
-    usedBuilder.from_nothing().select({ { "used", ruvia::db_predicate::exists(childGroups) || ruvia::db_predicate::exists(childDevices) } });
-    if ((co_await usedBuilder.get_scalar<bool>()).value()) {
-        service::common::fail(18009, "请先移除子分组和设备", 409);
-    }
-    auto removeQueryBuilder = db(c).repository<entities::DeviceGroupEntity>().update_builder();
-    removeQueryBuilder.set(entities::DeviceGroupEntity::column<"deleted_at">().set_now()).set(entities::DeviceGroupEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::DeviceGroupEntity::column_name<"id">()) == sql::uuid(id));
-    if ((co_await removeQueryBuilder.execute()).affected_rows()) {
-        common::changed(c, message::live::topic::kDeviceGroup, id);
-    }
+    co_await infra::database::commitAndNotify(infra::database::onRow<entities::DeviceGroupEntity>(c, id), [id](ruvia::db_transaction& tx) -> ruvia::task<void> {
+        co_await lockGroup(tx, id, ruvia::db_row_lock::update);
+        ruvia::db_query childGroups;
+        childGroups.select(sql::integer(1))
+            .from(entities::DeviceGroupEntity::table_name())
+            .where((ruvia::db_expr::column(entities::DeviceGroupEntity::column_name<"parent_id">()) == sql::uuid(id)) && ruvia::db_expr::column(entities::DeviceGroupEntity::column_name<"deleted_at">()).is_null());
+        ruvia::db_query childDevices;
+        childDevices.select(sql::integer(1))
+            .from(entities::DeviceEntity::table_name())
+            .where((ruvia::db_expr::column(entities::DeviceEntity::column_name<"group_id">()) == sql::uuid(id)) && ruvia::db_expr::column(entities::DeviceEntity::column_name<"deleted_at">()).is_null());
+        auto usedBuilder = tx.repository<entities::DeviceGroupEntity>().query_builder();
+        usedBuilder.from_nothing().select({ { "used", ruvia::db_predicate::exists(childGroups) || ruvia::db_predicate::exists(childDevices) } });
+        if ((co_await usedBuilder.get_scalar<bool>()).value()) {
+            service::common::fail(18009, "请先移除子分组和设备", 409);
+        }
+        auto removeQueryBuilder = tx.repository<entities::DeviceGroupEntity>().update_builder();
+        removeQueryBuilder.set(entities::DeviceGroupEntity::column<"deleted_at">().set_now()).set(entities::DeviceGroupEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::DeviceGroupEntity::column_name<"id">()) == sql::uuid(id));
+        (void)co_await removeQueryBuilder.execute();
+    },
+                                              [&] {
+                                                  common::changed(c, message::live::topic::kDeviceGroup, id);
+                                              });
 }
 
 } // namespace service::device

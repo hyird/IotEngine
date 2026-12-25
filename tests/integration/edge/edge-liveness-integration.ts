@@ -27,6 +27,10 @@ const probes: Probe[] = [];
 async function enrollmentChange() {
     const identity = await seed();
     await db`UPDATE edge_node SET enrollment_status='pending' WHERE id=${identity.node}`;
+    const obsolete = connectProbe(identity, true, 6, [field(33, 'error')]);
+    probes.push(obsolete);
+    await obsolete.expectOpen(obsolete.pending, 'waiting for original enrollment', 4000);
+    await obsolete.heartbeat(10n);
     const probe = connectProbe(identity, true);
     probes.push(probe);
     await probe.expectOpen(probe.pending, 'waiting for pending enrollment', 4000);
@@ -46,9 +50,59 @@ async function enrollmentChange() {
         signal: AbortSignal.timeout(5000),
     });
     assert.equal((await response.json()).code, 0);
+    obsolete.send(24, field(26, 13n));
+    await within(obsolete.closed, 4000, 'superseded Hello waited for approval indefinitely');
+    assert.ifError(obsolete.failure);
+    assert.equal(obsolete.acknowledged, false, 'approval revived the old Hello');
     probe.send(24, field(26, 13n));
     await probe.expectOpen(probe.helloAck, 'approval did not reach the pending connection', 4000);
     await probe.heartbeat(14n);
+}
+
+async function blockedTaskClaim() {
+    const identity = await seed();
+    const { node } = identity;
+    const task = crypto.randomUUID();
+    const queue = `iot:edge:egress:${node}`;
+    await db`INSERT INTO edge_task(id,node_id,task_type,status,request,created_by)
+        VALUES(${task},${node},'network','pending','{}',${ADMIN_USER_ID})`;
+    const request = field(60, field(1, bytes(task)));
+    await redis.send('EVAL', [
+        `local wire=ARGV[1]:gsub('..',function(pair) return string.char(tonumber(pair,16)) end)
+         return redis.call('RPUSH',KEYS[1],wire)`,
+        '1',
+        queue,
+        request.toString('hex'),
+    ]);
+    const delivered: Buffer[] = [];
+    try {
+        await db.begin(async (tx) => {
+            await tx`SELECT id FROM edge_task WHERE id=${task} FOR UPDATE`;
+            const probe = connectProbe(identity, true);
+            probes.push(probe);
+            probe.socket.on('message', (data: ArrayBuffer) => {
+                const frame = decode(Buffer.from(data));
+                if (frame.has(60)) delivered.push(decode(frame.get(60) as Buffer).get(1) as Buffer);
+            });
+            await probe.expectOpen(probe.helloAck, 'Hello blocked behind pending task', 4000);
+            await until(
+                async () =>
+                    (
+                        await tx`SELECT 1 FROM pg_locks WHERE NOT granted
+                        AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`
+                    ).length > 0,
+                'gateway never reached the task claim',
+                4000
+            );
+            await probe.heartbeat(22n);
+            assert.deepEqual(delivered, [], 'gateway sent without a claim');
+        });
+        await until(() => delivered.length > 0, 'claim release missed queued task', 4000);
+        assert.deepEqual(delivered, [bytes(task)]);
+    } finally {
+        await redis.send('DEL', [queue]);
+        await db`DELETE FROM edge_task WHERE id=${task}`;
+    }
 }
 
 async function configurationExpiry() {
@@ -90,6 +144,56 @@ async function configurationExpiry() {
     await Bun.sleep(1800);
     await probe.heartbeat(15n, revision);
     assert.equal(commits.length, 2, 'confirmed configuration was replayed');
+}
+
+async function takeoverDuringReceipt(reject: boolean) {
+    const identity = await seed();
+    const { node } = identity;
+    await db`UPDATE edge_node SET capability='{"deviceConfig":true}',
+        status='{"config":{"desiredVersion":1,"activeVersion":1,"state":"applied"}}'
+        WHERE id=${node}`;
+    const retiring = connectProbe(identity, true, 6, [field(23, 1)]);
+    probes.push(retiring);
+    const sent = Promise.withResolvers<Buffer>();
+    retiring.socket.on('message', (data: ArrayBuffer) => {
+        const frame = decode(Buffer.from(data));
+        if (frame.has(32)) sent.resolve(frame.get(32) as Buffer);
+    });
+    await retiring.expectOpen(retiring.helloAck, 'missing retiring HelloAck', 4000);
+    retiring.send(26, Buffer.alloc(0));
+    const commit = await retiring.expectOpen(sent.promise, 'missing retiring snapshot', 4000);
+    const revision = decode(commit).get(1) as bigint;
+    const successor = await db.begin(async (tx) => {
+        await tx`SELECT id FROM edge_node WHERE id=${node} FOR UPDATE`;
+        const next = connectProbe(identity, true, 6, [field(23, 1), field(33, 'warn')]);
+        probes.push(next);
+        await until(
+            async () =>
+                (
+                    await tx`SELECT 1 FROM pg_locks WHERE NOT granted
+                    AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`
+                ).length > 0,
+            'successor did not reach the locked node'
+        );
+        // Redis still names the original session. Queue its receipt behind the new Hello.
+        retiring.send(reject ? 34 : 33, reject ? field(1, revision) : commit);
+        await until(
+            async () =>
+                (
+                    await tx`SELECT 1 FROM pg_locks WHERE NOT granted AND EXISTS (
+                    SELECT 1 FROM unnest(pg_blocking_pids(pid)) AS blocker
+                    WHERE pg_backend_pid() = ANY(pg_blocking_pids(blocker)))`
+                ).length > 0,
+            'receipt was not serialized with the pending takeover'
+        );
+        return next;
+    });
+    await successor.expectOpen(successor.helloAck, 'takeover HelloAck missing', 4000);
+    await within(retiring.closed, 4000, 'old owner did not retire');
+    const [row] = await db`SELECT r.status, n.status#>>'{config,state}' AS state,
+        n.status#>>'{log,level}' AS level FROM edge_node n JOIN edge_config_revision r
+        ON n.id=r.node_id WHERE n.id=${node} AND r.revision=${revision.toString()}::bigint`;
+    assert.deepEqual(row, { status: 'pending', state: 'pending', level: 'warn' });
 }
 
 async function lease(probe: Probe) {
@@ -335,6 +439,9 @@ try {
         claimed.owner,
         'old session disturbed its successor'
     );
+    await blockedTaskClaim();
+    await takeoverDuringReceipt(false);
+    await takeoverDuringReceipt(true);
     await configurationExpiry();
     console.log(
         'PASS protocol v6 status reports, correlated HeartbeatAck, native Ping/Pong lease renewal, replacement and silent-peer expiry'

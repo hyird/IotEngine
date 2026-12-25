@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -32,7 +33,7 @@ class AlertRecordService final {
     static ruvia::task<std::vector<service::middleware::LiveCollection::Row>> rows(service::middleware::RequestContext& c, const AlertListQuery& parameters, const AlertRecordChanges& changes, const std::vector<ruvia::uuid>& visibleIds);
     static ruvia::task<void> acknowledge(service::middleware::RequestContext& c, std::string_view id);
     static ruvia::task<void> batchAcknowledge(service::middleware::RequestContext& c, const AlertBatchBody& body);
-    static ruvia::task<std::string> stats(service::middleware::RequestContext& c);
+    static ruvia::task<std::string> stats(service::middleware::RequestContext& c, std::chrono::sys_days day);
 };
 
 } // namespace service::alert

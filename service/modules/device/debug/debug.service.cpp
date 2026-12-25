@@ -12,7 +12,6 @@
 #include <ruvia/db_repository.h>
 #include <ruvia/redis_executor.h>
 
-#include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
@@ -34,19 +33,18 @@ ruvia::task<void> DeviceDebugService::renewLease(ruvia::redis_executor redis, st
 
 ruvia::task<ruvia::model_boxed_array<service::debug::DebugAcquisitionDto>> DeviceDebugService::packets(service::middleware::RequestContext& c, std::string_view id) {
     co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner);
-    co_await renewLease(redis(c), id);
     co_return co_await service::debug::packets(redis(c), message::packet_log::deviceIndexKey(id));
 }
 
 ruvia::task<void> DeviceDebugService::setEnabled(service::middleware::RequestContext& c, std::string_view id, bool enabled) {
     co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner);
-    const auto write = co_await infra::database::commitAndNotify(db(c), [&c, id, enabled](ruvia::db_transaction& transaction) -> ruvia::task<debug::DebugWrite> {
-        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
+    const auto write = co_await infra::database::commitAndNotify(infra::database::onRow<entities::DeviceEntity>(c, id), [&c, id, enabled](ruvia::db_transaction& transaction) -> ruvia::task<debug::DebugWrite> {
         using Link = service::link::entities::LinkEntity;
         using Device = entities::DeviceEntity;
+        ruvia::db_query edge;
+        edge.select(sql::text(Link::column<"edge_node_id">("l").to_expr())).from(Link::table_name(), "l").where(Link::column<"id">("l") == Device::column<"link_id">("d"));
         auto target = transaction.repository<Device>().query_builder("d");
-        target.select({ Device::column<"debug_enabled">("d").select(), Link::column<"edge_node_id">("l").coalesce_text() })
-            .join<Link>(ruvia::db_join_type::inner, "l", Link::column<"id">("l") == Device::column<"link_id">("d"))
+        target.select({ Device::column<"debug_enabled">("d").select(), { "edge_node_id", ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(edge), sql::text("") }) } })
             .where(Device::column<"id">("d") == id && Device::column<"deleted_at">("d").is_null())
             .lock({ .mode_ = ruvia::db_row_lock::update });
         const auto current = co_await target.get_first<entities::DebugState>();

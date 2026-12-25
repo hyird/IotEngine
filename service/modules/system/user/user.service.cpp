@@ -1,5 +1,7 @@
 #include "service/modules/system/user/user.service.h"
 
+#include <algorithm>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -16,6 +18,7 @@
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/dept/dept.service.h"
 #include "service/modules/system/identity/identity.service.h"
+#include "service/modules/system/identity/identity.tables.entity.h"
 #include "service/modules/system/role/role.service.h"
 #include "service/modules/system/user/user.error.h"
 
@@ -24,6 +27,7 @@ namespace service::user {
 namespace {
 
 using Roles = role::RoleService;
+using User = identity::entities::UserEntity;
 using Departments = dept::DeptService;
 
 // 口令散列和等待目标锁都可能挂起，写入时不能沿用中间件先前的权限判断。
@@ -35,11 +39,10 @@ ruvia::task<role::Authority> writer(ruvia::db_transaction& tx, std::string_view 
     co_return actor;
 }
 
-ruvia::task<void> ensureTargetManageable(ruvia::db_transaction& tx, const role::Authority& actor, const identity::Account& target) {
+void ensureTargetManageable(const role::Authority& actor, const identity::Account& target, const role::Authority& held) {
     if (actor.superadmin) {
-        co_return;
+        return;
     }
-    const auto held = co_await Roles::authority(tx, target.id, Roles::Scope::ManagementTarget);
     if (target.username == "admin" || held.superadmin) {
         service::common::fail(service::common::kPermissionDeniedErrorCode, "无权操作超级管理员账号", 403);
     }
@@ -154,11 +157,29 @@ ruvia::task<void> UserService::update(ruvia::context& c, std::string_view id, co
     }
     const bool changed = changes.nickname || changes.phone || changes.email || changes.status || changes.passwordHash || changes.departmentId;
     bool accessChanged = false;
-    const auto revoked = co_await infra::database::commitAndNotify(ruvia::db(c), [&c, id, operatorId, &changes, changed, &body, &accessChanged](ruvia::db_transaction& tx) -> ruvia::task<std::vector<std::string>> {
+    const auto revoked = co_await infra::database::commitAndNotify(infra::database::onRow<User>(c, id), [&c, id, operatorId, &changes, changed, &body, &accessChanged](ruvia::db_transaction& tx) -> ruvia::task<std::vector<std::string>> {
         auto target = co_await identity::lockAccount(tx, id);
-        accessChanged = body.get<"roleIds">() || (changes.status && *changes.status != target.status);
+        accessChanged = changes.status && *changes.status != target.status;
         const auto actor = co_await writer(tx, operatorId, "system:user:edit");
-        co_await ensureTargetManageable(tx, actor, target);
+        const auto& roles = body.get<"roleIds">();
+        if (!actor.superadmin || roles || changes.departmentId) {
+            // The edit form may echo unchanged permissions with a nickname.
+            ruvia::model_array<identity::RoleOptionDto> previous;
+            const auto held = co_await Roles::authority(tx, target.id, Roles::Scope::ManagementTarget, roles ? &previous : nullptr);
+            ensureTargetManageable(actor, target, held);
+            if (changes.departmentId && held.departmentId != *changes.departmentId) {
+                accessChanged = true;
+            }
+            if (roles && !accessChanged) {
+                std::set<std::string_view> assigned;
+                for (const auto& role : previous) {
+                    assigned.insert(role.get<"id">()->view());
+                }
+                accessChanged = assigned.size() != roles->size() || std::ranges::any_of(*roles, [&](const auto& role) {
+                                    return !assigned.contains(role.view());
+                                });
+            }
+        }
         if (target.username == "admin" && changes.status && *changes.status != "enabled") {
             service::common::fail(12003, "内置管理员不能被禁用", 400);
         }
@@ -186,8 +207,10 @@ ruvia::task<void> UserService::update(ruvia::context& c, std::string_view id, co
                                                                        if (accessChanged) {
                                                                            common::changed(c, message::vpn::kHubReleaseTopic);
                                                                        }
-                                                                       if (changed || body.get<"roleIds">()) {
+                                                                       if (accessChanged || changes.revokesSessions()) {
                                                                            common::changed(c, message::live::topic::kAuth);
+                                                                       } else if (changes.nickname || changes.phone || changes.email) {
+                                                                           common::changed(c, message::live::topic::kUserProfile, id);
                                                                        }
                                                                    });
     if (!revoked.empty()) {
@@ -196,7 +219,7 @@ ruvia::task<void> UserService::update(ruvia::context& c, std::string_view id, co
 }
 
 ruvia::task<void> UserService::remove(ruvia::context& c, std::string_view id, std::string_view operatorId) {
-    const auto revoked = co_await infra::database::commitAndNotify(ruvia::db(c), [&c, id, operatorId](ruvia::db_transaction& tx) -> ruvia::task<std::vector<std::string>> {
+    const auto revoked = co_await infra::database::commitAndNotify(infra::database::onRow<User>(c, id), [&c, id, operatorId](ruvia::db_transaction& tx) -> ruvia::task<std::vector<std::string>> {
         auto target = co_await identity::lockAccount(tx, id);
         if (target.id == operatorId) {
             service::common::fail(12004, "不能删除当前登录用户", 400);
@@ -205,7 +228,10 @@ ruvia::task<void> UserService::remove(ruvia::context& c, std::string_view id, st
             service::common::fail(12004, "内置管理员不能删除", 400);
         }
         const auto actor = co_await writer(tx, operatorId, "system:user:delete");
-        co_await ensureTargetManageable(tx, actor, target);
+        if (!actor.superadmin) {
+            const auto held = co_await Roles::authority(tx, target.id, Roles::Scope::ManagementTarget);
+            ensureTargetManageable(actor, target, held);
+        }
         co_await identity::deleteAccount(tx, target.id);
         co_return co_await auth::AuthService::revokeUserSessions(tx, c.worker_state<service::common::UuidV7State>(), target.id);
     },

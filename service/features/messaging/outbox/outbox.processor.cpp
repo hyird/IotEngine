@@ -4,6 +4,9 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -18,16 +21,15 @@
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
-#include <ruvia/decimal_text.h>
-#include <ruvia/model_scalars.h>
+#include <ruvia/model_json.h>
 #include <ruvia/operation_options.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/timeout_duration.h>
 #include <ruvia/web_worker.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/command/command.port.h"
-#include "service/common/edge/operations.port.h"
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
@@ -43,29 +45,27 @@
 #include "service/features/packet_log/expiry/expiry.processor.h"
 #include "service/infra/database/commit.h"
 #include "service/infra/logging/log.h"
+#include "service/infra/worker/task_group.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/system/outbox/outbox.tables.entity.h"
 
 namespace service::messaging::outbox {
 namespace {
 using Outbox = service::system::entities::OutboxEventEntity;
-constexpr int kBatchActions = 100;
-constexpr int kBatchBytes = 4 * 1024 * 1024;
+constexpr std::size_t kMaxActions = 100;
+constexpr std::size_t kPage = 32;
+constexpr std::size_t kBatchBytes = 4 * 1024 * 1024;
 constexpr auto kClaimLease = std::chrono::seconds(60);
 
-auto ownsClaim(std::string_view claimId) {
-    return (Outbox::column<"claim_id">() == claimId) && Outbox::column<"published_at">().is_null() &&
-        Outbox::column<"dead_lettered_at">().is_null() && Outbox::column<"available_at">().to_expr() > ruvia::pg_expr::clock_timestamp();
-}
+struct Action final {
+    std::string id;
+    std::string type;
+    std::string aggregate;
+    std::string target;
+    std::string data;
+};
 
-auto retryOutboxUpdate(ruvia::db_executor& transaction, std::string_view eventId, std::string_view publishError) {
-    const auto attempts = Outbox::column<"attempts">();
-    const auto seconds = ruvia::db_expr::least({ ruvia::db_expr::value(300), (ruvia::db_expr::call("int8shl", { (ruvia::db_expr::value(1)).cast(ruvia::db_data_type::big_int), ruvia::db_expr::least({ attempts.to_expr(), ruvia::db_expr::value(8) }) })).cast(ruvia::db_data_type::integer) });
-    const std::vector<ruvia::pg_named_argument> intervalArgs{ { "secs", seconds } };
-    auto retryBuilder = transaction.template repository<Outbox>().update_builder();
-    retryBuilder.set(Outbox::column<"claim_id">().set_null()).set(attempts.increment(1)).set(Outbox::column<"last_error">().set(publishError)).set(Outbox::column<"available_at">().set(ruvia::db_expr::now() + ruvia::pg_expr::call("make_interval", {}, intervalArgs))).set(Outbox::column<"dead_lettered_at">().set(ruvia::db_expr::case_when({ { attempts.to_expr() + 1 >= 20, ruvia::db_expr::now() } }, ruvia::db_expr::column(Outbox::column<"dead_lettered_at">().name())))).and_where(ruvia::db_expr::column(Outbox::column<"id">().name()) == (ruvia::db_expr::value(eventId)).cast(ruvia::db_data_type::uuid));
-    return retryBuilder;
-}
+RUVIA_MODEL(Outcome, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(error, ruvia::model_string));
 
 // 待投递和死信各有部分索引，队列通常只有几行，直接计数即可。
 auto outboxMetricsQuery(ruvia::db_executor database) {
@@ -85,22 +85,14 @@ auto outboxMetricsQuery(ruvia::db_executor database) {
     return query;
 }
 
-ruvia::task<void> publishEvent(ruvia::web_worker_context& context, ruvia::db_row row, std::string_view claimId) {
-    const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-    const auto eventId = row.at("id").raw_text().value();
-    const auto eventType = row.at("event_type").raw_text().value();
-    const auto aggregate = row.at("aggregate_type").raw_text().value();
-    const auto aggregateId = row.at("aggregate_id").raw_text().value();
+ruvia::task<void> publishEvent(ruvia::web_worker_context& context, const Action& action, std::string_view claimId) {
+    const auto& [eventId, eventType, aggregate, aggregateId, data] = action;
     if (eventType == message::packet_log::kExpireEvent) {
         co_await packet_log::expireDebug(context, eventId, claimId, aggregate, aggregateId);
         co_return;
     }
     if (eventType == common::kEdgeSnapshotEvent && aggregate == "edge_node") {
         (void)co_await common::queueEdgeSnapshot(context, eventId);
-        co_return;
-    }
-    if (eventType == common::kEdgeTaskEvent && aggregate == "edge_node") {
-        co_await common::requirePort<common::EdgeNodePort>(context, "Edge operation port is not registered").deliverTask(context, aggregateId);
         co_return;
     }
     if (eventType == common::kDiscardEdgeCommand && aggregate == "edge_command") {
@@ -111,6 +103,7 @@ ruvia::task<void> publishEvent(ruvia::web_worker_context& context, ruvia::db_row
         if (!ruvia::uuid::try_parse(aggregateId)) {
             throw std::invalid_argument("invalid revocation target");
         }
+        const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
         const auto channel = message::live::authRevokeChannel(identity.channels);
         const auto payload = message::live::encodeAuthRevoke(aggregate, aggregateId);
         if (!(co_await ruvia::redis(context).publish(channel, payload))) {
@@ -119,7 +112,7 @@ ruvia::task<void> publishEvent(ruvia::web_worker_context& context, ruvia::db_row
         co_return;
     }
     if (aggregate == message::vpn::kOutboxAggregate && eventType == message::vpn::kEdgeCapabilityOperation) {
-        const auto parsed = ruvia::parse_json<message::vpn::EdgeCapability>(row.at("data").raw_text().value_or("{}"));
+        const auto parsed = ruvia::parse_json<message::vpn::EdgeCapability>(data);
         if (!parsed.has_value()) {
             throw std::invalid_argument("invalid edge capability request");
         }
@@ -128,7 +121,7 @@ ruvia::task<void> publishEvent(ruvia::web_worker_context& context, ruvia::db_row
         co_return;
     }
     if (aggregate == message::vpn::kOutboxAggregate && eventType == message::vpn::kEdgeConfigResultOperation) {
-        const auto parsed = ruvia::parse_json<message::vpn::EdgeConfigResult>(row.at("data").raw_text().value_or("{}"));
+        const auto parsed = ruvia::parse_json<message::vpn::EdgeConfigResult>(data);
         if (!parsed.has_value()) {
             throw std::invalid_argument("invalid edge configuration result");
         }
@@ -153,81 +146,147 @@ void OutboxProcessor::recordPublished(std::uint64_t count) {
     published();
 }
 
-ruvia::task<OutboxProcessor::Batch> OutboxProcessor::advance(ruvia::web_worker_context& context, Lane lane, Acknowledgements& previous, bool admit) {
-    Batch batch{};
-    if (admit) {
-        batch.claimId = infra::nextUuidV7(context.worker_state<common::UuidV7State>());
+struct OutboxProcessor::Batch final {
+    std::string resource;
+    std::string claim;
+    Clock::time_point expires;
+    std::vector<Action> rows;
+    std::size_t bytes{};
+    Queues::Actions* window{};
+
+    // active 只借用稳定地址的 resource。包括 spawn 失败、取消和结算退出在内均归还名额。
+    ~Batch() {
+        if (window) {
+            {
+                const std::lock_guard lock(window->mutex);
+                window->active.erase(resource);
+                window->bytes -= bytes;
+                window->count -= rows.size();
+            }
+            window->signal.request();
+        }
+    }
+};
+
+ruvia::task<OutboxProcessor::Deadline> OutboxProcessor::advance(ruvia::web_worker_context& context, Lane lane, ruvia::task_group& tasks, ruvia::stop_token stop) {
+    auto& actions = lane == Lane::Business ? queues_.business : queues_.vpn;
+    ruvia::model_array<ruvia::model_string> busy;
+    std::size_t slots;
+    std::size_t bytes;
+    {
+        const std::lock_guard lock(actions.mutex);
+        if (actions.count >= kMaxActions || actions.bytes >= kBatchBytes) {
+            co_return std::nullopt;
+        }
+        slots = (std::min)(kMaxActions - actions.count, kPage);
+        bytes = kBatchBytes - actions.bytes;
+        busy.reserve(actions.active.size());
+        for (const auto key : actions.active) {
+            busy.emplace_back(key);
+        }
+    }
+    const auto claim = infra::nextUuidV7(context.worker_state<common::UuidV7State>());
+    const auto excluded = ruvia::to_json(busy);
+    constexpr auto contention = std::chrono::milliseconds(25);
+    for (int offset = 0; !stop.stop_requested(); offset += static_cast<int>(slots)) {
         observability_.incrementCounter("iot_engine_outbox_dispatch_checks_total");
+        const auto expires = Clock::now() + kClaimLease;
+        const auto rows = co_await ruvia::db(context).query(kAdvanceOutbox, lane == Lane::Vpn, excluded, static_cast<int>(slots), claim, static_cast<int>(kClaimLease.count()), static_cast<std::int64_t>(bytes), busy.empty(), offset);
+        if (rows.front().at("id").is_null()) {
+            const auto delay = rows.front().at("delay").as<std::int64_t>();
+            if (delay && rows.front().at("full_due").as<bool>().value()) {
+                continue;
+            }
+            if (offset) {
+                co_return Clock::now() + contention;
+            }
+            if (delay) {
+                co_return ruvia::deadline_after((std::max)(contention, std::chrono::milliseconds(*delay)));
+            }
+            co_return std::nullopt;
+        }
+
+        std::map<std::string_view, std::unique_ptr<Batch>> groups;
+        for (const auto row : rows) {
+            const auto key = row.at("resource").raw_text().value();
+            auto& group = groups[key];
+            if (!group) {
+                group = std::make_unique<Batch>();
+                group->resource = key;
+                group->claim = claim;
+                group->expires = expires;
+            }
+            group->bytes += static_cast<std::size_t>(row.at("bytes").as<std::int32_t>().value());
+            group->rows.push_back({ row.at("id").as<std::string>().value(), row.at("event_type").as<std::string>().value(), row.at("aggregate_type").as<std::string>().value(), row.at("aggregate_id").as<std::string>().value(), row.at("data").as<std::string>().value_or("") });
+        }
+        for (auto& [key, batch] : groups) {
+            if (stop.stop_requested()) {
+                break;
+            }
+            {
+                const std::lock_guard lock(actions.mutex);
+                actions.active.insert(batch->resource);
+                actions.count += batch->rows.size();
+                actions.bytes += batch->bytes;
+                batch->window = &actions;
+            }
+            tasks.spawn(publish(context, std::move(batch), stop));
+        }
+        // 尚未取出的截止不依赖任何一组投递完成。
+        co_return Clock::now();
     }
-    // 连接出错时仍按原 claim 和 ID 重试结算。只有读取到提交结果才释放这批确认。
-    if (!previous.empty() && previous.ids.back() != '}') {
-        previous.ids.push_back('}');
-    }
-    const auto claim = [](const std::string& id) {
-        return id.empty() ? ruvia::db_value(nullptr) : ruvia::db_value(std::string_view(id));
-    };
-    const int limit = !admit ? 0 : lane == Lane::Vpn ? 1
-                                                     : kBatchActions;
-    // 从发出请求前计时。即便连接池或同步提交耗时过长，也不能在租约后开始外部动作。
-    batch.started = Clock::now();
-    const auto ids = previous.empty() ? std::string_view("{}") : std::string_view(previous.ids);
-    auto rows = co_await ruvia::db(context).query(kAdvanceOutbox, ids, claim(previous.claimId), lane == Lane::Vpn, limit, claim(batch.claimId), static_cast<int>(kClaimLease.count()), kBatchBytes);
-    const auto first = rows.front();
-    if (!previous.empty()) {
-        previous.ids.clear();
-        recordPublished(static_cast<std::uint64_t>(first.at("acked").as<std::int64_t>().value()));
-    }
-    previous.claimId.clear();
-    if (!first.at("id").is_null()) {
-        batch.rows.emplace(std::move(rows));
-    } else if (const auto delay = first.at("delay").as<std::int64_t>()) {
-        // 到期却未认领到的行被其他事务锁住，解锁本身没有通知。
-        batch.deadline = ruvia::deadline_after(std::chrono::milliseconds((std::max)(std::int64_t{ 25 }, *delay)));
-    }
-    co_return batch;
+    co_return std::nullopt;
 }
 
-ruvia::task<void> OutboxProcessor::publish(ruvia::web_worker_context& context, Batch& batch, Acknowledgements& published, const ruvia::stop_token& stop) {
-    auto database = ruvia::db(context);
-    const auto& rows = *batch.rows;
-    published.claimId = std::move(batch.claimId);
-    // 只有数据库返回的规范 UUID，直接拼为一个数组参数。行视图仅借用本批的结果缓冲区。
-    published.ids.reserve(rows.size() * 37 + 1);
-    const auto append = [](std::string& ids, std::string_view id) {
-        ids.push_back(ids.empty() ? '{' : ',');
-        ids.append(id);
-    };
-    for (const auto row : rows) {
-        if (stop.stop_requested() || Clock::now() >= batch.started + kClaimLease) {
-            break;
-        }
-        std::optional<std::string> failure;
-        try {
-            co_await publishEvent(context, row, published.claimId);
-        } catch (const std::exception& error) {
-            if (!context.worker().accepting()) {
-                throw;
-            }
-            failure.emplace(error.what());
-        }
-        const auto id = row.at("id").raw_text().value();
-        if (failure) {
-            auto retry = retryOutboxUpdate(database, id, *failure);
-            retry.and_where(ownsClaim(published.claimId));
+ruvia::task<void> OutboxProcessor::publish(ruvia::web_worker_context& context, std::unique_ptr<Batch> batch, ruvia::stop_token stop) {
+    auto row = batch->rows.begin();
+    while (row != batch->rows.end() && !stop.stop_requested() && Clock::now() < batch->expires) {
+        ruvia::model_array<Outcome> completed;
+        completed.reserve(static_cast<std::size_t>(batch->rows.end() - row));
+        const auto flushAt = Clock::now() + std::chrono::milliseconds(5);
+        do {
+            auto& outcome = completed.emplace_back();
+            outcome.set<"id">(row->id);
             try {
-                if ((co_await retry.execute()).affected_rows()) {
-                    observability_.incrementCounter("iot_engine_outbox_publish_retries_total");
-                    queues_.metrics.request();
+                co_await publishEvent(context, *row, batch->claim);
+            } catch (const std::exception& error) {
+                if (infra::workerCancelled(context, error)) {
+                    co_return;
                 }
-            } catch (...) {
-                // 最后一次失败可能已写成死信，此后再也没有派发截止。
-                if (infra::database::commitUncertain(std::current_exception())) {
-                    queues_.metrics.request();
-                }
-                throw;
+                outcome.set<"error">(error.what());
             }
-        } else {
-            append(published.ids, id);
+            ++row;
+        } while (row != batch->rows.end() && !stop.stop_requested() && Clock::now() < (std::min)(flushAt, batch->expires));
+        const auto receipts = ruvia::to_json(completed);
+        bool uncertain = false;
+        while (context.worker().accepting()) {
+            try {
+                const auto result = co_await ruvia::db(context).query(kSettleOutbox, receipts, batch->claim);
+                const auto publishedCount = result.front().at("published").as<std::uint64_t>().value();
+                const auto failed = result.front().at("failed").as<std::uint64_t>().value();
+                if (publishedCount) {
+                    recordPublished(publishedCount);
+                } else if (uncertain) {
+                    // 重交取得原事件行锁后才可重读；上次提交的成功/死信不会再出现在 RETURNING 中。
+                    published();
+                }
+                if (failed) {
+                    observability_.incrementCounter("iot_engine_outbox_publish_retries_total", failed);
+                    queues_.metrics.request();
+                }
+                break;
+            } catch (const std::exception& error) {
+                if (infra::workerCancelled(context, error)) {
+                    co_return;
+                }
+                uncertain |= infra::database::commitUncertain(std::current_exception());
+                observability_.incrementCounter("iot_engine_outbox_dispatch_failures_total");
+                LOG_WARN << "outbox settlement failed: " << error.what();
+            }
+            // 首次投递已完成，重试只提交原认领的结果。停机时允许最后一次写回。
+            if (co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop) != ruvia::sleep_status::elapsed) {
+                co_return;
+            }
         }
     }
 }

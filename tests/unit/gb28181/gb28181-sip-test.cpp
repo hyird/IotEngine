@@ -817,10 +817,26 @@ ruvia::task<bool> issueControl(SipServer& server, const std::string& device, std
 void verifyMixedTransportOwnership(service::common::UuidV7State& uuidState, SipConfig sip, const MediaConfig& media, const std::shared_ptr<ZlmSdk>& zlm, const ruvia::event_loop_ref& loop, asio::io_context& io) {
     const std::string moved = "34020000001320000071";
     const std::string datagram = "34020000001320000072";
+    const std::string sibling = "34020000001320000073";
     const auto host = asio::ip::address_v4::loopback();
     sip.transport = "both";
     sip.port = reserveLocalPort();
-    DeviceRegistry devices;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::uint64_t retiredMoved{};
+    bool retiredSibling{};
+    DeviceRegistry devices([&](const Device& device, DeviceChange change) {
+        if (change != DeviceChange::Status || device.online) {
+            return;
+        }
+        const std::lock_guard lock(mutex);
+        if (device.id == moved) {
+            retiredMoved = device.sessionGeneration;
+        } else if (device.id == sibling) {
+            retiredSibling = true;
+        }
+        changed.notify_one();
+    });
     auto server = std::make_shared<SipServer>(uuidState, sip, media, devices, zlm, loop);
     server->start();
     try {
@@ -952,9 +968,54 @@ void verifyMixedTransportOwnership(service::common::UuidV7State& uuidState, SipC
         },
                                               std::chrono::seconds(3));
         require(fence && fence->statusCode == 405, "cancelled TCP command reached the wire before the next OPTIONS response");
+
+        require(tcpExchange(sipRegister(port, 7, nonce, sibling)) == 200, "second TCP registration failed");
         onSipWorker(loop, [&] {
-            server->invalidateDevice(moved, current);
+            require(server->sendPtzControl(moved, moved, "left", 20) && server->sendPtzControl(sibling, sibling, "right", 30), "shared transport refused ordered PTZ commands");
         });
+        for (const auto& expected : { moved, sibling }) {
+            const auto packet = receiveSipMatching(readFrame, [](const SipMessage& frame) {
+                return !xmlValue(frame.body, "PTZCmd").empty();
+            },
+                                                   std::chrono::seconds(3));
+            require(packet && xmlValue(packet->body, "DeviceID") == expected, "shared TCP writer reordered or interleaved two devices' frames");
+        }
+
+        require(udpExchange(sipRegister(port, 8, nonce, moved, {}, "00000004")).statusCode == 200, "device did not migrate off shared TCP");
+        require(tcpExchange(sipKeepalive(port, sibling)) == 200 && tcpExchange(sipKeepalive(port, moved)) == 403, "migration closed a sibling or kept the old route");
+        require(tcpExchange(sipRegister(port, 9, nonce, moved, {}, "00000005")) == 200, "return to shared TCP failed");
+        require(tcpExchange(sipRegister(port, 10, nonce, moved, {}, "00000006", "test-cnonce", 0)) == 200, "shared TCP unregister was not acknowledged");
+        require(tcpExchange(sipKeepalive(port, sibling)) == 200 && tcpExchange(sipKeepalive(port, moved)) == 403, "unregister affected the wrong TCP registration");
+
+        require(tcpExchange(sipRegister(port, 11, nonce, moved, {}, "00000007", "test-cnonce", 1)) == 200, "short-lived shared registration failed");
+        const auto expiring = onSipWorker(loop, [&] {
+            return devices.findRouteSnapshot(moved)->sessionGeneration;
+        });
+        {
+            std::unique_lock lock(mutex);
+            require(changed.wait_for(lock, std::chrono::seconds(3), [&] {
+                return retiredMoved == expiring;
+            }) && !retiredSibling,
+                    "expiry did not retire just the short-lived registration");
+        }
+        require(tcpExchange(sipKeepalive(port, sibling)) == 200 && tcpExchange(sipKeepalive(port, moved)) == 403, "expiry disconnected another device on the same TCP socket");
+        require(tcpExchange(sipRegister(port, 12, nonce, moved, {}, "00000008")) == 200, "re-registration failed after expiry");
+        onSipWorker(loop, [&] {
+            server->invalidateDevice(moved, devices.findRouteSnapshot(moved)->sessionGeneration);
+        });
+        require(tcpExchange(sipKeepalive(port, sibling)) == 200, "cross-Worker handoff closed the sibling's TCP socket");
+        require(tcpExchange(sipRegister(port, 13, nonce, moved, {}, "00000009")) == 200, "shared registration failed before EOF");
+        const auto ending = onSipWorker(loop, [&] {
+            return devices.findRouteSnapshot(moved)->sessionGeneration;
+        });
+        tcp.shutdown(asio::ip::tcp::socket::shutdown_send);
+        {
+            std::unique_lock lock(mutex);
+            require(changed.wait_for(lock, std::chrono::seconds(3), [&] {
+                return retiredMoved == ending && retiredSibling;
+            }),
+                    "TCP EOF did not retire all attached registrations");
+        }
         require(udpExchange(sipKeepalive(port, datagram)).statusCode == 200, "closing TCP disconnected an unrelated UDP registration on the same endpoint");
     } catch (...) {
         server->stop();
@@ -1361,7 +1422,7 @@ int main() {
         require(firstTcp && firstTcp->sessionGeneration != changedPeerGeneration->sessionGeneration, "UDP to TCP handoff retained the UDP generation");
         generationRegistry.upsertRegistration("generation-device", "127.0.0.1:5061", { .tcpConnectionId = 2 });
         const auto nextTcp = generationRegistry.findRouteSnapshot("generation-device");
-        require(nextTcp && nextTcp->sessionGeneration != firstTcp->sessionGeneration && generationRegistry.onlineDeviceIds(1).empty(), "reused TCP address retained the previous connection identity");
+        require(nextTcp && nextTcp->sessionGeneration != firstTcp->sessionGeneration && nextTcp->registration.tcpConnectionId == 2, "reused TCP address retained the previous connection identity");
 
         pool.start();
         auto loop = pool.loop(0);

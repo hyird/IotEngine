@@ -21,7 +21,6 @@
 #include <ruvia/redis_executor.h>
 
 #include "service/common/command/command.port.h"
-#include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/edge/operations.port.h"
@@ -35,6 +34,7 @@
 #include "service/features/edge/config_snapshot/status.internal.h"
 #include "service/features/edge/gateway/gateway.entity.h"
 #include "service/features/edge/gateway/gateway.types.h"
+#include "service/features/edge/node_snapshot/node_snapshot.entity.h"
 #include "service/features/edge/task_result/task_result.entity.h"
 #include "service/infra/database/commit.h"
 #include "service/infra/worker/uuid_v7.h"
@@ -81,27 +81,29 @@ ruvia::task<void> VpnTaskEvents::expireVpn(
     const auto id = service::common::uuidText(requestIdBytes);
     const auto version = std::to_string(configVersion);
     const auto epoch = std::to_string(identity.epoch);
-    std::string networkId;
-    const auto expire = [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        // Same lock order as publication. A completed receipt, a replacement
-        // session's claim or a newer revision makes a late timer a no-op.
-        co_await ruvia::pg_transaction(transaction).advisory_lock(message::lock::kVpnAddressAllocation);
+    const auto expire = [&](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+        // 发布与超时均先锁实际冲突的 peer，再按原会话、版本及状态结算任务。
+        const auto request = Task::column<"request">().to_expr();
+        const auto match = Task::column<"id">() == id &&
+            Task::column<"node_id">() == identity.nodeId &&
+            Task::column<"task_type">() == "vpn" &&
+            Task::column<"status">() == "running" &&
+            ruvia::pg_expr::json_text_equals(request, "sessionEpoch", epoch) &&
+            ruvia::pg_expr::json_text_equals(request, "configVersion", version);
+        ruvia::db_query target;
+        target.select(ruvia::pg_expr::json_get_text(request, "peerId")).from(Task::table_name()).where(match);
+        using Node = service::edge_node::entities::EdgeNodeEntity;
         auto current = transaction.repository<Peer>().query_builder("peer");
-        const auto request = Task::column<"request">("task").to_expr();
-        current.select({ Peer::column<"id">("peer").select(), Peer::column<"network_id">("peer").select(), Task::column<"created_by">("task").as("config_pending_by") })
-            .join<Task>(ruvia::db_join_type::inner, "task", Task::column<"node_id">("task") == Peer::column<"edge_node_id">("peer"))
-            .where(Task::column<"id">("task") == id)
-            .and_where(Task::column<"node_id">("task") == identity.nodeId)
-            .and_where(Task::column<"task_type">("task") == "vpn")
-            .and_where(Task::column<"status">("task") == "running")
-            .and_where(ruvia::pg_expr::json_text_equals(request, "sessionEpoch", epoch))
-            .and_where(ruvia::pg_expr::json_text_equals(request, "configVersion", version))
-            .and_where(ruvia::pg_expr::json_get_text(request, "peerId") == text(Peer::column<"id">("peer").to_expr()))
-            .and_where(ruvia::pg_expr::json_get_text(request, "configVersion") == text(Peer::column<"config_revision">("peer").to_expr()))
+        current.select({ Peer::column<"id">("peer").select() })
+            .join<Node>(ruvia::db_join_type::inner, "node", Node::column<"id">("node") == Peer::column<"edge_node_id">("peer"))
+            .where(Peer::column<"edge_node_id">("peer") == identity.nodeId)
+            .and_where(text(Peer::column<"id">("peer").to_expr()) == ruvia::db_expr::subquery(target))
+            .and_where(text(Peer::column<"config_revision">("peer").to_expr()) == text(version))
+            .and_where(persistence::helloEpoch(identity.epoch, "node"))
             .lock({ .mode_ = ruvia::db_row_lock::update });
-        auto peer = co_await current.get_first();
+        const auto peer = co_await current.get_scalar<std::string>();
         if (!peer) {
-            co_return;
+            co_return false;
         }
         VpnTaskResult receipt;
         receipt.set<"configVersion">(configVersion)
@@ -113,23 +115,27 @@ ruvia::task<void> VpnTaskEvents::expireVpn(
             .set(Task::column<"result">().set(ruvia::db_expr::value(json).cast(ruvia::db_data_type::jsonb)))
             .set(Task::column<"updated_at">().set_now())
             .set(Task::column<"completed_at">().set_now())
-            .where(Task::column<"id">() == id);
-        (void)co_await fail.execute();
+            .where(match)
+            .and_where(ruvia::pg_expr::json_text_equals(request, "peerId", *peer))
+            .returning({ Task::column<"created_by">().select() });
+        const auto expired = co_await fail.get_first();
+        if (!expired) {
+            co_return false;
+        }
 
         // This is idempotent configuration, not a physical device command.
         // Recompute current demand at delivery rather than replaying old bytes.
         auto reserve = transaction.repository<Peer>().update_builder();
         reserve.set(Peer::column<"config_revision">().increment(1))
-            .set(Peer::column<"config_pending_by">().set(peer->get<"config_pending_by">()))
+            .set(Peer::column<"config_pending_by">().set(expired->get<"created_by">()))
             .set(Peer::column<"updated_at">().set_now())
-            .where(Peer::column<"id">() == peer->get<"id">());
+            .where(Peer::column<"id">() == *peer);
         (void)co_await reserve.execute();
-        networkId = std::move(*peer).take<"network_id">();
+        co_return true;
     };
-    co_await infra::database::commitAndNotify(ruvia::db(context), expire, [&] {
-        if (!networkId.empty()) {
+    (void)co_await infra::database::commitAndNotify(infra::database::onRow<Task>(context, id), expire, [&](bool expired) {
+        if (expired) {
             common::changed(context, message::vpn::kHubReleaseTopic);
-            common::changed(context, message::live::topic::kVpn, networkId);
             common::changed(context, message::live::topic::kEdge, identity.nodeId);
         }
     });
@@ -223,7 +229,7 @@ namespace {
 // Their results only advance the issuing node's existing task.
 ruvia::task<void> updateControlTask(
     ruvia::upgraded_context& context,
-    std::string_view nodeId,
+    const gateway::ConnectionIdentity& identity,
     std::string_view requestId,
     ruvia::db_predicate taskType,
     std::string_view status,
@@ -234,6 +240,7 @@ ruvia::task<void> updateControlTask(
     }
     using Task = service::edge_node::entities::EdgeTaskEntity;
     using service::common::database::uuid;
+    const auto& nodeId = identity.nodeId;
     const auto id = service::common::uuidText(requestId);
     const bool completed = status == "succeeded" || status == "failed";
     auto update = ruvia::db(context).repository<Task>().update_builder();
@@ -244,6 +251,7 @@ ruvia::task<void> updateControlTask(
         .where(Task::column<"id">().to_expr() == uuid(id))
         .and_where(Task::column<"node_id">().to_expr() == uuid(nodeId))
         .and_where(taskType)
+        .and_where(persistence::ownsNode(identity))
         .and_where(Task::column<"status">().not_in({ "succeeded", "failed" }));
     if ((co_await update.execute()).affected_rows() != 0) {
         common::changed(context, message::live::topic::kEdge, nodeId);
@@ -254,7 +262,7 @@ ruvia::task<void> updateControlTask(
 
 ruvia::task<void> TaskResultProjection::saveNetworkResult(
     ruvia::upgraded_context& context,
-    std::string_view nodeId,
+    const gateway::ConnectionIdentity& identity,
     const pb::NetworkConfigResult& result
 ) {
     using Task = service::edge_node::entities::EdgeTaskEntity;
@@ -262,7 +270,7 @@ ruvia::task<void> TaskResultProjection::saveNetworkResult(
     using service::common::database::text;
     return updateControlTask(
         context,
-        nodeId,
+        identity,
         result.request_id(),
         Task::column<"task_type">() == "network" &&
             gateway::deliveredControl(Task::column<"status">(), Task::column<"request">().to_expr(), std::nullopt),
@@ -273,7 +281,7 @@ ruvia::task<void> TaskResultProjection::saveNetworkResult(
 
 ruvia::task<void> TaskResultProjection::saveModemResult(
     ruvia::upgraded_context& context,
-    std::string_view nodeId,
+    const gateway::ConnectionIdentity& identity,
     const pb::ModemControlResult& result
 ) {
     using service::common::database::text;
@@ -293,7 +301,7 @@ ruvia::task<void> TaskResultProjection::saveModemResult(
     }
     return updateControlTask(
         context,
-        nodeId,
+        identity,
         result.request_id(),
         service::edge_node::entities::EdgeTaskEntity::column<"task_type">() == "modem",
         status,
@@ -303,13 +311,13 @@ ruvia::task<void> TaskResultProjection::saveModemResult(
 
 ruvia::task<void> TaskResultProjection::savePlatformResult(
     ruvia::upgraded_context& context,
-    std::string_view nodeId,
+    const gateway::ConnectionIdentity& identity,
     const pb::PlatformConfigResult& result
 ) {
     using service::common::database::text;
     return updateControlTask(
         context,
-        nodeId,
+        identity,
         result.request_id(),
         service::edge_node::entities::EdgeTaskEntity::column<"task_type">().in({ "platform_upsert", "platform_delete" }),
         result.success() ? "succeeded" : "failed",
@@ -352,6 +360,7 @@ ruvia::task<void> TaskResultProjection::saveVpnResult(
         // Legacy tasks can predate session stamping. Once a claim has an
         // epoch, even a duplicate receipt must belong to that exact session.
         const auto match = Task::column<"id">() == id &&
+            persistence::ownsNode(identity) &&
             Task::column<"node_id">() == nodeId &&
             Task::column<"task_type">() == "vpn" &&
             ruvia::pg_expr::json_text_equals(request, "configVersion", version) &&
@@ -387,7 +396,7 @@ ruvia::task<void> TaskResultProjection::saveVpnResult(
             outcome.enqueued = true;
         }
     };
-    co_await infra::database::commitAndNotify(ruvia::db(context), project, [&] {
+    co_await infra::database::commitAndNotify(infra::database::onRow<service::edge_node::entities::EdgeNodeEntity>(context, nodeId), project, [&] {
         if (outcome.enqueued) {
             common::vpnOutboxReady(context);
         }
@@ -436,13 +445,17 @@ ruvia::task<void> TaskResultProjection::saveFirmwareResult(
         .set<"totalBytes">(result.total_bytes());
     const auto json = ruvia::to_json(receipt);
     auto queryBuilder = ruvia::db(context).repository<Task>().update_builder();
+    // 升级前的任务没有投递代次；第一份合法进度就是它唯一的归属凭据。
+    const auto epoch = service::common::database::text(std::to_string(identity.epoch));
     queryBuilder.set(Task::column<"status">().set(std::string_view(status)))
+        .set(Task::column<"request">().set(ruvia::pg_expr::jsonb_set(Task::column<"request">().to_expr(), { "sessionEpoch" }, ruvia::db_expr::call("to_jsonb", { epoch }))))
         .set(Task::column<"result">().set(ruvia::db_expr::value(json).cast(ruvia::db_data_type::jsonb)))
         .set(Task::column<"updated_at">().set_now())
         .set(Task::column<"completed_at">().set(completed ? ruvia::db_expr::now() : ruvia::db_expr::null()))
         .where(Task::column<"id">() == id)
         .and_where(Task::column<"node_id">() == nodeId)
         .and_where(Task::column<"task_type">() == "firmware")
+        .and_where(persistence::ownsNode(identity))
         .and_where(gateway::deliveredControl(Task::column<"status">(), Task::column<"request">().to_expr(), identity.epoch));
     const auto updated = co_await queryBuilder.execute();
     if (updated.affected_rows() != 0) {
@@ -453,7 +466,8 @@ ruvia::task<void> TaskResultProjection::saveFirmwareResult(
     }
 }
 
-ruvia::task<void> TaskResultProjection::saveConfigApplied(ruvia::upgraded_context& context, std::string_view nodeId, const pb::ConfigApplied& result) {
+ruvia::task<void> TaskResultProjection::saveConfigApplied(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, const pb::ConfigApplied& result) {
+    const auto& nodeId = identity.nodeId;
     if (result.revision() == 0 || result.revision() > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
         result.sha256().size() != ruvia::sha256_digest_size) {
         co_return;
@@ -473,6 +487,8 @@ ruvia::task<void> TaskResultProjection::saveConfigApplied(ruvia::upgraded_contex
         .where(Revision::column<"node_id">().to_expr() == uuid(nodeId))
         .and_where(Revision::column<"revision">().to_expr() == revisionValue)
         .and_where(Revision::column<"sha256">().to_expr() == std::string_view(digest))
+        .and_where(Revision::column<"status">().to_expr() == "pending")
+        .and_where(persistence::ownsNode(identity, ruvia::db_row_lock::update))
         .returning({ Revision::column<"node_id">().to_expr() });
 
     const auto status = Node::column<"status">().to_expr();
@@ -495,8 +511,9 @@ ruvia::task<void> TaskResultProjection::saveConfigApplied(ruvia::upgraded_contex
     }
 }
 
-ruvia::task<void> TaskResultProjection::saveConfigRejected(ruvia::upgraded_context& context, std::string_view nodeId, const pb::ConfigRejected& result) {
-    if (result.revision() == 0) {
+ruvia::task<void> TaskResultProjection::saveConfigRejected(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, const pb::ConfigRejected& result) {
+    const auto& nodeId = identity.nodeId;
+    if (result.revision() == 0 || result.revision() > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
         co_return;
     }
     using Revision = service::edge::persistence::EdgeConfigRevisionEntity;
@@ -508,12 +525,14 @@ ruvia::task<void> TaskResultProjection::saveConfigRejected(ruvia::upgraded_conte
         .set(Revision::column<"message">().set(reason))
         .set(Revision::column<"completed_at">().set_now())
         .where(Revision::column<"node_id">() == nodeId)
-        .and_where(Revision::column<"revision">() == revision);
+        .and_where(Revision::column<"revision">() == revision)
+        .and_where(Revision::column<"status">() == "pending")
+        .and_where(persistence::ownsNode(identity, ruvia::db_row_lock::update))
+        .returning({ Revision::column<"node_id">().select() });
 
-    // 旧回执只记录到对应版本；旧平台的目标版本可能没有快照，仍按节点目标判断。
+    // 只有本代实际投递、尚未结算的版本能拒绝；迟到的拒绝不能撤销应用确认。
     auto nodeBuilder = config::detail::configStateQuery(ruvia::db(context), nodeId, "rejected", reason);
-    nodeBuilder.with("rejected", rejected.query())
-        .and_where(config::detail::configVersion(Node::column<"status">().to_expr(), "desiredVersion") == ruvia::db_expr::value(revision));
+    ruvia::pg_write_query_builder(nodeBuilder.with("rejected", rejected.query())).update_from_cte("rejected").builder().and_where(Node::column<"id">().to_expr() == ruvia::db_expr::table_column("rejected", "node_id")).and_where(config::detail::configVersion(Node::column<"status">().to_expr(), "desiredVersion") == ruvia::db_expr::value(revision));
     if ((co_await nodeBuilder.execute()).affected_rows() != 0) {
         common::changed(context, message::live::topic::kEdge, nodeId);
     }
@@ -540,6 +559,7 @@ ruvia::task<void> TaskResultProjection::saveIoResult(ruvia::upgraded_context& co
         .where(Task::column<"id">() == id && Task::column<"node_id">() == nodeId)
         .and_where(Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() == "running")
         .and_where(ruvia::pg_column<Task, "request">().json_text_equals("session", identity.lease))
+        .and_where(persistence::ownsNode(identity))
         .and_where(ruvia::pg_column<Task, "request">().json_text_equals("channel", result.node_io_channel()))
         .and_where(Task::column<"result">().to_expr() != ruvia::db_expr::value(json).cast(ruvia::db_data_type::jsonb));
     if ((co_await update.execute()).affected_rows() != 0) {

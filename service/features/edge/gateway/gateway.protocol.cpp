@@ -43,7 +43,56 @@ std::string_view GatewayProtocol::telemetryRecordId(const pb::Envelope& input) {
     return id.size() == 16 ? std::string_view(id) : std::string_view{};
 }
 
+void GatewayProtocol::trackControl(Session& session, const pb::Envelope& request, std::uint64_t now) {
+    const std::string* id;
+    pb::Envelope::PayloadCase reply;
+    if (request.has_log_request()) {
+        id = &request.log_request().request_id();
+        reply = pb::Envelope::kLogResult;
+    } else if (request.has_log_level_request()) {
+        id = &request.log_level_request().request_id();
+        reply = pb::Envelope::kLogLevelResult;
+    } else if (request.has_modbus_gateway_request()) {
+        id = &request.modbus_gateway_request().request_id();
+        reply = pb::Envelope::kModbusGatewayResult;
+    } else {
+        return;
+    }
+    if (id->size() != 16) {
+        throw std::runtime_error("invalid edge control request ID");
+    }
+    std::erase_if(session.controls, [now](const auto& entry) {
+        return entry.second.deadline <= now;
+    });
+    if (session.controls.size() >= kMaxOutboundFrames) {
+        throw std::runtime_error("edge control reply window overflow");
+    }
+    const auto deadline = static_cast<std::uint64_t>(request.created_at_ms()) + 10000;
+    if (!session.controls.try_emplace(*id, Session::PendingControl{ reply, deadline }).second) {
+        throw std::runtime_error("duplicate edge control request");
+    }
+}
+
 GatewayProtocol::Admission GatewayProtocol::admit(Session& session, const pb::Envelope& input, std::uint64_t now) {
+    const auto control = [&](const std::string& id) {
+        const auto found = session.controls.find(id);
+        if (found == session.controls.end() || found->second.reply != input.payload_case()) {
+            return Admission::Ignore;
+        }
+        const bool timely = now < found->second.deadline;
+        session.controls.erase(found);
+        return timely ? Admission::Process : Admission::Ignore;
+    };
+    switch (input.payload_case()) {
+        case pb::Envelope::kLogResult:
+            return control(input.log_result().request_id());
+        case pb::Envelope::kLogLevelResult:
+            return control(input.log_level_result().request_id());
+        case pb::Envelope::kModbusGatewayResult:
+            return control(input.modbus_gateway_result().request_id());
+        default:
+            break;
+    }
     constexpr std::uint64_t retryAckIntervalMs = 1000;
     const auto recordId = telemetryRecordId(input);
     if (recordId.empty()) {

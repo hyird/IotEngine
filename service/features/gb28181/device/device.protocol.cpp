@@ -21,12 +21,9 @@ void DeviceRegistry::upsertRegistration(const std::string& deviceId, const std::
     device.lastSeen = std::chrono::system_clock::now();
     if (newSession) {
         device.sessionGeneration = nextSessionGeneration_++;
-        // Operator metadata lives in PostgreSQL. A replacement cannot inherit
-        // a displaced Worker's edits that may still be waiting for commit.
-        device.customName.clear();
-        for (auto& channel : device.channels) {
-            channel.customName.clear();
-        }
+        // This Worker may regain a device after another Worker replaced its
+        // catalog. Only a Catalog from the new registration can restore it.
+        device.channels.clear();
     }
     notify(device, newSession ? DeviceChange::Registration : DeviceChange::Status);
 }
@@ -57,26 +54,14 @@ void DeviceRegistry::updateCatalog(const std::string& deviceId, std::vector<Chan
     }
     device.online = true;
     device.lastSeen = std::chrono::system_clock::now();
-    for (auto& channel : channels) {
-        const auto current = std::find_if(
-            device.channels.begin(),
-            device.channels.end(),
-            [&](const Channel& value) {
-                return value.id == channel.id;
-            }
-        );
-        if (current != device.channels.end()) {
-            channel.customName = current->customName;
-        }
-    }
     device.channels = std::move(channels);
     notify(device, DeviceChange::Catalog);
 }
 
-std::vector<std::string> DeviceRegistry::onlineDeviceIds(std::optional<std::uint64_t> tcpConnectionId) const {
+std::vector<std::string> DeviceRegistry::onlineDeviceIds() const {
     std::vector<std::string> result;
     for (const auto& [id, device] : devices_) {
-        if (device.online && (!tcpConnectionId || device.registration.tcpConnectionId == tcpConnectionId)) {
+        if (device.online) {
             result.push_back(id);
         }
     }
@@ -124,36 +109,6 @@ void DeviceRegistry::markOffline(const std::string& deviceId) {
         iter->second.online = false;
         notify(iter->second, DeviceChange::Status);
     }
-}
-
-bool DeviceRegistry::updateDeviceName(const std::string& deviceId, std::string customName) {
-    const auto iter = devices_.find(deviceId);
-    if (iter == devices_.end()) {
-        return false;
-    }
-    iter->second.customName = std::move(customName);
-    notify(iter->second, DeviceChange::DeviceName);
-    return true;
-}
-
-bool DeviceRegistry::updateChannelName(const std::string& deviceId, const std::string& channelId, std::string customName) {
-    const auto device = devices_.find(deviceId);
-    if (device == devices_.end()) {
-        return false;
-    }
-    const auto channel = std::find_if(
-        device->second.channels.begin(),
-        device->second.channels.end(),
-        [&](const Channel& value) {
-            return value.id == channelId;
-        }
-    );
-    if (channel == device->second.channels.end()) {
-        return false;
-    }
-    channel->customName = std::move(customName);
-    notify(device->second, DeviceChange::ChannelName);
-    return true;
 }
 
 void DeviceRegistry::notify(const Device& device, DeviceChange change) const {

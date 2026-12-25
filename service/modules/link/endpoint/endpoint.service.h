@@ -11,7 +11,7 @@
 
 namespace service::link {
 
-// 边缘连接随设备配置在调用方事务中创建、复用或停用。
+// 调用方按 UUID 顺序锁定原、新节点后，才检查能力、创建、复用或停用边缘连接。
 class LinkEndpointService final {
   public:
     struct Endpoint final {

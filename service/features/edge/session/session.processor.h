@@ -61,6 +61,26 @@ class SessionDirectory final {
     void configurationChanged(std::string_view ids);
     void enrollmentChanged(std::string_view nodeId);
 
+    // 节点 ID 由 Hello 写回。同一 IMEI 的写入和租约发布必须同序，等待审批时不占用接入窗口。
+    class Opening final {
+      public:
+        Opening(SessionDirectory& directory, const std::string& imei, ruvia::worker_ref worker);
+        Opening(const Opening&) = delete;
+        Opening& operator=(const Opening&) = delete;
+        ~Opening();
+        ruvia::task<bool> ready(ruvia::stop_token stop);
+
+      private:
+        struct Waiter {
+            ruvia::worker_ref worker;
+            std::weak_ptr<infra::WakeLatch> wake;
+        };
+        friend class SessionDirectory;
+        SessionDirectory& directory_;
+        std::shared_ptr<infra::WakeLatch> wake_;
+        std::multimap<std::string, Waiter, std::less<>>::iterator entry_;
+    };
+
     // 待注册连接依协议在下一次心跳升级。只在注册窗口和审批变更后核对节点。
     class EnrollmentWatch final {
       public:
@@ -124,6 +144,7 @@ class SessionDirectory final {
 
     std::mutex mutex_;
     std::map<std::string, Route, std::less<>> routes_;
+    std::multimap<std::string, Opening::Waiter, std::less<>> openings_;
     std::multimap<std::string, bool, std::less<>> enrollments_;
     Index index_;
     std::uint64_t generation_{};

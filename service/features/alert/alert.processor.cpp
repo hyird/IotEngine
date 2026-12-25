@@ -9,7 +9,6 @@
 #include <ruvia/decimal_text.h>
 
 #include "service/common/database/expression.h"
-#include "service/common/messaging/envelope.h"
 #include "service/features/alert/alert.entity.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/alert/alert.tables.entity.h"
@@ -407,6 +406,48 @@ void AlertBatch::add(Transition transition, const Rule& rule, std::string_view d
     row.set<"id">(id).set<"event_id">(ruvia::uuid{ infra::nextUuidV7(uuids_) }).set<"rule_id">(ruvia::uuid{ rule.id }).set<"device_id">(ruvia::uuid{ deviceId }).set<"version">(rule.version).set<"severity">(rule.severity).set<"message">(rule.name + " 触发告警").set<"detail">(detail.clone()).set<"payload">(ruvia::json_value(payload)).set<"at">(nowMs).set<"occurred">(occurredAtMs);
 }
 
+std::int64_t AlertBatch::defer(DeferredRules& rules, std::int64_t retryAt, std::int64_t splitAt) const {
+    const auto due = transitions_.size() > 1 ? splitAt : retryAt;
+    for (const auto& [id, count] : transitions_) {
+        rules.insert_or_assign(id, due);
+    }
+    return due;
+}
+
+ruvia::task<std::optional<std::string>> AlertBatch::committedIds(ruvia::db_executor database) const {
+    // 只在流水线回包丢失时复核。原事务写入前已对规则加共享锁；
+    // 先等其完成，再按本次尝试独有的事件 ID 读出实际触发或恢复的记录。
+    std::vector<std::string_view> rules;
+    rules.reserve(transitions_.size());
+    for (const auto& [id, count] : transitions_) {
+        rules.push_back(id);
+    }
+    auto wait = database.repository<RuleRow>().query_builder();
+    wait.select({ RuleRow::column<"id">().select() }).where(RuleRow::column<"id">().in(rules)).order_by(RuleRow::column<"id">().asc()).lock({ .mode_ = ruvia::db_row_lock::update });
+    (void)co_await wait.get_raw_many();
+    std::vector<ruvia::uuid> events;
+    for (const auto& wave : waves_) {
+        for (const auto* rows : { &wave.triggered, &wave.resolved }) {
+            for (const auto& row : *rows) {
+                events.push_back(row.get<"event_id">());
+            }
+        }
+    }
+    auto query = database.repository<Outbox>().query_builder();
+    const auto data = ruvia::pg_expr::json_get(Outbox::column<"payload">().to_expr(), "data");
+    query.select(ruvia::pg_expr::json_get_text(ruvia::pg_expr::json_get(data, "alert"), "id"), "record_id").where(Outbox::column<"id">().in(events));
+    std::optional<std::string> ids;
+    for (const auto& id : co_await query.get_scalars<std::string>()) {
+        if (!ids) {
+            ids.emplace();
+        } else {
+            ids->push_back(',');
+        }
+        ids->append(id);
+    }
+    co_return ids;
+}
+
 void AlertBatch::appendEvents(ruvia::db_pipeline& pipeline, Events& events) {
     // 只返回实际写入的告警 ID。恢复用原记录的 ID，不能用本批生成的事件 ID。
     const auto data = ruvia::pg_expr::json_get(Outbox::column<"payload">().to_expr(), "data");
@@ -460,6 +501,12 @@ ruvia::task<std::shared_ptr<const RuleIndex>> loadRules(ruvia::db_transaction& d
     co_return rules;
 }
 
+bool DeviceRules::retains(const DeviceRules& prior, const Rule& rule) const {
+    return deviceCode == prior.deviceCode && std::ranges::any_of(prior.entries, [&](const Rule& previousRule) {
+               return previousRule.id == rule.id && previousRule.version == rule.version;
+           });
+}
+
 void AlertEngine::bind(const std::shared_ptr<const RuleIndex>& rules) {
     if (rules_ == rules) {
         return;
@@ -472,12 +519,11 @@ void AlertEngine::bind(const std::shared_ptr<const RuleIndex>& rules) {
     std::unordered_map<std::string, Progress> kept;
     for (const auto& [id, device] : *rules) {
         const auto previous = rules_->find(id);
-        if (previous == rules_->end() || previous->second.deviceCode != device.deviceCode) {
+        if (previous == rules_->end()) {
             continue;
         }
         for (const auto& rule : device.entries) {
-            const auto same = std::ranges::find(previous->second.entries, rule.id, &Rule::id);
-            if (same != previous->second.entries.end() && same->version == rule.version) {
+            if (device.retains(previous->second, rule)) {
                 if (auto progress = progress_.extract(rule.id)) {
                     kept.insert(std::move(progress));
                 }
@@ -517,8 +563,7 @@ ruvia::task<void> AlertEngine::prepare(ruvia::db_executor database, std::span<co
     }
 }
 
-std::optional<std::int64_t> AlertEngine::evaluate(const DeviceRules& rules, std::string_view deviceId, const PointValues& previous, const telemetry::DeviceState& state, std::int64_t occurredAtMs, std::span<const telemetry::FramePtr> frames, AlertBatch& batch) {
-    const auto now = message::utcNowMilliseconds();
+std::optional<std::int64_t> AlertEngine::evaluate(const DeviceRules& rules, std::string_view deviceId, const PointValues& previous, const telemetry::DeviceState& state, std::int64_t occurredAtMs, std::int64_t now, std::span<const telemetry::FramePtr> frames, AlertBatch& batch, const DeferredRules* deferred) {
     const auto current = pointValues(rules, state.points);
     std::optional<std::int64_t> next;
     const auto schedule = [&](std::int64_t due) {
@@ -528,7 +573,7 @@ std::optional<std::int64_t> AlertEngine::evaluate(const DeviceRules& rules, std:
     };
     std::optional<ruvia::json_value> detail;
     for (const auto& rule : rules.entries) {
-        if (frames.empty() && !rule.conditions.usesOffline()) {
+        if ((frames.empty() && !rule.conditions.usesOffline()) || (deferred && deferred->contains(rule.id))) {
             continue;
         }
         const auto result = rule.conditions.evaluate(current, previous, state.reported, now);

@@ -12,8 +12,6 @@ namespace service::vpn::entities {
 
 RUVIA_DB_ENTITY(VpnPeerEdgeSelectionEntity, "vpn_peer_edge_selection", RUVIA_DB_COLUMN(peer_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }), RUVIA_DB_COLUMN(edge_node_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }), RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }));
 
-RUVIA_DB_PROJECTION(EdgeVpnRegistration, RUVIA_DB_COLUMN(public_key, std::string), RUVIA_DB_COLUMN(approved_by, std::string, ruvia::db_column_options{ .nullable_ = true }));
-
 RUVIA_DB_PROJECTION(NetworkListItem, RUVIA_DB_COLUMN(document, std::string));
 
 RUVIA_DB_PROJECTION(DesktopDevice, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(imei, std::string), RUVIA_DB_COLUMN(virtualCidrs, std::string), RUVIA_DB_COLUMN(assignedIpv4, std::string));

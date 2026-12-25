@@ -90,6 +90,8 @@ async function assertPolicy(enabled: boolean, chunkHours: number) {
             '0011_vpn_config_intent',
             '0012_edge_task_delivery',
             '0013_command_order',
+            '0014_local_edge_tasks',
+            '0015_io_ownership',
         ],
         'migration history must hold only schema migrations'
     );

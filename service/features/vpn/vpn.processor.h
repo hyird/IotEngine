@@ -12,6 +12,7 @@
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/vpn.port.h"
 #include "service/features/vpn/edge_config/edge_config.processor.h"
+#include "service/features/vpn/peers/peers.processor.h"
 #include "service/features/vpn/wireguard/wireguard.config.h"
 #include "service/features/vpn/wireguard/wireguard.types.h"
 #include "service/infra/worker/work_signal.h"
@@ -29,6 +30,7 @@ class VpnHubProcessor final {
     VpnHubProcessor(wireguard::HubConfig fallback, bool hubEnabled);
 
     void request();
+    void trackReservation(std::chrono::steady_clock::time_point expiry);
     ruvia::task<void> maintain(ruvia::web_worker_context& context, ruvia::stop_token stop);
 
     ruvia::task<void> syncEdgeRoutes(ruvia::context& context, const service::message::vpn::EdgeRouteSync& request, ruvia::stop_token stop = {});
@@ -43,7 +45,13 @@ class VpnHubProcessor final {
   private:
     using Clock = std::chrono::steady_clock;
 
-    ruvia::task<bool> claim(const ruvia::worker_ref& worker, ruvia::stop_source& completion, bool background, ruvia::stop_token stop);
+    struct Claim final {
+        ruvia::stop_source completion;
+        HubDeadlines deadlines;
+        bool refresh{};
+    };
+
+    ruvia::task<bool> claim(const ruvia::worker_ref& worker, Claim& turn, bool background, ruvia::stop_token stop);
 
     ruvia::task<void> activateEdge(ruvia::web_worker_context& context, std::string_view nodeId, std::string_view publicKey, std::string_view sessionEpoch);
 
@@ -56,7 +64,7 @@ class VpnHubProcessor final {
     std::mutex mutex_;
     ruvia::stop_source* active_{};
     bool pending_{ true };
-    std::optional<Clock::time_point> deadline_;
+    HubDeadlines deadlines_;
 };
 
 [[nodiscard]] common::VpnControlPort controlPort();

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -13,6 +14,7 @@
 #include "service/common/types/timestamp.h"
 #include "service/features/open_access/delivery_payload.h"
 #include "service/features/open_access/delivery_store.h"
+#include "service/features/open_access/event_publisher.h"
 #include "service/features/open_access/webhook.transport.h"
 #include "service/infra/security/password.h"
 #include "service/modules/open_access/key/key.service.h"
@@ -24,6 +26,42 @@ void require(bool condition, const char* message) {
     if (!condition) {
         throw std::runtime_error(message);
     }
+}
+
+void testReportEligibility() {
+    namespace telemetry = service::message::telemetry;
+    using service::access::delivery::BoundDevices;
+    using service::access::event::ReportBatch;
+    auto layout = std::make_shared<telemetry::FrameLayout>();
+    layout->points.emplace_back().set<"id">("t").set<"name">("temperature").set<"unit">("C");
+    layout->points.emplace_back().set<"id">("photo").set<"name">("camera").set<"unit">("").set<"type">("JPEG");
+    const auto sample = [&](std::string_view media) {
+        telemetry::Frame frame;
+        frame.layout = layout;
+        frame.id = "00000000-0000-7000-8000-000000000001";
+        frame.deviceId = "00000000-0000-7000-8000-000000000002";
+        frame.append("12");
+        frame.append(media);
+        return frame;
+    };
+    auto data = sample("null");
+    const auto image = sample(R"("data:image/jpeg;base64,AQ==")");
+    BoundDevices devices;
+    ReportBatch batch;
+    require(!batch.add(data, "d", devices, 100), "unbound device generated a report");
+    devices[data.deviceId] = { .dataUntil = 100, .imageUntil = 200 };
+    require(!batch.add(data, "d", devices, 100), "image grant extended an expired data grant");
+    require(!batch.add(image, "d", devices, 200), "image grant includes its expiry instant");
+    require(batch.empty(), "discarded reports were queued");
+    require(batch.add(image, "d", devices, 199).has_value(), "valid image grant lost the image");
+    devices[data.deviceId] = { .dataUntil = 300 };
+    require(!batch.add(image, "d", devices, 200), "data grant permitted an image");
+    const auto id = batch.add(data, "d", devices, 200);
+    require(id && ReportBatch{}.add(data, "d", devices, 201) == id, "null image is data and must keep its acquisition ID on replay");
+    data.deviceId = "00000000-0000-7000-8000-000000000003";
+    devices[data.deviceId] = { .dataUntil = 300 };
+    const auto other = batch.add(data, "peer", devices, 201);
+    require(other && id != other, "two devices shared an Outbox ID");
 }
 
 void testWebhookEnvelope() {
@@ -65,6 +103,7 @@ int main() {
         using service::access::delivery::retryDelay;
         require(retryDelay(1) == std::chrono::seconds(1) && retryDelay(2) == std::chrono::seconds(2) && retryDelay(11) == std::chrono::seconds(1024) && retryDelay(12) == std::chrono::minutes(30) && retryDelay(2147483647) == std::chrono::minutes(30), "delivery backoff did not double and saturate at 30 minutes");
         testWebhookEnvelope();
+        testReportEligibility();
         require(service::utils::sha256Hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256 contract changed");
         require(service::utils::hmacSha256Hex("key", "The quick brown fox jumps over the lazy dog") == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8", "HMAC-SHA256 contract changed");
         require(service::common::utcTimestampFromMilliseconds(0) == "1970-01-01T00:00:00Z", "UTC timestamp contract changed");

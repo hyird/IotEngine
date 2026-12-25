@@ -7,128 +7,139 @@
 
 namespace service::gb28181 {
 
-void ProjectionSequenceRange::append(std::uint64_t sequence) {
-    if (sequence > last + 1) {
-        gaps.push_back({ last + 1, sequence - 1 });
+std::uint64_t ProjectionQueue::Write::generation() const {
+    return std::visit([](const auto& projection) {
+        return projection.owner.generation;
+    },
+                      event);
+}
+
+bool ProjectionQueue::reserveWrite() {
+    if (!full()) {
+        return true;
     }
-    last = sequence;
-}
-
-bool ProjectionSequenceRange::overlaps(std::uint64_t after, std::uint64_t through) const {
-    if (through <= after || through < first || after >= last) {
-        return false;
-    }
-    // A nonempty overlapping window misses the entire projection only if
-    // one gap contains it. Gaps are ordered, disjoint and never touch.
-    const auto gap = std::ranges::lower_bound(gaps, after + 1, {}, &Gap::last);
-    return gap == gaps.end() || gap->first > after + 1 || gap->last < through;
-}
-
-void ProjectionQueue::pushDevice(const device::Device& device, device::DeviceChange change, Owner owner) {
-    const auto sequence = ++sequence_;
-    auto key = aggregateKey("device", device.id, owner);
-    if (const auto found = pending_.find(key); found != pending_.end()) {
-        auto& queued = std::get<DeviceProjection>(*found->second);
-        queued.device = device;
-        queued.changes.add(change);
-        queued.sequences.append(sequence);
-        return;
-    }
-    events_.push_back(DeviceProjection{
-        .device = device,
-        .changes = device::DeviceChangeSet(change),
-        .owner = owner,
-        .sequences = { sequence, sequence },
-    });
-    pending_.emplace(std::move(key), std::prev(events_.end()));
-}
-
-void ProjectionQueue::pushStream(const media::StreamStatus& stream, Owner owner) {
-    const auto sequence = ++sequence_;
-    auto key = aggregateKey("stream", media::StreamStatus::identity(stream.app, stream.stream, stream.schema), owner);
-    if (const auto found = pending_.find(key); found != pending_.end()) {
-        auto& queued = std::get<StreamProjection>(*found->second);
-        queued.stream = stream;
-        queued.sequences.append(sequence);
-        return;
-    }
-    events_.push_back(StreamProjection{
-        .stream = stream,
-        .owner = owner,
-        .sequences = { sequence, sequence },
-    });
-    pending_.emplace(std::move(key), std::prev(events_.end()));
-}
-
-void ProjectionQueue::pushBarrier(ProjectionCompletion completion, std::uint64_t after) {
-    events_.push_back(ProjectionBarrier{ std::move(completion), after, sequence_ });
-    barrierAfters_.insert(after);
-}
-
-ProjectionEvent ProjectionQueue::pop() {
-    auto event = std::move(events_.front());
-    unindex(event, events_.begin());
-    events_.pop_front();
-    return event;
-}
-
-bool ProjectionQueue::failedBetween(std::uint64_t after, std::uint64_t through) const {
-    for (const auto& failure : failures_) {
-        if (failure.overlaps(after, through)) {
-            return true;
-        }
-    }
+    // Even a partially accepted multi-stream action must not receive success.
+    rejected_ = ++sequence_;
     return false;
 }
 
-void ProjectionQueue::pruneFailures(std::uint64_t oldestNeeded) {
-    if (!barrierAfters_.empty()) {
-        oldestNeeded = std::min(oldestNeeded, *barrierAfters_.begin());
-    }
-    std::erase_if(failures_, [oldestNeeded](const ProjectionSequenceRange& failure) {
-        return failure.last <= oldestNeeded;
-    });
+void ProjectionQueue::append(ProjectionEvent event) {
+    pending_.push_back({ std::move(event), ++sequence_ });
+    tails_.insert_or_assign(pending_.back().generation(), std::prev(pending_.end()));
 }
 
-std::vector<ProjectionBarrier> ProjectionQueue::clear() {
-    std::vector<ProjectionBarrier> barriers;
-    for (auto& event : events_) {
-        if (auto* barrier = std::get_if<ProjectionBarrier>(&event)) {
-            barriers.push_back(std::move(*barrier));
+void ProjectionQueue::touch(Pending::iterator position) {
+    position->sequence = ++sequence_;
+    // Keep the entries touched by this action contiguous, even when a
+    // previously queued snapshot was updated rather than appended.
+    pending_.splice(pending_.end(), pending_, position);
+}
+
+bool ProjectionQueue::pushDevice(const device::Device& device, device::DeviceChange change, Owner owner) {
+    const bool catalog = change == device::DeviceChange::Catalog;
+    if (const auto it = tails_.find(owner.generation); it != tails_.end()) {
+        if (auto* queued = std::get_if<DeviceProjection>(&it->second->event); queued && queued->device.id == device.id) {
+            if (catalog) {
+                queued->device = device;
+                queued->catalog = true;
+            } else {
+                queued->device.lastSeen = device.lastSeen;
+                queued->device.online = device.online;
+            }
+            touch(it->second);
+            return true;
         }
     }
-    events_.clear();
-    pending_.clear();
-    barrierAfters_.clear();
-    failures_.clear();
-    return barriers;
-}
-
-std::string ProjectionQueue::aggregateKey(std::string_view kind, std::string_view aggregateId, Owner owner) {
-    return std::string(kind) + ':' + std::to_string(owner.collector) + ':' + std::to_string(owner.generation) + ':' + std::string(aggregateId);
-}
-
-std::optional<std::string> ProjectionQueue::stateKey(const ProjectionEvent& event) {
-    if (const auto* device = std::get_if<DeviceProjection>(&event)) {
-        return aggregateKey("device", device->device.id, device->owner);
+    if (!reserveWrite()) {
+        return false;
     }
-    if (const auto* stream = std::get_if<StreamProjection>(&event)) {
-        return aggregateKey("stream", media::StreamStatus::identity(stream->stream.app, stream->stream.stream, stream->stream.schema), stream->owner);
+    // A Keepalive needs only status, not another copy of the entire catalog.
+    if (catalog) {
+        append(DeviceProjection{ device, true, owner });
+    } else {
+        append(DeviceProjection{ { .id = device.id, .name = device.name, .manufacturer = device.manufacturer, .remoteAddress = device.remoteAddress, .registrationSource = device.registrationSource, .online = device.online, .lastSeen = device.lastSeen }, false, owner });
     }
-    return std::nullopt;
+    return true;
 }
 
-void ProjectionQueue::unindex(const ProjectionEvent& event, EventList::iterator position) {
-    if (const auto* barrier = std::get_if<ProjectionBarrier>(&event)) {
-        if (const auto found = barrierAfters_.find(barrier->after); found != barrierAfters_.end()) {
-            barrierAfters_.erase(found);
+bool ProjectionQueue::pushStream(const media::StreamStatus& stream, Owner owner) {
+    if (const auto it = tails_.find(owner.generation); it != tails_.end()) {
+        if (auto* queued = std::get_if<StreamProjection>(&it->second->event); queued && queued->stream.stream == stream.stream &&
+            queued->stream.app == stream.app && queued->stream.schema == stream.schema) {
+            queued->stream = stream;
+            touch(it->second);
+            return true;
         }
+    }
+    if (!reserveWrite()) {
+        return false;
+    }
+    append(StreamProjection{ stream, owner });
+    return true;
+}
+
+bool ProjectionQueue::pushRename(RenameProjection rename) {
+    if (!reserveWrite()) {
+        return false;
+    }
+    append(std::move(rename));
+    return true;
+}
+
+void ProjectionQueue::pushBarrier(ProjectionCompletion completion, std::uint64_t after) {
+    if (barriersFull() || rejected_ > after || pending_.empty() || pending_.back().sequence <= after) {
+        completion(false);
         return;
     }
-    if (const auto key = stateKey(event)) {
-        if (const auto found = pending_.find(*key); found != pending_.end() && found->second == position) {
-            pending_.erase(found);
+    auto barrier = std::make_shared<Barrier>(std::move(completion));
+    for (auto it = pending_.rbegin(); it != pending_.rend() && it->sequence > after; ++it) {
+        it->barriers.push_back(barrier);
+        ++barrier->remaining;
+    }
+    ++barriers_;
+}
+
+std::optional<ProjectionQueue::Write> ProjectionQueue::takeReady() {
+    if (active_.size() == concurrency_) {
+        return std::nullopt;
+    }
+    const auto it = std::ranges::find_if(pending_, [this](const Write& write) {
+        return !active_.contains(write.generation());
+    });
+    if (it == pending_.end()) {
+        return std::nullopt;
+    }
+    const auto generation = it->generation();
+    active_.insert(generation);
+    if (const auto tail = tails_.find(generation); tail->second == it) {
+        tails_.erase(tail);
+    }
+    Write result = std::move(*it);
+    pending_.erase(it);
+    return result;
+}
+
+void ProjectionQueue::settle(Write& write, bool persisted) {
+    for (auto& barrier : write.barriers) {
+        barrier->success &= persisted;
+        if (--barrier->remaining == 0) {
+            --barriers_;
+            barrier->complete(barrier->success);
         }
+    }
+}
+
+void ProjectionQueue::finish(Write& write, bool persisted) {
+    active_.erase(write.generation());
+    settle(write, persisted);
+}
+
+void ProjectionQueue::clear() {
+    tails_.clear();
+    Pending cancelled;
+    cancelled.swap(pending_);
+    for (auto& write : cancelled) {
+        settle(write, false);
     }
 }
 

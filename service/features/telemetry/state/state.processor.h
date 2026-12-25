@@ -49,6 +49,8 @@ struct DeviceState final {
     // 观测时间等于 reported 的样本中最大的接收时间。
     std::int64_t received{};
     std::int64_t until{};
+    // 只由归属方保留。迟到样本可以改变窗口，但不能清除上一次告警求值留下的截止。
+    std::optional<std::int64_t> offlineAt;
     derived::Checkpoint calculation;
     // 只补历史的样本单独推进，不随快照保存。
     derived::Checkpoint backfill;

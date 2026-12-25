@@ -76,6 +76,7 @@ struct LiveHub::Subscriber final : Subscription {
     std::string userId;
     std::string sessionId;
     std::function<void()> wake;
+    Interest interested;
     std::vector<std::pair<std::string, std::string>> queue;
     bool overflowed{};
     bool isRevoked{};
@@ -104,14 +105,18 @@ struct LiveHub::Subscriber final : Subscription {
     }
 
     void acceptMessage(std::string_view channel, std::string_view payload) {
-        if (isRevoked || std::ranges::find(channels, channel) == channels.end()) {
+        if (isRevoked || overflowed) {
             return;
-        } else if (queue.size() >= kMaxQueueDepth) {
+        }
+        const auto found = std::ranges::find(channels, channel);
+        if (found == channels.end() || (interested && !interested(static_cast<std::size_t>(found - channels.begin()), payload))) {
+            return;
+        }
+        if (queue.size() >= kMaxQueueDepth) {
             markOverflow();
             return;
-        } else if (!overflowed) {
-            queue.emplace_back(channel, payload);
         }
+        queue.emplace_back(channel, payload);
         notify();
     }
 
@@ -186,7 +191,8 @@ std::shared_ptr<common::LivePort::Subscription> LiveHub::subscribe(
     std::vector<std::string> channels,
     std::string userId,
     std::string sessionId,
-    std::function<void()> wake
+    std::function<void()> wake,
+    Interest interested
 ) {
     auto subscriber = std::make_shared<Subscriber>();
     subscriber->hub = shared_from_this();
@@ -194,6 +200,7 @@ std::shared_ptr<common::LivePort::Subscription> LiveHub::subscribe(
     subscriber->userId = std::move(userId);
     subscriber->sessionId = std::move(sessionId);
     subscriber->wake = std::move(wake);
+    subscriber->interested = std::move(interested);
     for (const auto& [channel, count] : trackedChannels_) {
         if (std::ranges::find(subscriber->channels, channel) != subscriber->channels.end()) {
             subscriber->readers.push_back(count);

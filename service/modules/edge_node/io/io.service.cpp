@@ -143,30 +143,29 @@ ruvia::task<IoStateDto> loadIoState(Database& database, std::string_view nodeId,
 
 } // namespace
 
-ruvia::task<IoStateDto> IoService::ioState(service::middleware::RequestContext& c, std::string_view nodeId) {
+ruvia::task<IoStateDto> IoService::ioState(service::middleware::RequestContext& c, std::string_view id) {
+    const auto nodeId = ruvia::uuid::try_parse(id).value().to_string();
     co_await EdgeAccessService::requireNodeAccess(c, nodeId, "read");
     const auto io = co_await redis(c).mget(service::message::edge::sessionKey(nodeId), service::message::edge::ioStateKey(nodeId));
     auto database = db(c);
     co_return co_await loadIoState(database, nodeId, io[0], io[1]);
 }
 
-ruvia::task<TaskDto> IoService::controlIo(service::middleware::RequestContext& c, std::string_view nodeId, const IoControlBody& body) {
+ruvia::task<TaskDto> IoService::controlIo(service::middleware::RequestContext& c, std::string_view node, const IoControlBody& body) {
     using Task = entities::EdgeTaskEntity;
+    const auto nodeId = ruvia::uuid::try_parse(node).value().to_string();
     co_await EdgeAccessService::requireNodeAccess(c, nodeId, "control");
-    const auto id = body.get<"idempotencyKey">().view();
+    const auto id = ruvia::uuid::try_parse(body.get<"idempotencyKey">().view()).value().to_string();
     const auto channel = body.get<"channel">().view();
     const auto sessionKey = service::message::edge::sessionKey(nodeId);
     const auto preLease = co_await redis(c).get(sessionKey);
-    if (!preLease || preLease->empty()) {
-        service::common::fail(17004, "节点离线、状态尚未就绪或固件不支持节点 IO 控制", 409);
-    }
     // 同时读取会话与快照；持有事务连接时只查询数据库，命令仍绑定原会话。
     const auto io = co_await redis(c).mget(sessionKey, service::message::edge::ioStateKey(nodeId));
     TaskDto answer{};
     answer.set<"id">(id).set<"taskType">(service::message::edge::kIoTaskType);
-    std::optional<std::int64_t> deadline;
-    const auto stage = [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
+    const auto stage = [&](ruvia::db_transaction& transaction) -> ruvia::task<std::optional<std::int64_t>> {
+        // 标识跨节点、跨通道唯一。重放只读原结果，不再占通道或重新下发。
+        co_await ruvia::pg_transaction(transaction).advisory_lock(id, message::lock::kIoRequestSeed);
         ruvia::db_find_options existing;
         existing.where_ = Task::column<"id">() == id;
         if (const auto previous = co_await transaction.repository<Task>().find_first(existing)) {
@@ -178,8 +177,14 @@ ruvia::task<TaskDto> IoService::controlIo(service::middleware::RequestContext& c
                 service::common::fail(17006, "该操作标识已被其他请求使用", 409);
             }
             answer.set<"status">(previous->get<"status">());
-            co_return;
+            co_return std::nullopt;
         }
+        if (!preLease || preLease->empty()) {
+            service::common::fail(17004, "节点离线、状态尚未就绪或固件不支持节点 IO 控制", 409);
+        }
+        ruvia::db_query lock;
+        lock.select(ruvia::db_expr::call("iot_lock_io_output", { sql::uuid(nodeId), sql::text(channel) }));
+        (void)co_await transaction.query(lock);
         const auto state = co_await loadIoState(transaction, nodeId, io[0], io[1]);
         if (!state.get<"online">() || !state.get<"current">() || !state.get<"controlSupported">()) {
             service::common::fail(17004, "节点离线、状态尚未就绪或固件不支持节点 IO 控制", 409);
@@ -207,10 +212,10 @@ ruvia::task<TaskDto> IoService::controlIo(service::middleware::RequestContext& c
         Task task;
         task.set<"id">(id).set<"node_id">(nodeId).set<"task_type">(service::message::edge::kIoTaskType).set<"created_by">(c.userId).set<"request">(std::string_view(json.data(), json.size()));
         (void)co_await transaction.repository<Task>().insert(task);
-        deadline = startBefore;
+        co_return startBefore;
     };
-    co_await infra::database::commitAndNotify(db(c), stage, [&] {
-        if (deadline) {
+    const auto deadline = co_await infra::database::commitAndNotify(infra::database::onRow<entities::EdgeNodeEntity>(c, nodeId), stage, [&](const auto& created) {
+        if (created) {
             common::ioQueued(c);
             common::changed(c, message::live::topic::kEdgeIo, nodeId);
         }

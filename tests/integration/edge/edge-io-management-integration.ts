@@ -255,6 +255,8 @@ try {
     await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,edge_node_id,created_by) VALUES(${link},${link},'Modbus',${{ transport: 'tcp', interface: 'lo', mode: 'TCP Client', ip: '127.0.0.1', port: 502 }}::jsonb,'enabled','edge',${node},${admin})`;
     await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by) VALUES(${owner},${owner},${link},${primary},${{ device_code: '1', remote_control: true, modbus_mode: 'TCP', slave_id: 1 }}::jsonb,${admin})`;
     await db`INSERT INTO device_external_io(device_id,link_id,node_id,protocol_config_id) VALUES(${owner},${link},${node},${scheme})`;
+    // An auxiliary scheme is a real protocol reference even without a primary device.
+    await request('DELETE', `/v1/protocols/${scheme}`, undefined, 16008);
     const state = await request('GET', ioPath);
     assert.equal(
         state.channels.find((row: any) => row.state.channel === 'do0').bindings[0].deviceId,
@@ -274,7 +276,15 @@ try {
     // followed by a real task, without waiting for a heartbeat or a second write.
     await redis.send('RPUSH', [`iot:edge:egress:${node}`, ...Array(64).fill('invalid-envelope')]);
     const input = doControl();
-    const accepted = await request('POST', ioPath, input);
+    const [accepted, replayed] = await Promise.all([
+        request('POST', ioPath, input),
+        request('POST', ioPath, {
+            ...input,
+            idempotencyKey: input.idempotencyKey.toUpperCase(),
+        }),
+    ]);
+    assert.equal(replayed.id, accepted.id);
+    assert.equal(accepted.id, input.idempotencyKey);
     await until(async () => incoming.length === 1, 'node IO control was not delivered');
     const command = decode(incoming[0]);
     assert.equal((command.get(10) as Buffer).toString(), 'do1');
@@ -287,6 +297,12 @@ try {
     await request('POST', ioPath, { ...input, value: false }, 17006);
     await request('POST', ioPath, doControl(), 17006);
     // A channel cannot become bound while an accepted control is awaiting its durable result.
+    await request(
+        'PUT',
+        `/v1/protocols/${scheme}`,
+        { config: { points: [{ id: point, name: 'owned output', kind: 'DO', channel: 'do1' }] } },
+        16009
+    );
     await assert.rejects(
         async () => {
             await db`UPDATE protocol_config SET config=jsonb_set(config,'{points,0,channel}','"do1"'::jsonb) WHERE id=${scheme}`;
@@ -311,6 +327,8 @@ try {
             'succeeded',
         'node IO result was not durable'
     );
+    assert.equal((await request('POST', ioPath, input)).status, 'succeeded');
+    await request('POST', ioPath, { ...input, channel: 'do0' }, 17006);
     sendState(true);
     await until(
         async () =>
@@ -352,6 +370,14 @@ try {
                 'concurrent IO task did not wait for channel reassignment',
                 3000
             );
+            // The pending reservation must not block a different output on the same node.
+            await db.begin(async (peer) => {
+                const other = crypto.randomUUID();
+                await peer`SET LOCAL lock_timeout = '1s'`;
+                await peer`INSERT INTO edge_task(id,node_id,task_type,status,request,created_by)
+                    VALUES(${other},${node},'io','pending',${{ channel: 'do2', value: false }}::jsonb,${admin})`;
+                await peer`DELETE FROM edge_task WHERE id=${other}`;
+            });
         });
         assert.match(String(await result), /IO channel is assigned to a device/);
     } finally {

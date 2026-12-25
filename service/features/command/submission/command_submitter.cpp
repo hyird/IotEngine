@@ -67,8 +67,9 @@ bool setUuid(std::string* output, std::string_view text) {
     return true;
 }
 
-void validateSubmission(const CommandSubmission& submission) {
-    if (submission.actor.empty() || !ruvia::uuid::try_parse(submission.idempotencyKey)) {
+ruvia::uuid validateSubmission(const CommandSubmission& submission) {
+    const auto key = ruvia::uuid::try_parse(submission.idempotencyKey);
+    if (submission.actor.empty() || !key) {
         common::fail(24001, "idempotency_key 必须是 UUID", 400);
     }
     if (!ruvia::uuid::try_parse(submission.deviceId) || (!submission.mqttMessageId.empty() && !ruvia::uuid::try_parse(submission.mqttMessageId))) {
@@ -77,6 +78,7 @@ void validateSubmission(const CommandSubmission& submission) {
     if (submission.elements.empty() || submission.elements.size() > 256) {
         common::fail(24001, "下发要素数量必须在 1 - 256 之间", 400);
     }
+    return *key;
 }
 
 ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7State& uuidState, ruvia::db_transaction& transaction, const Prepared& prepared, std::string_view requestId, const CommandSubmission& submission, std::string_view instanceId) {
@@ -491,7 +493,7 @@ ruvia::task<std::vector<CommandSubmitter::PrefetchedTarget>> CommandSubmitter::p
         .order_by(Device::column<"id">("d").asc());
     const auto edges = co_await edgeLookup.get_raw_many();
 
-    // 按 UUID 归并，保留 HTTP 传入的原始设备键。一个节点的多个设备共用一次会话检查。
+    // 按 UUID 归并，一个节点的多个设备共用一次会话检查。
     std::vector<PrefetchedTarget> targets(deviceIds.size());
     std::map<std::string_view, std::size_t> sessions;
     std::size_t edge = 0;
@@ -538,9 +540,11 @@ ruvia::task<std::vector<CommandSubmitter::PrefetchedTarget>> CommandSubmitter::p
     co_return targets;
 }
 
-void CommandSubmitter::announce(std::string_view ids) const {
-    commands_.local(identity_.value().index).dispatch.notify();
-    commands_.expiry.request();
+void CommandSubmitter::announce(std::string_view ids, std::string_view deviceId) const {
+    auto& local = commands_.local(identity_.value().index);
+    const ruvia::uuid device(deviceId);
+    local.dispatch.request(device);
+    local.expiry.request(device);
     changes_.publish(message::live::topic::kCommand, ids);
     changes_.reports();
 }
@@ -565,7 +569,7 @@ ruvia::task<CommandSubmitter::Accepted> CommandSubmitter::submit(const CommandSu
         throw;
     }
     // 幂等命中同样复查持久待办；只有尚未认领的操作能再次进入派发。
-    announce(message::live::joinIds(accepted.ids));
+    announce(message::live::joinIds(accepted.ids), submission.deviceId);
     co_return accepted;
 }
 
@@ -601,16 +605,18 @@ ruvia::task<CommandSubmitter::Accepted> CommandSubmitter::submitInTransaction(ru
     using Type = ruvia::db_data_type;
     using Request = persistence::CommandRequestEntity;
     using Operation = service::command::entities::CommandOperationEntity;
-    validateSubmission(submission);
+    const auto idempotencyKey = validateSubmission(submission);
     const auto requestPayload = requestPayloadJson(submission);
-    auto key = submission.actor + ":" + submission.idempotencyKey;
+    // 锁和 COMMIT 复查必须使用与 PostgreSQL UUID 唯一约束相同的身份。
+    auto key = submission.actor + ":";
+    idempotencyKey.append_to(key);
     co_await ruvia::pg_transaction(transaction).advisory_lock(key, service::message::lock::kCommandIdempotencySeed);
 
     const auto sameRequest = (Request::column<"device_id">().to_expr() == (ruvia::db_expr::value(submission.deviceId)).cast(Type::uuid)) && (Request::column<"payload">().to_expr() == (ruvia::db_expr::value(requestPayload)).cast(Type::jsonb));
     auto priorBuilder = transaction.repository<Request>().query_builder();
     priorBuilder.select({ { "id", (Request::column<"id">().to_expr()).cast(Type::text) }, { "same", sameRequest } })
         .where(Request::column<"actor">().to_expr() == ruvia::db_expr::value(submission.actor))
-        .and_where(Request::column<"idempotency_key">().to_expr() == (ruvia::db_expr::value(submission.idempotencyKey)).cast(Type::uuid));
+        .and_where(Request::column<"idempotency_key">().to_expr() == ruvia::db_expr::value(idempotencyKey));
     if (const auto prior = co_await priorBuilder.get_first<persistence::PriorRequest>()) {
         if (!prior->get<"same">()) {
             common::fail(24004, "幂等键已用于不同的指令请求", 409);
@@ -650,7 +656,7 @@ ruvia::task<CommandSubmitter::Accepted> CommandSubmitter::submitInTransaction(ru
     const auto requestId = service::infra::nextUuidV7(uuidState_);
     const std::array<std::string_view, 5> requestColumns{ Request::column<"id">().name(), Request::column<"actor">().name(), Request::column<"idempotency_key">().name(), Request::column<"device_id">().name(), Request::column<"payload">().name() };
     ruvia::db_values_builder requestValues(requestColumns);
-    requestValues.row({ (ruvia::db_expr::value(requestId)).cast(Type::uuid), ruvia::db_expr::value(submission.actor), (ruvia::db_expr::value(submission.idempotencyKey)).cast(Type::uuid), (ruvia::db_expr::value(submission.deviceId)).cast(Type::uuid), (ruvia::db_expr::value(requestPayload)).cast(Type::jsonb) });
+    requestValues.row({ (ruvia::db_expr::value(requestId)).cast(Type::uuid), ruvia::db_expr::value(submission.actor), ruvia::db_expr::value(idempotencyKey).cast(Type::uuid), (ruvia::db_expr::value(submission.deviceId)).cast(Type::uuid), (ruvia::db_expr::value(requestPayload)).cast(Type::jsonb) });
     auto requestBuilder = transaction.repository<Request>().insert_builder();
     requestBuilder.insert_from(requestColumns, requestValues.query());
     (void)co_await requestBuilder.execute();

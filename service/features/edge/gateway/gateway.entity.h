@@ -13,6 +13,13 @@ namespace service::edge::persistence {
 RUVIA_DB_PROJECTION(DebugLink, RUVIA_DB_COLUMN(debug_enabled, bool), RUVIA_DB_COLUMN(node_name, std::string, ruvia::db_column_options{ .nullable_ = true }));
 
 RUVIA_DB_PROJECTION(
+    FirmwareTransferSource,
+    RUVIA_DB_COLUMN(storage_path, std::string),
+    RUVIA_DB_COLUMN(size_bytes, std::int64_t),
+    RUVIA_DB_COLUMN(legacy, bool)
+);
+
+RUVIA_DB_PROJECTION(
     FirmwareCleanupSchedule,
     RUVIA_DB_COLUMN(id, std::string),
     RUVIA_DB_COLUMN(storage_path, std::string),
@@ -49,6 +56,7 @@ return 1
 )lua";
 
 inline constexpr std::string_view kSaveLogResultScript = R"lua(
+if redis.call('GET', KEYS[4]) ~= ARGV[4] then return 0 end
 redis.call('SET', KEYS[1], ARGV[1], 'EX', 60)
 if ARGV[2] == '1' then
   redis.call('SET', KEYS[2], ARGV[1])
@@ -58,6 +66,7 @@ return redis.call('PUBLISH', KEYS[1], '')
 )lua";
 
 inline constexpr std::string_view kSaveNodeResultScript = R"lua(
+if redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end
 redis.call('SET', KEYS[1], ARGV[1], 'EX', 60)
 return redis.call('PUBLISH', KEYS[1], '')
 )lua";

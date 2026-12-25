@@ -1,11 +1,15 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
+#include <exception>
 #include <memory>
 
 #include <ruvia/event_loop_ref.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
+#include <ruvia/task_group.h>
 
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
@@ -31,6 +35,9 @@ class CollectorWorker final {
     [[nodiscard]] ruvia::task<void> shutdown();
 
   private:
+    void applySnapshot(const std::shared_ptr<const RuntimeSnapshot>& next);
+    ruvia::task<void> dispatch(message::ProtocolTask task, bool high);
+
     const common::WorkerIdentity& identity_;
     Directory& directory_;
     Commands& commands_;
@@ -40,6 +47,9 @@ class CollectorWorker final {
     DeadlineScheduler scheduler_;
     TcpTransport tcp_;
     SessionRuntime sessions_;
+    ruvia::task_group dispatches_{ worker_ };
+    std::array<std::size_t, 2> active_{};
+    std::exception_ptr dispatchFailure_;
 };
 
 } // namespace service::collector

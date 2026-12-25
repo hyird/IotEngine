@@ -8,6 +8,7 @@
 #include <iterator>
 #include <optional>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -49,7 +50,7 @@ using Outbox = system::entities::OutboxEventEntity;
 using KeyMutation = ruvia::task<std::optional<std::string>>;
 
 // 首投随密钥变更认领。别的业务唤醒 Outbox 时不得抢先重建；请求中断后租约自动到期。
-ruvia::task<void> stageKeyRefresh(ruvia::db_transaction& tx, std::string_view eventId, std::string_view id, std::string_view action) {
+ruvia::task<void> stageKeyRefresh(ruvia::db_transaction& tx, std::string_view eventId, std::string_view id, std::string_view action, infra::database::CommitId& xid) {
     const ruvia::pg_named_argument lease[]{ { "secs", ruvia::db_expr::value(5.0) } };
     const auto until = ruvia::pg_expr::clock_timestamp() + ruvia::pg_expr::call("make_interval", {}, lease);
     const std::array<std::string_view, 8> columns{ "id", "event_type", "aggregate_type", "aggregate_id", "action", "schema_version", "claim_id", "available_at" };
@@ -57,7 +58,7 @@ ruvia::task<void> stageKeyRefresh(ruvia::db_transaction& tx, std::string_view ev
     values.row({ sql::uuid(eventId), sql::text("config.changed"), sql::text("access_key"), sql::text(id), sql::text(action), sql::integer(1), sql::uuid(eventId), until });
     auto insert = tx.repository<Outbox>().insert_builder();
     insert.insert_from(columns, values.query());
-    (void)co_await insert.execute();
+    (void)co_await xid.execute(insert);
 }
 
 ruvia::task<void> writeKey(service::middleware::RequestContext& c, std::string_view id, std::string_view action, ruvia::function_ref<KeyMutation(ruvia::db_transaction&)> write) {
@@ -74,21 +75,19 @@ ruvia::task<void> writeKey(service::middleware::RequestContext& c, std::string_v
             common::reportsReady(c);
         }
     };
-    bool prepared = false;
-    try {
-        co_await db(c).in_transaction([&](ruvia::db_transaction& tx) -> ruvia::task<void> {
+    infra::database::CommitId xid;
+    co_await infra::database::commitOrRecover(
+        infra::database::onCommit(c, xid),
+        [&](ruvia::db_transaction& tx) -> ruvia::task<void> {
             deliveryDevices = co_await write(tx);
-            co_await stageKeyRefresh(tx, eventId, id, action);
-            prepared = true;
-        });
-    } catch (...) {
-        if (prepared && infra::database::commitUncertain(std::current_exception())) {
+            co_await stageKeyRefresh(tx, eventId, id, action, xid);
+        },
+        [&] {
             invalidate();
             common::outboxReady(c);
             resumeReports();
         }
-        throw;
-    }
+    );
 
     std::exception_ptr failure;
     try {
@@ -102,6 +101,7 @@ ruvia::task<void> writeKey(service::middleware::RequestContext& c, std::string_v
     }
 
     bool published = false;
+    bool uncertain = false;
     try {
         auto settle = db(c).repository<Outbox>().update_builder();
         settle.set(Outbox::column<"claim_id">().set_null())
@@ -119,10 +119,19 @@ ruvia::task<void> writeKey(service::middleware::RequestContext& c, std::string_v
         published = (co_await settle.execute()).affected_rows() == 1 && !failure;
     } catch (const std::exception& error) {
         // 投影已可用时，不能因结算回包丢失而丢掉只返回一次的新凭据。
-        if (!failure && infra::database::commitUncertain(std::current_exception())) {
+        uncertain = infra::database::commitUncertain(std::current_exception());
+        LOG_WARN << "access session settlement failed: " << error.what();
+    }
+    if (uncertain && co_await infra::database::awaitSettlement(infra::database::onRow<Outbox>(c, eventId)) && !failure) {
+        try {
+            auto ack = db(c).repository<Outbox>().query_builder();
+            ack.where(Outbox::column<"id">() == eventId && Outbox::column<"published_at">().is_not_null());
+            published = co_await ack.get_exists();
+        } catch (const std::system_error& error) {
+            // 请求可能已取消，保留首投凭据并唤醒两条恢复路径。
+            LOG_WARN << "access settlement verification failed: " << error.what();
             common::outboxPublished(c);
         }
-        LOG_WARN << "access session settlement failed: " << error.what();
     }
     if (published) {
         common::outboxPublished(c);
@@ -250,7 +259,8 @@ ruvia::task<CreatedAccessKey> AccessKeyService::create(service::middleware::Requ
             "open_access_key",
             id
         );
-        co_return message::live::joinIds(devices);
+        // 新密钥还没有目标。更新管理页，不阻塞设备采集。
+        co_return std::string{};
     };
     co_await writeKey(c, id, "created", apply);
 
@@ -280,6 +290,18 @@ ruvia::task<void> AccessKeyService::update(service::middleware::RequestContext& 
     const auto remark = payload.is_present<"remark">() ? trimAccessText(payload.get<"remark">()) : existing.remark;
     auto apply = [&](ruvia::db_transaction& transaction) -> KeyMutation {
         using Key = entities::OpenAccessKeyEntity;
+        const bool inspect = payload.get<"status">() || payload.get<"scopes">() || payload.is_present<"expiresAt">();
+        const auto eligibility = [] {
+            const auto expiry = Key::column<"expires_at">();
+            return ruvia::db_expr::case_when({ { realtimeGrant(), ruvia::db_expr::coalesce({ sql::text(expiry.to_expr()), sql::text("forever") }) } }, sql::text(""));
+        };
+        std::optional<std::string> before;
+        if (inspect) {
+            // 在同一把行锁内比较，未更改的权限、时区等价的过期值都不暂停采集。
+            auto previous = transaction.repository<Key>().query_builder();
+            previous.select(eligibility(), "eligibility").where(sql::activeId<Key>(id)).lock({ .mode_ = ruvia::db_row_lock::update });
+            before = co_await previous.get_scalar<std::string>();
+        }
         auto builder = transaction.repository<Key>().update_builder();
         builder.set(Key::column<"updated_at">().set_now()).where(sql::activeId<Key>(id));
         if (payload.get<"name">()) {
@@ -297,15 +319,23 @@ ruvia::task<void> AccessKeyService::update(service::middleware::RequestContext& 
         if (payload.is_present<"remark">()) {
             builder.set(Key::column<"remark">().set_null_if_empty(remark ? std::string_view(*remark) : std::string_view{}));
         }
-        if (!(co_await builder.execute()).affected_rows()) {
-            common::fail(kNotFoundErrorCode, "调用配置不存在", 404);
-        }
-        const bool accessChanged = payload.get<"status">() || payload.get<"scopes">() || payload.is_present<"expiresAt">();
-        if (!payload.get<"deviceIds">()) {
-            if (accessChanged) {
-                co_return co_await boundDeviceIds(transaction, id);
+        if (!inspect && !payload.get<"deviceIds">()) {
+            if (!(co_await builder.execute()).affected_rows()) {
+                common::fail(kNotFoundErrorCode, "调用配置不存在", 404);
             }
             co_return std::nullopt;
+        }
+        builder.returning({ { "eligibility", eligibility() } });
+        const auto after = co_await builder.get_scalar<std::string>();
+        if (!after) {
+            common::fail(kNotFoundErrorCode, "调用配置不存在", 404);
+        }
+        const bool realtimeChanged = inspect && before != after;
+        if (!payload.get<"deviceIds">()) {
+            if (realtimeChanged) {
+                co_return co_await boundDeviceIds(transaction, id);
+            }
+            co_return std::string{};
         }
 
         // 使用本事务真正替换的绑定，不能依赖鉴权时读取的旧集合。
@@ -315,9 +345,12 @@ ruvia::task<void> AccessKeyService::update(service::middleware::RequestContext& 
             .returning({ { "device_id", sql::text(Binding::column<"device_id">().to_expr()) } });
         auto previous = co_await remove.get_scalars<std::string>();
         co_await insertDevices(transaction, id, devices);
+        if (after->empty() && !realtimeChanged) {
+            co_return std::string{};
+        }
         std::ranges::sort(previous);
         std::vector<std::string> affected;
-        if (accessChanged) {
+        if (realtimeChanged) {
             std::ranges::set_union(previous, devices, std::back_inserter(affected));
         } else {
             std::ranges::set_symmetric_difference(previous, devices, std::back_inserter(affected));
@@ -355,14 +388,27 @@ ruvia::task<void> AccessKeyService::remove(service::middleware::RequestContext& 
         using Key = entities::OpenAccessKeyEntity;
         using Target = entities::OpenDeliveryTargetEntity;
         auto key = transaction.repository<Key>().update_builder();
-        key.set(Key::column<"deleted_at">().set_now()).set(Key::column<"updated_at">().set_now()).where(sql::activeId<Key>(id));
-        if (!(co_await key.execute()).affected_rows()) {
+        key.set(Key::column<"deleted_at">().set_now()).set(Key::column<"updated_at">().set_now()).where(sql::activeId<Key>(id)).returning({ { "realtime", realtimeGrant() } });
+        const auto realtime = co_await key.get_scalar<bool>();
+        if (!realtime) {
             common::fail(kNotFoundErrorCode, "调用配置不存在", 404);
         }
         auto targets = transaction.repository<Target>().update_builder();
         targets.set(Target::column<"deleted_at">().set_now()).set(Target::column<"updated_at">().set_now()).where((Target::column<"access_key_id">().to_expr() == sql::uuid(id)) && Target::column<"deleted_at">().is_null());
-        if (!(co_await targets.execute()).affected_rows()) {
+        if (!*realtime) {
+            if (!(co_await targets.execute()).affected_rows()) {
+                co_return std::nullopt;
+            }
+            co_return std::string{};
+        }
+        const auto types = ruvia::pg_column<Target, "event_types">();
+        targets.returning({ { "reports", Target::column<"status">() == "enabled" && types.json_has_any_key({ "device.data.reported", "device.image.reported" }) } });
+        const auto removed = co_await targets.get_scalars<bool>();
+        if (removed.empty()) {
             co_return std::nullopt;
+        }
+        if (std::ranges::find(removed, true) == removed.end()) {
+            co_return std::string{};
         }
         co_return co_await boundDeviceIds(transaction, id);
     };

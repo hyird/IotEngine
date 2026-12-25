@@ -5,7 +5,6 @@
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_repository.h>
 
-#include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
@@ -56,7 +55,6 @@ ruvia::task<LinkItemDto> requireDebugAccess(service::middleware::RequestContext&
 
 ruvia::task<ruvia::model_boxed_array<service::debug::DebugAcquisitionDto>> LinkDebugService::packets(service::middleware::RequestContext& c, std::string_view id) {
     (void)co_await requireDebugAccess(c, id);
-    co_await service::debug::extendLease(redis(c), message::packet_log::leaseKey("link", id));
     co_return co_await service::debug::packets(redis(c), service::message::packet_log::linkIndexKey(id));
 }
 
@@ -66,8 +64,7 @@ ruvia::task<void> LinkDebugService::setEnabled(service::middleware::RequestConte
     if (link.get<"execution">() && link.get<"execution">()->view() == "edge" && enabled) {
         co_await requireEdgeDebugNode(c, edgeNodeId);
     }
-    const auto write = co_await infra::database::commitAndNotify(db(c), [&c, id, enabled, edgeNodeId](ruvia::db_transaction& transaction) -> ruvia::task<debug::DebugWrite> {
-        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
+    const auto write = co_await infra::database::commitAndNotify(infra::database::onRow<entities::LinkEntity>(c, id), [&c, id, enabled, edgeNodeId](ruvia::db_transaction& transaction) -> ruvia::task<debug::DebugWrite> {
         auto currentBuilder = transaction.repository<entities::LinkEntity>().query_builder();
         currentBuilder.select({ entities::LinkEntity::column<"debug_enabled">().select() }).where(entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null()).lock({ .mode_ = ruvia::db_row_lock::update });
         const auto current = co_await currentBuilder.get_scalar<bool>();

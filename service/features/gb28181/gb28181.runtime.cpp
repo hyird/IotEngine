@@ -1,6 +1,5 @@
 #include "service/features/gb28181/gb28181.runtime.h"
 
-#include <algorithm>
 #include <chrono>
 #include <exception>
 #include <stdexcept>
@@ -26,63 +25,8 @@ bool retryable(const ruvia::db_error& error) {
 
 } // namespace
 
-void GbProjectionRuntime::start(const infra::WorkerLaunch& launch) {
-    tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) {
-        return consume(context, ready, stop);
-    });
-}
-
-ruvia::task<bool> GbProjectionRuntime::submit(ProjectionEvent& event, ruvia::stop_token stop) {
-    if (!wake_ || pending_) {
-        throw std::logic_error("GB28181 projector unavailable or already busy");
-    }
-    auto [reply, receiver] = infra::makeWorkerCompletion<bool>(ruvia::worker_ref::current());
-    pending_.emplace(std::move(event), stop, std::move(reply));
-    wake_->notify();
-    auto result = co_await receiver.wait({ .stop_token_ = stop });
-    co_return result.has_value() && std::move(result).take_value();
-}
-
-ruvia::task<void> GbProjectionRuntime::consume(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
-    auto& directory = *context.worker_state<std::shared_ptr<Directory>>();
-    wake_.emplace(context.worker());
-
-    struct Close {
-        GbProjectionRuntime& runtime;
-
-        ~Close() {
-            runtime.wake_.reset();
-            runtime.pending_.reset();
-        }
-    } close{ *this };
-
-    ready.markReady();
-    while (co_await wake_->wait({ .stop_token_ = stop }) == ruvia::wait_status::value) {
-        bool persisted = false;
-        while (!stop.stop_requested() && !pending_->cancelled.stop_requested()) {
-            try {
-                persisted = co_await DeviceProjector::apply(context, directory, pending_->event);
-                break;
-            } catch (const ruvia::db_error& error) {
-                LOG_WARN << "[GB28181] projection failed: " << error.what();
-                if (!retryable(error)) {
-                    break;
-                }
-            } catch (const std::exception& error) {
-                LOG_WARN << "[GB28181] invalid projection: " << error.what();
-                break;
-            }
-            // Retry the idempotent write in place, never the SIP/SDK action.
-            (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop);
-        }
-        auto reply = std::move(pending_->reply);
-        pending_.reset();
-        (void)reply.complete(persisted);
-    }
-}
-
-CollectorRuntime::CollectorRuntime(ruvia::event_loop_ref loop, common::UuidV7State& uuidState, Config config, std::size_t index, std::shared_ptr<Directory> directory, GbProjectionRuntime& projector)
-    : uuidState_(uuidState), config_(std::move(config)), loop_(std::move(loop)), worker_(loop_.worker()), index_(index), directory_(std::move(directory)), projector_(projector),
+CollectorRuntime::CollectorRuntime(ruvia::event_loop_ref loop, common::UuidV7State& uuidState, Config config, std::size_t index, std::shared_ptr<Directory> directory, ruvia::web_worker_context& context)
+    : uuidState_(uuidState), config_(std::move(config)), loop_(std::move(loop)), worker_(loop_.worker()), index_(index), directory_(std::move(directory)), context_(context),
       scope_(worker_), projectionScope_(worker_),
       devices_([this](const device::Device& device, device::DeviceChange change) {
           enqueueDeviceProjection(device, change);
@@ -143,7 +87,7 @@ ruvia::task<void> CollectorRuntime::initialize() {
                                                     // SIP handling is synchronous up to the acknowledgement.
                                                     // Failures in earlier background cleanup are not its receipt.
                                                     lastSipBarrierSequence_ = projectionQueue_.sequence();
-                                                    return !stopping_ && !projectionQueue_.barriersFull() && projectionQueue_.size() < 2 * kProjectionBarrierCapacity;
+                                                    return !stopping_ && !projectionQueue_.barriersFull() && !projectionQueue_.full();
                                                 },
                                                 [this](const std::string& id, std::uint64_t generation) {
                                                     return directory_->owns(id, { index_, generation });
@@ -160,6 +104,7 @@ ruvia::task<void> CollectorRuntime::initialize() {
             directory_->closeSession({ index_, generation }, id);
         });
         directory_->attach(index_, worker_, controls_, sip_, { .started = sdk_->started(), .ports = sdk_->ports(), .capabilities = sdk_->capabilities() });
+        projectionScope_.spawn(projectionLoop());
         sip_->start();
         started_ = true;
         scope_.spawn(controlLoop());
@@ -195,7 +140,7 @@ ruvia::task<void> CollectorRuntime::shutdown() {
     }
     // SIP stop emits final offline events. A cancelled projection on shutdown
     // never issues a positive acknowledgement.
-    if (projectionDrainRunning_) {
+    if (!projectionQueue_.empty()) {
         drainWake_.emplace(worker_);
         const auto status = co_await drainWake_->wait({ .timeout_ = std::chrono::seconds(5) });
         if (status != ruvia::wait_status::value) {
@@ -209,17 +154,9 @@ ruvia::task<void> CollectorRuntime::shutdown() {
     } catch (const std::exception& error) {
         LOG_WARN << "[GB28181] projection shutdown: " << error.what();
     }
-    for (auto& barrier : projectionQueue_.clear()) {
-        barrier.complete(false);
-    }
+    projectionQueue_.clear();
     directory_->detach(index_);
     sip_.reset();
-}
-
-void CollectorRuntime::startProjectionDrain() {
-    if (ruvia::lane_lease lease{ projectionDrainRunning_ }) {
-        projectionScope_.spawn(drainProjection(std::move(lease)));
-    }
 }
 
 void CollectorRuntime::enqueueDeviceProjection(const device::Device& device, device::DeviceChange change) {
@@ -233,14 +170,20 @@ void CollectorRuntime::enqueueDeviceProjection(const device::Device& device, dev
     } else if (!device.online) {
         directory_->disconnect(device.id, owner);
     }
-    projectionQueue_.pushDevice(device, change, owner);
-    startProjectionDrain();
+    if (projectionQueue_.pushDevice(device, change, owner)) {
+        projectionWake_.notify();
+    } else {
+        LOG_WARN << "[GB28181] projection backlog full, device=" << device.id;
+    }
 }
 
 void CollectorRuntime::enqueueStreamProjection(const media::StreamStatus& stream) {
     if (const auto owner = directory_->streamChange(index_, stream)) {
-        projectionQueue_.pushStream(stream, *owner);
-        startProjectionDrain();
+        if (projectionQueue_.pushStream(stream, *owner)) {
+            projectionWake_.notify();
+        } else {
+            LOG_WARN << "[GB28181] projection backlog full, stream=" << stream.stream;
+        }
     }
 }
 
@@ -250,79 +193,120 @@ void CollectorRuntime::enqueueBarrier(ProjectionCompletion completion, std::uint
         return;
     }
     projectionQueue_.pushBarrier(std::move(completion), after);
-    startProjectionDrain();
 }
 
-ruvia::task<bool> CollectorRuntime::waitForProjection(std::uint64_t after) {
+ruvia::task<bool> CollectorRuntime::waitForProjection(std::uint64_t after, ruvia::operation_options options) {
     auto [completion, receiver] = infra::makeWorkerCompletion<bool>(worker_);
     auto shared = std::make_shared<infra::WorkerCompletionSender<bool>>(std::move(completion));
     enqueueBarrier([shared](bool success) {
         (void)shared->complete(success);
     },
                    after);
-    auto result = co_await receiver.wait({ .stop_token_ = scope_.token() });
+    auto result = co_await receiver.wait(std::move(options));
     co_return result.has_value() && std::move(result).take_value();
 }
 
-ruvia::task<void> CollectorRuntime::drainProjection(ruvia::lane_lease lease) {
-    // Later changes may coalesce locally, but cannot pass an uncommitted write.
-    for (auto draining = std::move(lease); !projectionQueue_.empty() && !projectionScope_.stop_requested();) {
-        auto event = projectionQueue_.pop();
-        if (const auto* barrier = std::get_if<ProjectionBarrier>(&event)) {
-            barrier->complete(!projectionQueue_.failedBetween(barrier->after, barrier->through));
-        } else {
-            auto* device = std::get_if<DeviceProjection>(&event);
-            auto sequences = std::move(device ? device->sequences : std::get<StreamProjection>(event).sequences);
-            bool persisted = false;
-            try {
-                persisted = co_await projector_.submit(event, projectionScope_.token());
-            } catch (const std::exception& error) {
-                LOG_WARN << "[GB28181] projection not confirmed: " << error.what();
+ruvia::task<void> CollectorRuntime::projectionLoop() {
+    const auto stop = projectionScope_.token();
+    try {
+        while (co_await projectionWake_.wait({ .stop_token_ = stop }) == ruvia::wait_status::value) {
+            if (stop.stop_requested()) {
+                co_return;
             }
-            if (!persisted) {
-                projectionQueue_.recordFailure(std::move(sequences));
+            while (auto write = projectionQueue_.takeReady()) {
+                projectionScope_.spawn(project(std::move(*write)));
             }
         }
-        projectionQueue_.pruneFailures(std::min(lastSipBarrierSequence_, activeControlProjection_.value_or(projectionQueue_.sequence())));
+    } catch (...) {
+        if (!stop.stop_requested()) {
+            loop_.report_failure(std::current_exception());
+        }
     }
-    if (drainWake_) {
+}
+
+ruvia::task<void> CollectorRuntime::project(ProjectionQueue::Write write) {
+    const auto stop = projectionScope_.token();
+    bool persisted = false;
+    try {
+        while (!stop.stop_requested()) {
+            if (const auto* rename = std::get_if<RenameProjection>(&write.event);
+                rename && (rename->stop.stop_requested() || std::chrono::steady_clock::now() >= rename->deadline)) {
+                break;
+            }
+            try {
+                persisted = co_await DeviceProjector::apply(context_, *directory_, write.event, stop);
+                break;
+            } catch (const ruvia::db_error& error) {
+                LOG_WARN << "[GB28181] projection failed: " << error.what();
+                if (!retryable(error)) {
+                    break;
+                }
+            }
+            // Retry only this idempotent PG write, never the SIP/SDK action.
+            (void)co_await ruvia::sleep_for(worker_, std::chrono::milliseconds(250), stop);
+        }
+    } catch (const std::exception& error) {
+        LOG_WARN << "[GB28181] projection not confirmed: " << error.what();
+    }
+    projectionQueue_.finish(write, persisted && !stop.stop_requested());
+    if (!projectionQueue_.busy(write.generation())) {
+        controls_->projectionFinished();
+    }
+    if (!projectionQueue_.empty()) {
+        projectionWake_.notify();
+    } else if (drainWake_) {
         drainWake_->notify();
     }
 }
 
 ruvia::task<void> CollectorRuntime::controlLoop() {
-    while (auto item = co_await controls_->next(scope_.token())) {
-        if (item->reply.expired()) {
-            continue;
-        }
-        try {
-            const auto before = projectionQueue_.sequence();
-            activeControlProjection_ = before;
-            auto& command = item->payload;
-            sip::SipServer::Control control{ command.owner.generation, command.deadline, command.stop };
-            auto result = execute(command, control);
-            const bool persisted = projectionQueue_.sequence() == before || co_await waitForProjection(before);
-            bool sent = true;
-            if (control.written) {
-                auto write = co_await control.written->wait({ .timeout_ = ruvia::operation_timeout(control.deadline), .stop_token_ = control.stop });
-                sent = write.has_value() && std::move(write).take_value() && directory_->owns(command.request.deviceId, command.owner);
+    try {
+        while (auto item = co_await controls_->next(projectionQueue_, scope_.token())) {
+            if (item->reply.expired()) {
+                controls_->finished(item->payload.owner.generation);
+                continue;
             }
-            if (!sent || !persisted) {
-                if (const auto* preview = std::get_if<message::gb28181::PreviewStart>(&result)) {
-                    (void)sip_->stopPreview(std::string(preview->get<"sessionId">()->view()));
-                }
-                throw std::runtime_error(sent ? "GB28181 projection was not durably confirmed" : "GB28181 SIP write was not confirmed");
-            }
-            item->settle(std::move(result));
-        } catch (...) {
-            item->settle({}, std::current_exception());
+            scope_.spawn(runControl(std::move(*item)));
         }
-        activeControlProjection_.reset();
+    } catch (...) {
+        if (!stopping_) {
+            loop_.report_failure(std::current_exception());
+        }
     }
 }
 
+ruvia::task<void> CollectorRuntime::runControl(Controls::Item item) {
+    auto& command = item.payload;
+    try {
+        const auto before = projectionQueue_.sequence();
+        sip::SipServer::Control control{ command.owner.generation, command.deadline, command.stop };
+        auto result = execute(command, control);
+        // The HTTP caller can detach without cancelling an already-started
+        // projection. That registration remains busy until the write retires.
+        const ruvia::linked_operation_options wait({ .timeout_ = ruvia::operation_timeout(command.deadline), .stop_token_ = command.stop }, scope_.token());
+        const bool persisted = projectionQueue_.sequence() == before || co_await waitForProjection(before, wait.options());
+        bool sent = true;
+        if (control.written) {
+            auto write = co_await control.written->wait(wait.options());
+            sent = write.has_value() && std::move(write).take_value();
+        }
+        if (!sent || !persisted || stopping_ || command.stop.stop_requested() || std::chrono::steady_clock::now() >= command.deadline ||
+            !devices_.registered(command.request.deviceId, command.owner.generation) || !directory_->owns(command.request.deviceId, command.owner)) {
+            if (const auto* preview = std::get_if<message::gb28181::PreviewStart>(&result)) {
+                (void)sip_->stopPreview(std::string(preview->get<"sessionId">()->view()));
+            }
+            throw std::runtime_error(!sent ? "GB28181 SIP write was not confirmed" : !persisted ? "GB28181 projection was not durably confirmed"
+                                                                                                : "GB28181 command expired, cancelled or lost its owner");
+        }
+        item.settle(std::move(result));
+    } catch (...) {
+        item.settle({}, std::current_exception());
+    }
+    controls_->finished(command.owner.generation);
+}
+
 message::gb28181::ControlResult CollectorRuntime::execute(Command& command, sip::SipServer::Control& control) {
-    if (stopping_ || projectionQueue_.barriersFull() || command.owner.collector != index_ ||
+    if (stopping_ || command.owner.collector != index_ ||
         !devices_.registered(command.request.deviceId, command.owner.generation) || !directory_->executable(command)) {
         throw std::runtime_error("GB28181 command expired, cancelled or lost its owner");
     }
@@ -330,6 +314,10 @@ message::gb28181::ControlResult CollectorRuntime::execute(Command& command, sip:
     const auto& id = request.deviceId;
     const auto& channel = request.channelId;
     using Operation = message::gb28181::Operation;
+    if ((request.operation == Operation::PreviewStart || request.operation == Operation::PreviewStop) &&
+        (projectionQueue_.barriersFull() || projectionQueue_.full())) {
+        throw std::runtime_error("GB28181 projection backlog full");
+    }
     switch (request.operation) {
         case Operation::Catalog:
             if (sip_->queryCatalog(id, &control)) {
@@ -337,15 +325,15 @@ message::gb28181::ControlResult CollectorRuntime::execute(Command& command, sip:
             }
             break;
         case Operation::RenameDevice:
-            if (devices_.updateDeviceName(id, std::move(request.name))) {
-                return {};
-            }
-            break;
         case Operation::RenameChannel:
-            if (devices_.updateChannelName(id, channel, std::move(request.name))) {
-                return {};
+            if (request.operation == Operation::RenameChannel && !devices_.findRouteSnapshot(id, channel)->channelExists) {
+                break;
             }
-            break;
+            if (projectionQueue_.barriersFull() || !projectionQueue_.pushRename({ id, std::move(request.channelId), std::move(request.name), command.owner, command.deadline, command.stop })) {
+                throw std::runtime_error("GB28181 projection backlog full");
+            }
+            projectionWake_.notify();
+            return {};
         case Operation::PreviewStart: {
             const auto preview = sip_->startPreview(id, channel, &control);
             if (!preview) {

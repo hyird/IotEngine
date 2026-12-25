@@ -61,13 +61,16 @@ void requireCollector(const SaveLinkBody& body) {
     }
 }
 
-// 与写入共用采集配置事务锁。先按 Client ID 筛选，地址与链路内去重使用同一规则。
+// 客户端按规范化 Broker 和端口排序，跨链路以相同顺序占用候选身份。
 ruvia::task<void> ensureMqttClientsAvailable(ruvia::db_transaction& transaction, const LinkTargetService::MqttClients& clients, const std::optional<std::string>& excludedId) {
     using Link = entities::LinkEntity;
     std::vector<ruvia::db_expr> clientIds;
     clientIds.reserve(clients.size());
-    for (const auto& entry : clients) {
-        clientIds.push_back(ruvia::db_expr::value(entry.second));
+    for (const auto& [broker, client] : clients) {
+        auto key = std::to_string(broker.first.size()) + ":" + broker.first + ":" + std::to_string(broker.second) + ":";
+        key.append(client);
+        co_await ruvia::pg_transaction(transaction).advisory_lock(key, message::lock::kMqttClientSeed);
+        clientIds.push_back(ruvia::db_expr::value(client));
     }
     const auto targets = ruvia::pg_expr::json_get(Link::column<"endpoint">().to_expr(), "targets");
     const auto target = ruvia::db_expr::table_column("target", "value");
@@ -91,10 +94,13 @@ ruvia::task<void> ensureMqttClientsAvailable(ruvia::db_transaction& transaction,
 }
 
 ruvia::task<void> ensureAvailable(ruvia::db_transaction& transaction, const std::string& name, const std::string& mode, const std::string& ip, std::int64_t port, const std::optional<std::string>& excludedId) {
+    co_await ruvia::pg_transaction(transaction).advisory_lock(name, message::lock::kLinkNameSeed);
     const auto nameTaken = entities::LinkEntity::column<"name">().to_expr() == ruvia::db_expr::value(name);
     auto queryBuilder = transaction.repository<entities::LinkEntity>().query_builder();
     queryBuilder.select({ { "value0", sql::integer(1) } }).where(entities::LinkEntity::column<"deleted_at">().is_null());
     if (mode == "TCP Server") {
+        const auto listener = ip + ":" + std::to_string(port);
+        co_await ruvia::pg_transaction(transaction).advisory_lock(listener, message::lock::kLinkListenerSeed);
         const auto endpoint = entities::LinkEntity::column<"endpoint">().to_expr();
         const auto endpointPort = ruvia::pg_expr::json_get_text(endpoint, "port");
         const auto endpointPortText = ruvia::db_expr::coalesce({ endpointPort, ruvia::db_expr::value("") });
@@ -152,10 +158,10 @@ ruvia::task<CollectorLink> prepareLink(service::middleware::RequestContext& c, r
 
 ruvia::task<void> LinkService::create(service::middleware::RequestContext& c, const SaveLinkBody& body) {
     requireCollector(body);
+    infra::database::CommitId xid;
     (void)co_await infra::database::commitAndNotify(
-        db(c),
-        [&c, &body](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
-            co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
+        infra::database::onCommit(c, xid),
+        [&c, &body, &xid](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
             auto [id, name, protocol, endpointJson, status] = co_await prepareLink(c, transaction, body);
             entities::LinkEntity link;
             link.set<"id">(id);
@@ -165,7 +171,9 @@ ruvia::task<void> LinkService::create(service::middleware::RequestContext& c, co
             link.set<"status">(status);
             link.set<"created_by">(c.userId);
             link.set<"execution">("collector");
-            (void)co_await transaction.repository<entities::LinkEntity>().insert(link);
+            auto insert = transaction.repository<entities::LinkEntity>().insert_builder();
+            insert.values(link);
+            (void)co_await xid.execute(insert);
             co_await service::auth::ResourceAcl::grantCreatorManage(
                 transaction,
                 c.worker_state<service::common::UuidV7State>(),
@@ -186,11 +194,11 @@ ruvia::task<void> LinkService::create(service::middleware::RequestContext& c, co
 ruvia::task<void> LinkService::update(service::middleware::RequestContext& c, std::string_view id, const SaveLinkBody& body) {
     requireCollector(body);
     (void)co_await infra::database::commitAndNotify(
-        db(c),
+        infra::database::onRow<entities::LinkEntity>(c, id),
         [&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
-            co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
             auto lookupBuilder = transaction.repository<entities::LinkEntity>().query_builder();
             lookupBuilder.select({ { "mode", ruvia::pg_expr::json_get_text(entities::LinkEntity::column<"endpoint">().to_expr(), "mode") }, entities::LinkEntity::column<"protocol">().select(), { "created_by", sql::text(entities::LinkEntity::column<"created_by">().to_expr()) }, { "endpoint", sql::text(entities::LinkEntity::column<"endpoint">().to_expr()) } }).where(sql::activeId<entities::LinkEntity>(id) && entities::LinkEntity::column<"execution">() == "collector");
+            lookupBuilder.lock({ .mode_ = ruvia::db_row_lock::update });
             const auto current = co_await lookupBuilder.get_first<entities::EditableLink>();
             if (!current) {
                 service::common::fail(kNotFoundErrorCode, "链路不存在", 404);
@@ -216,11 +224,11 @@ ruvia::task<void> LinkService::update(service::middleware::RequestContext& c, st
 
 ruvia::task<void> LinkService::remove(service::middleware::RequestContext& c, std::string_view id) {
     (void)co_await infra::database::commitAndNotify(
-        db(c),
+        infra::database::onRow<entities::LinkEntity>(c, id),
         [&c, id](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
-            co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
             ruvia::db_find_options options;
             options.where_ = entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null();
+            options.lock_ = ruvia::db_lock_options{};
             const auto link = co_await transaction.repository<entities::LinkEntity>().find_first(options);
             if (!link) {
                 service::common::fail(kNotFoundErrorCode, "链路不存在", 404);

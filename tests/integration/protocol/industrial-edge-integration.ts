@@ -767,6 +767,7 @@ try {
         'unresponsive session retained its lease'
     );
     await redis.send('LPUSH', [`iot:v2:edge:commands:${node}`, 'invalid-envelope']);
+    let recoveryProbe: Buffer | undefined;
 
     recoverySequence = 1n;
     recoveryEpoch = 0n;
@@ -795,14 +796,32 @@ try {
                 clearTimeout(timer);
                 resolve();
             }
-            if (message.has(80)) socket!.send(recoveryEnvelope(81, message.get(80) as Buffer));
+            if (message.has(80)) recoveryProbe = message.get(80) as Buffer;
             if (message.has(50)) attempted.push(message.get(50) as Buffer);
         };
     });
     await until(
-        async () => attempted.length === 1,
+        async () => recoveryProbe !== undefined,
         'a discarded invalid entry blocked the queued command after reconnect'
     );
+    await db.begin(async (tx) => {
+        await tx`SELECT id FROM edge_node WHERE id=${node} FOR UPDATE`;
+        assert(socket && recoveryProbe);
+        socket.send(recoveryEnvelope(24, field(26, 71)));
+        await until(
+            async () =>
+                (
+                    await tx`SELECT 1 FROM pg_locks WHERE NOT granted
+                    AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`
+                ).length > 0,
+            'heartbeat did not reach the locked node'
+        );
+        socket.send(recoveryEnvelope(81, recoveryProbe));
+        await until(
+            async () => attempted.length === 1,
+            'matching Pong waited behind the blocked heartbeat projection'
+        );
+    });
     assert(
         (decode(attempted[0]).get(1) as Buffer).equals(bytes(recovery.commandId)),
         'reconnect changed the command identity'

@@ -186,16 +186,22 @@ try {
         };
     });
 
-    socket.send(envelope(85, vpnResult));
-    await until(
-        async () =>
-            (await db`SELECT 1 FROM edge_task WHERE id=${task} AND status='succeeded'`).length > 0,
-        'VPN task not completed'
-    );
-    await until(
-        async () => (await routeStatus()) === 'active',
-        'VPN result not applied to the route'
-    );
+    await db.begin(async (tx) => {
+        // A bridge allocation elsewhere cannot block this peer's receipt.
+        await tx`SELECT pg_advisory_xact_lock(5282804697543808068::bigint)`;
+        assert(socket);
+        socket.send(envelope(85, vpnResult));
+        await until(
+            async () =>
+                (await db`SELECT 1 FROM edge_task WHERE id=${task} AND status='succeeded'`).length >
+                0,
+            'VPN task not completed'
+        );
+        await until(
+            async () => (await routeStatus()) === 'active',
+            'unrelated VPN allocation blocked a route receipt'
+        );
+    });
     const [completed] = await db`SELECT completed_at FROM edge_task WHERE id=${task}`;
     console.log('PASS VPN config result moves edge_task and reaches the VPN feature');
 
@@ -285,13 +291,58 @@ try {
     );
     await db`INSERT INTO edge_node_resource(node_id,kind,resource_key,address_mode,device,is_up,is_bridge,ipv4,prefix_length)
         VALUES(${peerNode},'network','lan','static','br-lan',true,true,'192.168.78.1',24)`;
-    const created = await apiCall('POST', '/vpn/peers', createBody);
+    // The registration preflight still sees the old key and LAN. A capability
+    // update takes the node lock before changing its inventory. No later
+    // report will replay these changes for the previously unregistered node.
+    const rotatedKey = crypto.getRandomValues(Buffer.alloc(32)).toString('base64');
+    async function registerDuringChange(withdraw: boolean) {
+        let registering!: Promise<ApiReply>;
+        await db.begin(async (tx) => {
+            if (withdraw) {
+                await tx`UPDATE edge_node SET enrollment_status='pending' WHERE id=${peerNode}`;
+            } else {
+                await tx`UPDATE edge_node SET capability=jsonb_set(capability,'{vpn,publicKey}',to_jsonb(${rotatedKey}::text))
+                    WHERE id=${peerNode}`;
+                await tx`UPDATE edge_node_resource SET ipv4='192.168.79.1'
+                    WHERE node_id=${peerNode} AND kind='network'`;
+            }
+            registering = apiCall('POST', '/vpn/peers', createBody);
+            await until(
+                async () => {
+                    const [reservation] = await tx`SELECT status,revoked_at,release_id FROM vpn_peer
+                    WHERE edge_node_id=${peerNode}`;
+                    return (
+                        reservation?.status === 'revoked' &&
+                        !reservation.revoked_at &&
+                        !reservation.release_id
+                    );
+                },
+                'registration did not reserve the peer before activation',
+                5000
+            );
+        });
+        return registering;
+    }
+    assert.equal(
+        (await registerDuringChange(true)).code,
+        21003,
+        'activation ignored lost approval'
+    );
+    assert.equal((await db`SELECT id FROM vpn_peer WHERE edge_node_id=${peerNode}`).length, 0);
+    await db`UPDATE edge_node SET enrollment_status='approved' WHERE id=${peerNode}`;
+    const created = await registerDuringChange(false);
     assert.equal(created.code, 0);
     const peerRow = async () =>
         (await db`SELECT status,public_key,revoked_at FROM vpn_peer WHERE id=${created.id}`)[0];
     let peer = await peerRow();
     assert.equal(peer.status, 'active');
-    assert.equal(peer.public_key, registrationKey);
+    assert.equal(peer.public_key, rotatedKey, 'activation used the preflight public key');
+    assert.equal(
+        (await db`SELECT target_cidr FROM vpn_route WHERE edge_peer_id=${created.id}`)[0]
+            .target_cidr,
+        '192.168.79.0/24',
+        'activation used a bridge from another capability generation'
+    );
     assert.equal(peer.revoked_at, null);
     assert.equal(
         (await db`SELECT count(*)::int AS count FROM vpn_peer WHERE edge_node_id=${peerNode}`)[0]
@@ -381,12 +432,37 @@ try {
     assert.equal(revoked.length, afterPatch.length + 1, 'one persistent stop per revocation');
     assert.equal(BigInt(revoked.at(-1).version), nextVersion + 1n);
     assert.equal(revoked.at(-1).enabled, 'false');
+    const revocation = async () =>
+        (
+            await db`SELECT id,status,revoked_at,release_id,config_revision,config_pending_by,host(assigned_ipv4) AS assigned_ipv4
+            FROM vpn_peer WHERE id=${created.id}`
+        )[0];
+    const original = await revocation();
+    assert.ok(original.revoked_at);
+    await db`UPDATE edge_node_resource SET is_up=false WHERE node_id=${peerNode} AND kind='network'`;
+    assert.equal((await apiCall('POST', '/vpn/peers', createBody)).code, 21008);
+    assert.deepEqual(
+        await revocation(),
+        original,
+        'failed reactivation turned a revocation into a temporary registration'
+    );
+    assert.deepEqual(
+        [...(await tasks())],
+        [...revoked],
+        'failed reactivation lost stop delivery progress'
+    );
+    await db`UPDATE edge_node_resource SET is_up=true WHERE node_id=${peerNode} AND kind='network'`;
     const reactivated = await apiCall('POST', '/vpn/peers', {
         ...createBody,
         name: 'Reactivated edge',
     });
     assert.equal(reactivated.code, 0);
     assert.equal(reactivated.id, created.id, 'a revoked edge peer is reused');
+    assert.equal(
+        (await revocation()).assigned_ipv4,
+        original.assigned_ipv4,
+        'reactivation changed the reserved address'
+    );
     peer = await peerRow();
     assert.equal(peer.status, 'active');
     assert.equal(peer.revoked_at, null);

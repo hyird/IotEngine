@@ -11,9 +11,31 @@
 
 namespace service::middleware {
 
+namespace topic = service::message::live::topic;
+
+bool LiveChannel::interested(std::string_view name, std::string_view payload) const {
+    if ((paused && name != accessTopic) || std::ranges::find(topics, name) == topics.end()) {
+        return false;
+    }
+    if (!acceptsId || payload.empty()) {
+        return true;
+    }
+    for (;;) {
+        const auto separator = payload.find(',');
+        if (acceptsId(name, payload.substr(0, separator))) {
+            return true;
+        }
+        if (separator == std::string_view::npos) {
+            return false;
+        }
+        payload.remove_prefix(separator + 1);
+    }
+}
+
 LiveSubscription::LiveSubscription(
     ruvia::context& context,
     std::vector<std::string> topics,
+    const std::vector<LiveChannel>& active,
     ruvia::stop_token cancellation
 ) : hub_(context.worker_state<std::shared_ptr<service::common::LivePort>>()),
     topics_(std::move(topics)),
@@ -37,6 +59,14 @@ LiveSubscription::LiveSubscription(
         auth ? auth->sessionId : std::string{},
         [this] {
             wake_.notify();
+        },
+        // The vector belongs to the stream and is replaced in place before
+        // each new scope's first read. Recovery always bypasses this filter.
+        [this, &active](std::size_t index, std::string_view payload) {
+            const auto& name = topics_[index];
+            return name == topic::kAuth || std::ranges::any_of(active, [&](const LiveChannel& channel) {
+                       return channel.interested(name, payload);
+                   });
         }
     );
     syncFromHub();
@@ -125,7 +155,7 @@ void LiveSubscription::accept(std::string_view channel, std::string_view payload
     const auto found = std::find(channels_.begin(), channels_.end(), channel);
     const auto index = static_cast<std::size_t>(found - channels_.begin());
     const auto& topic = topics_[index];
-    if (topic == service::message::live::topic::kAuth || topic == service::message::live::topic::kAccess) {
+    if (topic == service::message::live::topic::kAuth || topic == service::message::live::topic::kAccess || topic == service::message::live::topic::kDeviceAccess) {
         authorization.invalidate();
     }
     pending_.add(topic, payload);

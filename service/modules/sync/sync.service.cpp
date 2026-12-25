@@ -454,7 +454,7 @@ ruvia::task<ruvia::model_boxed_array<SyncPointDto>> SyncRuleService::points(serv
 ruvia::task<void> SyncRuleService::create(service::middleware::RequestContext& c, const SyncRuleInput& input) {
     const auto rule = co_await validated(c, input);
     const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
-    co_await infra::database::commitAndNotify(db(c), [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    co_await infra::database::commitAndNotify(infra::database::onRow<Device>(c, rule.sourceDeviceId), [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         co_await ensureConsistent(transaction, rule, std::nullopt);
         const std::array<std::string_view, 12> columns{ Rule::column_name<"id">(), Rule::column_name<"name">(), Rule::column_name<"source_device_id">(), Rule::column_name<"source_point_id">(), Rule::column_name<"target_device_id">(), Rule::column_name<"target_point_id">(), Rule::column_name<"expression">(), Rule::column_name<"deadband">(), Rule::column_name<"lower_limit">(), Rule::column_name<"upper_limit">(), Rule::column_name<"status">(), Rule::column_name<"created_by">() };
         ruvia::db_values_builder values(columns);
@@ -480,7 +480,7 @@ ruvia::task<void> SyncRuleService::update(service::middleware::RequestContext& c
     const auto existing = co_await requireRule(c, id, "write");
     const auto rule = co_await validated(c, input);
     const bool changed = definitionChanged(existing, rule);
-    co_await infra::database::commitAndNotify(db(c), [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    co_await infra::database::commitAndNotify(infra::database::onRow<Rule>(c, id), [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         co_await ensureConsistent(transaction, rule, id);
         auto updateBuilder = transaction.repository<Rule>().update_builder();
         updateBuilder.set(Rule::column<"name">().set(rule.name)).where(authorizedVersion(existing));
@@ -519,7 +519,7 @@ ruvia::task<void> SyncRuleService::update(service::middleware::RequestContext& c
 
 ruvia::task<void> SyncRuleService::remove(service::middleware::RequestContext& c, std::string_view id) {
     const auto existing = co_await requireRule(c, id, "manage");
-    co_await infra::database::commitAndNotify(db(c), [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    co_await infra::database::commitAndNotify(infra::database::onRow<Rule>(c, id), [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         auto removal = transaction.repository<Rule>().update_builder();
         removal.set(Rule::column<"deleted_at">().set_now())
             .set(Rule::column<"updated_at">().set_now())

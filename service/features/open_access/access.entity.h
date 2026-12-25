@@ -25,7 +25,7 @@ return previous or ''
 RUVIA_DB_PROJECTION(SessionSnapshot, RUVIA_DB_COLUMN(access_key_hash, std::string), RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(status, std::string), RUVIA_DB_COLUMN(expires_at_ms, std::string), RUVIA_DB_COLUMN(scopes, std::string), RUVIA_DB_COLUMN(device_ids, std::string));
 
 // 首投按设备排除，重试按 (事件, 目标) 排除；重启时从已提交进度继续，不需要租约。
-// Ruvia 构造器不能组合两个有界队首、每设备横向限量和同快照的撤权结算。
+// 选批只读。没有有效目标也返回原键，和网络回执一样在原窗口内幂等结算。
 inline constexpr std::string_view kDueDeliveries = R"sql(
 WITH pending AS MATERIALIZED (
     SELECT id, aggregate_id, available_at, occurred_at
@@ -78,39 +78,29 @@ WITH pending AS MATERIALIZED (
                ELSE d.expires_at > now() AND t.id = d.previous_target AND t.kind = d.previous_kind AND k.id = d.previous_key END
          ORDER BY t.id LIMIT 4
       ) destination ON true
-), published AS (
-    UPDATE outbox_event e SET published_at = now(), attempts = e.attempts + 1, last_error = NULL
-      FROM authorized a
-     WHERE a.attempts = 0 AND a.target_id IS NULL AND e.id = a.id
-       AND e.published_at IS NULL AND e.dead_lettered_at IS NULL
-    RETURNING e.id
-), retired AS (
-    UPDATE open_delivery_progress p SET retry_at = NULL, expires_at = NULL, body = NULL
-      FROM authorized a WHERE a.target_id IS NULL AND p.event_id = a.id AND p.target_id = a.previous_target
-    RETURNING p.event_id
 ), candidates AS (
     -- 先判断是否只剩一个首投目标，再按全局名额和字节截断；在途设备不参与首投选择。
     (SELECT *, count(*) OVER (PARTITION BY id) = 1 AS last_target
-       FROM authorized WHERE target_id IS NOT NULL AND attempts = 0 ORDER BY due_at, id, target_id LIMIT $3)
+       FROM authorized WHERE attempts = 0 ORDER BY due_at, id, target_id LIMIT $3)
     UNION ALL
-    SELECT *, false FROM authorized WHERE target_id IS NOT NULL AND attempts > 0
+    SELECT *, false FROM authorized WHERE attempts > 0
 ), sized AS (
-    SELECT *, coalesce(octet_length(body), octet_length(payload::text)) +
-           octet_length(url) + octet_length(headers::text) AS bytes FROM candidates
+    SELECT *, CASE WHEN target_id IS NULL THEN 0 ELSE coalesce(octet_length(body), octet_length(payload::text)) +
+           octet_length(url) + octet_length(headers::text) END AS bytes FROM candidates
 ), ranked AS (
     SELECT *, sum(bytes) OVER (ORDER BY due_at, id, target_id) AS total FROM sized
 ), batch AS (
     SELECT id::text AS event_id, event_type, device_id, payload->>'device_code' AS device_code,
            floor(extract(epoch FROM occurred_at) * 1000)::bigint AS occurred_at_ms,
-           CASE WHEN attempts = 0 THEN (payload->'data')::text ELSE body END AS data,
-           device_name, current_code, target_id::text, access_key_id::text, kind, url, headers::text,
+           CASE WHEN target_id IS NULL THEN NULL WHEN attempts = 0 THEN (payload->'data')::text ELSE body END AS data,
+           device_name, current_code, coalesce(target_id, previous_target)::text AS target_id, target_id IS NULL AS retire,
+           access_key_id::text, kind, url, headers::text,
            secret, username, password, timeout_seconds, skip_tls_verify, attempts, due_at, last_target,
            floor(extract(epoch FROM least(key_expiry, expires_at)) * 1000)::bigint AS expires_at_ms
       FROM ranked WHERE total <= $5::bigint OR (total = bytes AND $6::boolean)
 )
 SELECT b.*, summary.* FROM (
-    SELECT (SELECT count(*) FROM published) AS published, (SELECT count(*) FROM retired) AS retired,
-           (SELECT count(*) = 256 FROM pending) AS full_page,
+    SELECT (SELECT count(*) = 256 FROM pending) AS full_page,
            -- 本轮已到期的行不能盖住后续截止。选中但字节不足的行等在途归还容量。
            ceil(extract(epoch FROM least((SELECT min(available_at) FROM pending WHERE available_at > now()),
                                          (SELECT min(retry_at) FROM retries WHERE retry_at > now()))
@@ -129,25 +119,38 @@ WITH incoming AS MATERIALIZED (
         failed boolean, finish boolean, completed_ms bigint, delay_ms int, target text, http_status int,
         message text, body text, response jsonb
       )
+), discarded AS MATERIALIZED (
+    SELECT * FROM json_to_recordset($2::json) AS r(event_id uuid, target_id uuid, attempts int)
+), retired AS (
+    UPDATE open_delivery_progress p SET retry_at = NULL, expires_at = NULL, body = NULL
+      FROM discarded d WHERE p.event_id = d.event_id AND p.target_id = d.target_id
+       AND p.retry_at IS NOT NULL AND p.attempts = d.attempts
 ), finished AS (
     UPDATE outbox_event e SET published_at = now(), attempts = e.attempts + 1, last_error = NULL
-      FROM incoming i
-     WHERE i.finish AND e.id = i.event_id AND e.published_at IS NULL AND e.dead_lettered_at IS NULL
+      FROM (SELECT event_id, target_id FROM incoming WHERE finish
+            UNION ALL SELECT event_id, target_id FROM discarded WHERE target_id IS NULL) i
+     WHERE e.id = i.event_id AND e.published_at IS NULL AND e.dead_lettered_at IS NULL
     RETURNING e.id AS event_id, i.target_id
-), progressed AS (
-    INSERT INTO open_delivery_progress AS p(event_id, target_id, access_key_id, kind, attempts, retry_at, expires_at, body)
+), started AS (
+    INSERT INTO open_delivery_progress(event_id, target_id, access_key_id, kind, attempts, retry_at, expires_at, body)
     SELECT event_id, target_id, access_key_id, kind, attempts, due,
            CASE WHEN failed THEN completed + interval '168 hours' END,
            CASE WHEN failed THEN body END
-      FROM incoming WHERE NOT finish
-    ON CONFLICT (event_id, target_id) DO UPDATE SET
-        attempts = excluded.attempts,
-        retry_at = CASE WHEN excluded.retry_at IS NOT NULL THEN least(excluded.retry_at, p.expires_at) END,
-        expires_at = CASE WHEN excluded.retry_at IS NOT NULL THEN p.expires_at END,
-        body = CASE WHEN excluded.retry_at IS NOT NULL THEN p.body END
-    WHERE p.retry_at IS NOT NULL AND p.attempts + 1 = excluded.attempts
-      AND p.access_key_id = excluded.access_key_id AND p.kind = excluded.kind
+      FROM incoming WHERE attempts = 1 AND NOT finish
+    ON CONFLICT (event_id, target_id) DO NOTHING
     RETURNING event_id, target_id
+), retried AS (
+    -- 上次重试成功但回包丢失，保留期回收可能已经级联删除进度。重交不能重新插入。
+    UPDATE open_delivery_progress p SET
+        attempts = i.attempts,
+        retry_at = CASE WHEN i.failed THEN least(i.due, p.expires_at) END,
+        expires_at = CASE WHEN i.failed THEN p.expires_at END,
+        body = CASE WHEN i.failed THEN p.body END
+      FROM incoming i
+     WHERE i.attempts > 1 AND p.event_id = i.event_id AND p.target_id = i.target_id
+       AND p.retry_at IS NOT NULL AND p.attempts + 1 = i.attempts
+       AND p.access_key_id = i.access_key_id AND p.kind = i.kind
+    RETURNING p.event_id, p.target_id
 ), logged AS (
     INSERT INTO open_access_log(id, access_key_id, target_id, direction, action, event_type, status,
                                 http_method, target, http_status, device_id, device_code, message,
@@ -157,7 +160,7 @@ WITH incoming AS MATERIALIZED (
            CASE WHEN i.kind = 'mqtt' THEN 'PUBLISH' ELSE 'POST' END,
            i.target, nullif(i.http_status, 0), e.aggregate_id::uuid, nullif(e.payload->>'device_code', ''),
            nullif(i.message, ''), i.body::jsonb, i.response, i.completed
-      FROM incoming i JOIN (SELECT * FROM finished UNION ALL SELECT * FROM progressed) applied USING (event_id, target_id)
+      FROM incoming i JOIN (SELECT * FROM finished UNION ALL SELECT * FROM started UNION ALL SELECT * FROM retried) applied USING (event_id, target_id)
       JOIN outbox_event e ON e.id = i.event_id
     RETURNING id, target_id, access_key_id, action, created_at, status, message, http_status
 ), latest AS (

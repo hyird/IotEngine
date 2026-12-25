@@ -14,6 +14,7 @@
 
 #include "service/common/http/http.h"
 #include "service/common/live/change.port.h"
+#include "service/common/types/timestamp.h"
 #include "service/modules/alert/alert.entity.h"
 #include "service/modules/alert/alert.error.h"
 #include "service/modules/alert/alert.tables.entity.h"
@@ -205,7 +206,7 @@ ruvia::task<void> AlertRecordService::batchAcknowledge(service::middleware::Requ
     (void)co_await acknowledgeActive(c, matches);
 }
 
-ruvia::task<std::string> AlertRecordService::stats(service::middleware::RequestContext& c) {
+ruvia::task<std::string> AlertRecordService::stats(service::middleware::RequestContext& c, std::chrono::sys_days day) {
     const auto actor = co_await service::device::DeviceAccessService::actor(c);
     ruvia::db_query unresolved;
     const auto count = ruvia::db_expr::count();
@@ -216,7 +217,8 @@ ruvia::task<std::string> AlertRecordService::stats(service::middleware::RequestC
     unresolved.add_select(ruvia::db_expr::count(ruvia::db_expr::column(Record::column_name<"device_id">()), ruvia::db_set_quantifier::distinct).as("affected_devices"))
         .from(Record::table_name())
         .and_where(Record::column<"status">().in({ "active", "acknowledged" }));
-    const auto today = ruvia::db_expr::now().cast(Type::date);
+    const auto start = common::utcTimestamp(day);
+    const auto today = ruvia::db_expr::value(start).cast(Type::timestamp_tz);
     ruvia::db_query todayNew;
     todayNew.select(count.as("total")).from(Record::table_name()).and_where(Record::column<"triggered_at">().to_expr() >= today);
     ruvia::db_query acknowledged;

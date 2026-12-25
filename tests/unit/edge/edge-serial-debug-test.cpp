@@ -44,6 +44,7 @@ int main() {
     const auto ticket = SerialTargetRecord::decode("00000000-0000-7000-8000-000000000001\n1|2|owner\n/dev/ttyS1");
     require(ticket && ticket->path == "/dev/ttyS1", "ticket mapping failed");
     require(!SerialTargetRecord::decode("00000000-0000-7000-8000-000000000001\nowner\n/dev/ttyS1\nextra"), "multiline path accepted");
+    require(!SerialTargetRecord::decode("00000000-0000-7000-8000-000000000001\n\n/dev/ttyS1"), "serial ticket missing its node lease was accepted");
     const BrowserBindingRecord binding{
         "00000000-0000-7000-8000-000000000002",
         "00000000-0000-7000-8000-000000000003",
@@ -51,6 +52,10 @@ int main() {
     };
     const auto restored = BrowserBindingRecord::decode(binding.encode());
     require(restored && restored->userId == binding.userId && restored->connectionId == binding.connectionId && restored->ticket.nodeSession == binding.ticket.nodeSession && restored->ticket.path == binding.ticket.path, "browser binding lost connection ownership");
+    require(restored->matches(binding.userId, binding.connectionId, ticket->nodeId, ticket->nodeSession), "original serial connection lost access");
+    require(!restored->matches(binding.userId, binding.connectionId, ticket->nodeId, "1|3|owner"), "serial binding survived a worker handoff with the same epoch");
+    require(!restored->matches(binding.userId, binding.connectionId, ticket->nodeId, "1|2|next"), "serial binding survived a process handoff with the same epoch");
+    require(!restored->matches(binding.userId, "00000000-0000-7000-8000-000000000004", ticket->nodeId, ticket->nodeSession), "another socket of the same user inherited the serial session");
     require(!BrowserBindingRecord::decode("other-user\n" + binding.connectionId + "\n" + binding.encode()), "invalid browser owner accepted");
     std::cout << "serial debug protocol tests passed\n";
 }

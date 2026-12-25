@@ -29,31 +29,6 @@ enum class DeviceChange {
     Registration,
     Status,
     Catalog,
-    DeviceName,
-    ChannelName,
-};
-
-// The device changes carried by one coalesced projection. The Worker applies
-// the union of the fields owned by these kinds from the latest snapshot, which
-// equals applying the individual changes of one session in order.
-class DeviceChangeSet final {
-  public:
-    DeviceChangeSet() = default;
-
-    explicit DeviceChangeSet(DeviceChange change) noexcept { add(change); }
-
-    void add(DeviceChange change) noexcept { bits_ |= bit(change); }
-
-    [[nodiscard]] bool contains(DeviceChange change) const noexcept {
-        return (bits_ & bit(change)) != 0;
-    }
-
-  private:
-    static constexpr std::uint8_t bit(DeviceChange change) noexcept {
-        return static_cast<std::uint8_t>(1U << static_cast<unsigned>(change));
-    }
-
-    std::uint8_t bits_{ 0 };
 };
 
 struct Channel {

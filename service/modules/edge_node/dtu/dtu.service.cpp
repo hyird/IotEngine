@@ -12,26 +12,68 @@
 
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/db_executor.h>
+#include <ruvia/db_pg_query.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 
-#include "service/common/database/advisory_lock.h"
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
 #include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/infra/database/commit.h"
 #include "service/modules/edge_node/access/access.service.h"
+#include "service/modules/edge_node/edge_node.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/edge_node/expression.internal.h"
-#include "service/modules/edge_node/operations/operations.service.h"
+#include "service/modules/link/link.tables.entity.h"
 
 namespace service::edge_node {
 
 namespace module_pb = ::iot::edge::v1;
 
 using Type = ruvia::db_data_type;
+
+namespace {
+
+ruvia::task<void> lockDtuNode(ruvia::db_transaction& transaction, std::string_view nodeId, bool saving) {
+    using Node = entities::EdgeNodeEntity;
+    auto node = transaction.repository<Node>().query_builder();
+    node.select({ Node::column<"enrollment_status">().select(), { "capability", booleanText(ruvia::pg_expr::json_get_text(Node::column<"capability">().to_expr(), "dtu")) } })
+        .where(Node::column<"id">() == nodeId)
+        .lock({ .mode_ = ruvia::db_row_lock::update });
+    const auto locked = co_await node.get_first<entities::NodeCapability>();
+    if (!locked) {
+        service::common::fail(17001, "边缘节点不存在", 404);
+    }
+    if (saving && locked->get<"enrollment_status">() != "approved") {
+        service::common::fail(17002, "边缘节点尚未批准注册", 409);
+    }
+    if (saving && !locked->get<"capability">()) {
+        service::common::fail(17004, "DTU 透传不可用", 409);
+    }
+}
+
+// 与边缘采集通道共用节点锁。停用的通道不占用串口和监听端口。
+ruvia::task<void> checkAcquisition(ruvia::db_transaction& transaction, std::string_view nodeId, const module_pb::DtuConfig& config) {
+    if (!config.enabled() || config.south_mode() == module_pb::LINK_MODE_TCP_CLIENT) {
+        co_return;
+    }
+    using Link = service::link::entities::LinkEntity;
+    const auto endpoint = ruvia::pg_column<Link, "endpoint">();
+    auto links = transaction.repository<Link>().query_builder();
+    links.where(Link::column<"edge_node_id">() == nodeId && Link::column<"deleted_at">().is_null() && Link::column<"status">() == "enabled");
+    if (config.south_mode() == module_pb::LINK_MODE_SERIAL) {
+        links.and_where(endpoint.json_text_equals("transport", "serial") && endpoint.json_text_equals("interface", config.serial().channel()));
+    } else {
+        links.and_where(endpoint.json_text_equals("mode", "TCP Server") && endpoint.json_text_equals("port", std::to_string(config.south_port())));
+    }
+    if (co_await links.get_exists()) {
+        service::common::fail(17006, "该南向串口或监听端口已被采集通道占用", 409);
+    }
+}
+
+} // namespace
 
 ruvia::task<DtuChannelsDto> DtuService::dtuChannels(service::middleware::RequestContext& c, std::string_view nodeId) {
     co_await EdgeAccessService::requireNodeAccess(c, nodeId, "read");
@@ -62,17 +104,13 @@ ruvia::task<DtuChannelsDto> DtuService::dtuChannels(service::middleware::Request
 
 ruvia::task<void> DtuService::saveDtuChannel(service::middleware::RequestContext& c, std::string_view nodeId, const DtuChannelBody& body) {
     co_await EdgeAccessService::requireNodeAccess(c, nodeId, "write");
-    co_await EdgeAccessService::requireNodeCapability(c, nodeId, "dtu", "DTU 透传");
     const auto stringValue = [](const auto& value, std::string_view fallback) {
         return value ? value->view() : fallback;
     };
     module_pb::DtuConfig config;
-    std::array<std::uint8_t, 16> id{};
-    const auto channelId = body.get<"channelId">().view();
-    if (!service::common::uuidBytes(channelId, id)) {
-        service::common::fail(17003, "通道 ID 无效", 400);
-    }
-    config.set_channel_id(EdgeOperationService::binary(id.data(), id.size()));
+    const auto channel = ruvia::uuid::try_parse(body.get<"channelId">().view()).value();
+    const auto channelId = channel.to_string();
+    config.set_channel_id(channel.bytes().data(), channel.bytes().size());
     config.set_name(body.get<"name">().view());
     config.set_enabled(body.get<"enabled">());
     config.set_debug_enabled(body.get<"debugEnabled">().value_or(false));
@@ -141,11 +179,9 @@ ruvia::task<void> DtuService::saveDtuChannel(service::middleware::RequestContext
         service::common::fail(17010, "透传配置编码失败", 500);
     }
     const auto encoded = ruvia::encode_lower_hex(wire);
-    const auto eventId = co_await infra::database::commitAndNotify(db(c), [&c, nodeId, channelId, &config, mode, &body, &encoded](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
-        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        auto lockBuilder = transaction.repository<entities::EdgeNodeEntity>().query_builder();
-        lockBuilder.select({ entities::EdgeNodeEntity::column<"id">().select() }).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid)).lock({ .mode_ = ruvia::db_row_lock::update });
-        (void)co_await lockBuilder.get_scalar<std::string>();
+    const auto eventId = co_await infra::database::commitAndNotify(infra::database::onRow<entities::EdgeNodeEntity>(c, nodeId), [&c, nodeId, &channelId, &config, mode, &body, &encoded](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+        co_await lockDtuNode(transaction, nodeId, true);
+        co_await checkAcquisition(transaction, nodeId, config);
         auto existingBuilder = transaction.repository<entities::EdgeDtuEntity>().query_builder();
         existingBuilder.select({ { "channel_id", ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"channel_id">()).cast(Type::text) }, entities::EdgeDtuEntity::column<"wire_hex">().select() }).where(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid));
         const auto rows = co_await existingBuilder.get_many();
@@ -179,7 +215,14 @@ ruvia::task<void> DtuService::saveDtuChannel(service::middleware::RequestContext
         const std::array<std::string_view, 4> saveColumns{ entities::EdgeDtuEntity::column_name<"node_id">(), entities::EdgeDtuEntity::column_name<"channel_id">(), entities::EdgeDtuEntity::column_name<"config">(), entities::EdgeDtuEntity::column_name<"wire_hex">() };
         auto saveBuilder = transaction.repository<entities::EdgeDtuEntity>().insert_builder();
         ruvia::db_values_builder saveValues(saveColumns);
-        const auto serializedConfig = ruvia::to_json(body);
+        const auto serializedConfig = [&] {
+            if (channelId == body.get<"channelId">().view()) {
+                return ruvia::to_json(body);
+            }
+            auto canonical = body.clone();
+            canonical.set<"channelId">(channelId);
+            return ruvia::to_json(canonical);
+        }();
         saveValues.row({ ruvia::db_expr::value(nodeId).cast(Type::uuid), ruvia::db_expr::value(channelId).cast(Type::uuid), ruvia::db_expr::value(serializedConfig).cast(Type::jsonb), ruvia::db_expr::value(encoded) });
         const std::array<ruvia::borrowed_text, 2> keys{ { entities::EdgeDtuEntity::column_name<"node_id">(), entities::EdgeDtuEntity::column_name<"channel_id">() } };
 
@@ -201,7 +244,8 @@ ruvia::task<void> DtuService::saveDtuChannel(service::middleware::RequestContext
 
 ruvia::task<void> DtuService::deleteDtuChannel(service::middleware::RequestContext& c, std::string_view nodeId, std::string_view channelId) {
     co_await EdgeAccessService::requireNodeAccess(c, nodeId, "write");
-    const auto eventId = co_await infra::database::commitAndNotify(db(c), [&c, nodeId, channelId](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+    const auto eventId = co_await infra::database::commitAndNotify(infra::database::onRow<entities::EdgeNodeEntity>(c, nodeId), [&c, nodeId, channelId](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+        co_await lockDtuNode(transaction, nodeId, false);
         auto queryBuilder = transaction.repository<entities::EdgeDtuEntity>().delete_builder();
         queryBuilder.where(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid)).and_where(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"channel_id">()) == ruvia::db_expr::value(channelId).cast(Type::uuid));
         if ((co_await queryBuilder.execute()).affected_rows() == 0) {

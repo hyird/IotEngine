@@ -13,6 +13,7 @@
 #include "service/features/alert/alert.processor.h"
 #include "service/middleware/live/live.collection.h"
 #include "service/modules/alert/alert.types.h"
+#include "service/modules/alert/live/live.query.h"
 
 #include "tests/fixtures/telemetry/frame.fixture.h"
 
@@ -24,6 +25,16 @@ void require(bool condition, const char* message) {
 
 void expectInvalidConditions(std::string_view raw, const char* message) {
     require(!ruvia::parse_json<service::alert::AlertConditions>(raw), message);
+}
+
+void requireStatsRollover() {
+    using namespace std::chrono;
+    const sys_days midnight{ year{ 2028 } / March / 1 };
+    const steady_clock::time_point local{ hours{ 5 } };
+    const service::alert::AlertStatsWindow before{ midnight - milliseconds{ 1 }, local };
+    require(before.day == midnight - days{ 1 } && before.expires == local + milliseconds{ 1 }, "near-midnight alert statistics must not last another 24 hours");
+    const service::alert::AlertStatsWindow after{ midnight, before.expires };
+    require(after.day == midnight && after.expires == before.expires + days{ 1 }, "the midnight refresh must advance both the count boundary and the next deadline");
 }
 
 void requireRecordPage() {
@@ -50,6 +61,7 @@ void requireRecordPage() {
     require(delta.outcome == LiveCollection::Outcome::Delta && delta.payload.find(changed) != std::string::npos, "record delta lost JSON precision");
     require(records.answer({ "a" }, rows({ { "a", changed } })).outcome == LiveCollection::Outcome::Unchanged, "delivered delta was not cached");
     require(records.answer({ "a" }, {}).outcome == LiveCollection::Outcome::Snapshot, "removed record did not request a replacement page");
+    require(records.answer({ "previous", "b" }, rows({ { "b", first } })).outcome == LiveCollection::Outcome::Snapshot, "a missing record on another page left the current window stale");
 
     const auto emptyPayload = records.assignPage({}, 3, LiveCollection::Pagination{ 4, 2 });
     const auto emptyEnvelope = ruvia::json_value::parse(emptyPayload).value();
@@ -57,12 +69,18 @@ void requireRecordPage() {
     const auto emptyList = emptyPage.get<ruvia::json_value>("list").take_value().value();
     require(emptyList.view() == "[]" && emptyPage.get<std::int64_t>("total").take_value() == 3, "past-end page lost total");
     require(!records.contains("a") && !records.contains("b"), "empty page retained stale records");
+    require(records.answer({ "previous" }, {}).outcome == LiveCollection::Outcome::Snapshot, "past-end page kept a stale total after deletion");
+
+    (void)records.assignPage(rows({ { "a", second } }), 1, LiveCollection::Pagination{ 1, 1 });
+    require(records.answer({ "unrelated" }, {}).outcome == LiveCollection::Outcome::Unchanged, "an unrelated id refreshed a complete filtered page");
+    require(records.answer({ "a" }, {}).outcome == LiveCollection::Outcome::Snapshot, "removing the last match left the page total stale");
 
     LiveCollection devices;
     const auto devicePayload = devices.assignPage(rows({ { "a", second } }), 1);
     const auto deviceEnvelope = ruvia::json_value::parse(devicePayload).value();
     const auto data = deviceEnvelope.get<ruvia::json_value>("data").take_value().value();
     require(data.get<std::int64_t>("total").take_value() == 1 && !data.get<std::int64_t>("page").take_value(), "unpaged list acquired pagination metadata");
+    require(devices.answer({ "invisible" }, {}).outcome == LiveCollection::Outcome::Unchanged, "an unrelated deletion reloaded an unpaged device list");
 }
 
 void requireLocalConditions() {
@@ -102,6 +120,20 @@ void requireLocalConditions() {
 
 service::alert::Rule rule(std::int64_t silenceMs, std::optional<std::int64_t> reverseWaitMs, std::optional<std::int64_t> automaticMs) {
     return { .id = "rule", .version = "1", .name = "rule", .severity = "warning", .silenceMs = silenceMs, .reverseWaitMs = reverseWaitMs, .automaticMs = automaticMs, .conditions = service::alert::Conditions(R"([{"type":"offline"}])", true) };
+}
+
+void requireOfflineIdentity() {
+    using service::alert::DeviceRules;
+    DeviceRules old;
+    old.deviceCode = "station-a";
+    old.entries.push_back(rule(0, 0, std::nullopt));
+    auto next = old;
+    require(next.retains(old, next.entries.front()), "unchanged offline rule lost its progress");
+    next.deviceCode = "station-b";
+    require(!next.retains(old, next.entries.front()), "changed device code kept a suppressed offline trigger");
+    next.deviceCode = old.deviceCode;
+    next.entries.front().version = "2";
+    require(!next.retains(old, next.entries.front()), "edited offline rule retained its previous deadline");
 }
 
 void requireTransitions() {
@@ -159,7 +191,9 @@ void requirePointValues() {
 int main() {
     try {
         requireRecordPage();
+        requireStatsRollover();
         requireLocalConditions();
+        requireOfflineIdentity();
         requireTransitions();
         requirePointValues();
         const auto rule = ruvia::parse_json<service::alert::RuleInput>(R"({"name":"alarm","device_id":"00000000-0000-7000-8000-000000000001","conditions":[{"type":"offline"}],"remark":"note","silence_duration":19})").value();

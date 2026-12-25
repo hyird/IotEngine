@@ -71,14 +71,18 @@ class EventContext;
 // Their close operation uses the accepting Worker's business context.
 class ConnectionResource {
   public:
-    ConnectionResource(std::string owner, std::string permission)
-        : owner(std::move(owner)), permission(std::move(permission)) {}
+    ConnectionResource(std::string owner, std::string permission, std::string node)
+        : owner(std::move(owner)), permission(std::move(permission)), node(std::move(node)) {}
 
     virtual ~ConnectionResource() = default;
     virtual ruvia::task<void> close(EventContext& context) = 0;
     const std::string owner;
     const std::string permission;
+    const std::string node;
+    std::string nodeSession;
     ruvia::stop_source lifetime;
+    bool checkSession{};
+    bool sessionLost{};
 };
 
 using ConnectionResources = std::unordered_map<std::string, std::shared_ptr<ConnectionResource>>;

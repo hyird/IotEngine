@@ -6,7 +6,9 @@
 #include <vector>
 
 #include <ruvia/model_json.h>
+#include <ruvia/model_scalars.h>
 
+#include "service/infra/logging/log.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/permission.h"
 #include "service/modules/vpn/desktop/config.service.h"
@@ -14,15 +16,16 @@
 
 namespace service::vpn {
 
-VpnDesktopLiveQuery::VpnDesktopLiveQuery(std::string_view peerId) : peerId_(peerId) {}
+VpnDesktopLiveQuery::VpnDesktopLiveQuery(std::string_view peerId) : peerId_(ruvia::uuid::try_parse(peerId).value().to_string()) {}
 
 ruvia::task<std::string> VpnDesktopLiveQuery::snapshot(service::middleware::RequestContext& request) {
     co_await service::middleware::requirePermission(request, "iot:vpn:query");
     co_await service::middleware::requirePermission(request, "iot:vpn:enroll");
     co_await service::middleware::requirePermission(request, "iot:edge:query");
+    // While replacing the selection, accept changes for newly selected
+    // nodes as well. update() filters queued events against the new snapshot.
+    networkId_.clear();
     auto config = co_await VpnDesktopConfigService::config(request, peerId_);
-    // VPN changes identify networks; Edge changes identify nodes selected
-    // by this Peer. Refresh both from the same authorized database snapshot.
     networkId_ = std::move(config.networkId);
     edgeNodeIds_.clear();
     for (const auto& id : config.document.get<"edgeNodeIds">()) {
@@ -32,13 +35,15 @@ ruvia::task<std::string> VpnDesktopLiveQuery::snapshot(service::middleware::Requ
 }
 
 ruvia::task<std::optional<std::string>> VpnDesktopLiveQuery::update(service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) {
+    const auto* desktops = changes.find(service::message::live::topic::kVpnDesktop);
+    const bool desktopChanged = desktops && (!*desktops || (*desktops)->contains(peerId_));
     const auto* networks = changes.find(service::message::live::topic::kVpn);
     const auto* nodes = changes.find(service::message::live::topic::kEdge);
     const bool networkChanged = networks && (!*networks || (*networks)->contains(networkId_));
     const bool edgeChanged = nodes && (!*nodes || std::ranges::any_of(edgeNodeIds_, [nodes](const std::string& id) {
                                  return (*nodes)->contains(id);
                              }));
-    if (!networkChanged && !edgeChanged) {
+    if (!desktopChanged && !networkChanged && !edgeChanged) {
         co_return std::nullopt;
     }
     co_return co_await snapshot(request);
@@ -51,7 +56,7 @@ ruvia::task<void> VpnDesktopLiveQuery::serve(service::middleware::EventStreamReq
     std::vector<service::middleware::LiveChannel> channels;
     channels.push_back({
         .event = "snapshot",
-        .topics = { std::string(service::message::live::topic::kVpn), std::string(service::message::live::topic::kEdge) },
+        .topics = { std::string(service::message::live::topic::kVpn), std::string(service::message::live::topic::kVpnDesktop), std::string(service::message::live::topic::kEdge) },
         .snapshot = [this](service::middleware::RequestContext& context) {
             return snapshot(context);
         },
@@ -60,6 +65,15 @@ ruvia::task<void> VpnDesktopLiveQuery::serve(service::middleware::EventStreamReq
         },
         .closeOnDenied = true,
         .closeOnNotFound = true,
+        .acceptsId = [this](std::string_view topic, std::string_view id) {
+            if (topic == message::live::topic::kVpnDesktop) {
+                return id == peerId_;
+            }
+            if (networkId_.empty()) {
+                return true;
+            }
+            return topic == message::live::topic::kVpn ? id == networkId_ : edgeNodeIds_.contains(id);
+        },
     });
     VpnDesktopSessionService session(request, peerId_);
     co_await session.open();
@@ -74,10 +88,11 @@ ruvia::task<void> VpnDesktopLiveQuery::serve(service::middleware::EventStreamReq
     }
     try {
         co_await session.close();
-    } catch (...) {
+    } catch (const std::exception& error) {
         if (!failure) {
             throw;
         }
+        LOG_WARN << "VPN desktop cleanup for peer " << peerId_ << " failed: " << error.what();
     }
     if (failure) {
         std::rethrow_exception(failure);

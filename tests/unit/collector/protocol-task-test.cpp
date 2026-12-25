@@ -24,6 +24,7 @@ namespace {
 
 using service::collector::CollectorCommandProcessor;
 using service::collector::Commands;
+using service::collector::CommandStep;
 using service::infra::WakeLatch;
 using service::message::ProtocolTask;
 
@@ -147,13 +148,15 @@ void testPriorityAndSettlement() {
         require(task.sessionEpoch == 17 && task.executionVersion == "validated-writer" && task.mqttMessageId == "switch" && task.elements == overflow.elements, "the validated configuration, route generation or selected control message changed in transit");
         require(!task.expired(159999) && task.expired(160000), "the last permitted send instant changed");
         processor.track(std::move(task));
-        require(processor.startSend("first", 159999) && processor.startSend("first", 160001), "crossing the deadline blocked verification of an already-written command");
+        require(processor.startSend("first", 159998, CommandStep::Prepare) && processor.startSend("first", 159999, CommandStep::Request) && processor.startSend("first", 160001, CommandStep::Continuation), "crossing the deadline blocked verification of an already-written command");
+        require(!processor.startSend("first", 160001, CommandStep::Request), "a second write borrowed the readback allowance");
         processor.finish("first", true, "", "");
         processor.finish("first", false, "lost_ack", "");
         auto second = box.take(0, true, 4);
         require(second.size() == 1 && second[0].messageId == "second", "another lane overtook the high queue");
         processor.track(std::move(second[0]));
-        require(!processor.startSend("second", 160000), "expired queued command reached the wire");
+        require(processor.startSend("second", 159999, CommandStep::Prepare), "valid S7 preparation was not admitted");
+        require(!processor.startSend("second", 160000, CommandStep::Request) && !processor.startSend("second", 160000, CommandStep::Continuation), "S7 pre-read admitted an expired write or verification");
         processor.finish("second", false, "dispatch_deadline_expired", "");
         box.unbind(0);
         require(box.take(0, false, 1).empty(), "detached commands may be delivered on a new socket");
@@ -176,16 +179,48 @@ void testOfflineRecoveryAndBatching() {
     Fixture f;
     auto& box = f.commands;
     require(box.recover(), "startup did not recover previously committed rows");
+    const ruvia::uuid first("da609b21-b56c-4757-9b40-96e42189a811");
+    const ruvia::uuid other("aca0d8dc-8381-4a27-9dbf-621a23eca485");
+    const auto now = Commands::Time{};
+    const auto later = now + std::chrono::seconds(1);
     f.on(1, [&] {
-        box.local(1).dispatch.notify();
-        box.local(1).dispatch.notify();
+        auto& queue = box.local(1).dispatch;
+        queue.request(first, later);
+        queue.request(ruvia::uuid("DA609B21-B56C-4757-9B40-96E42189A811"), now);
     });
     f.on(0, [&] {
-        box.local(0).dispatch.notify();
+        box.local(0).dispatch.request(other, now);
     });
     f.expectWake(1, *f.dispatch[1]);
     f.expectWake(0, *f.dispatch[0]);
     f.expectIdle(1, *f.dispatch[1]);
+    f.on(1, [&] {
+        std::array<ruvia::uuid, 1> storage;
+        auto& queue = box.local(1).dispatch;
+        const auto batch = queue.take(now, storage);
+        require(batch.size() == 1 && batch.front() == first && !queue.next(), "duplicate UUIDs or a different Worker's device entered the claim");
+        // A new submission arrives while the previous claim is still in flight.
+        queue.request(first, now);
+        queue.request(first, later);
+        queue.request(other, now);
+        const auto fresh = queue.take(now, storage);
+        require(fresh.size() == 1 && fresh.front() == first, "a failed claim postponed an intervening submission");
+        const auto next = queue.take(now, storage);
+        require(next.size() == 1 && next.front() == other && !queue.next(), "a full claim window dropped the next device");
+        auto& expiry = box.local(1).expiry;
+        expiry.request(first, later);
+        expiry.request(other, now);
+        const auto due = expiry.take(now, storage);
+        require(due.size() == 1 && due.front() == other && expiry.next() == later, "a later command replaced an earlier per-device deadline");
+        require(expiry.take(now, storage).empty(), "an old claim expired early");
+        const auto retained = expiry.take(later, storage);
+        require(retained.size() == 1 && retained.front() == first && !expiry.next(), "an old claim's deadline was lost");
+    });
+    f.on(0, [&] {
+        std::array<ruvia::uuid, 1> storage;
+        const auto batch = box.local(0).dispatch.take(now, storage);
+        require(batch.size() == 1 && batch.front() == other, "another Worker consumed local dispatch");
+    });
     auto large = command("large");
     large.payload.assign(256 * 1024, 'x');
     require(box.enqueue(0, false, std::move(large), 3).empty(), "one large legal task cannot make progress");
@@ -200,7 +235,7 @@ void testOfflineRecoveryAndBatching() {
     f.on(0, [&] {
         CollectorCommandProcessor processor(box, 0);
         processor.track(std::move(tail[0]));
-        require(processor.startSend("tail", 100001), "valid write was blocked");
+        require(processor.startSend("tail", 100001, CommandStep::Request), "valid write was blocked");
         processor.finish("tail", false, "stale_session_epoch", "");
     });
     for (int i = 0; i < 255; ++i) {
@@ -219,6 +254,23 @@ void testOfflineRecoveryAndBatching() {
         require(last.size() == 1 && last.front().commandId == "254", "a burst of shutdown results was dropped or reordered across settlement batches");
         box.settled(last);
     });
+}
+
+void testReceiptReasons() {
+    using service::command::ResultProjector;
+    for (const auto body : { R"(mqtt_device_result: {"code":0,"readback":42})",
+                             R"(mqtt_device_result: {"code":0,"reason":"modbus_readback_mismatch"})",
+                             R"(mqtt_device_result: {"code":0,"write_ack_missing":false})" }) {
+        require(ResultProjector::collectorState(true, body) == "SUCCEEDED", "an MQTT response body replaced its confirmed result");
+    }
+    require(ResultProjector::collectorState(false, R"(device_negative_ack: {"code":1,"readback_mismatch":1})") == "FAILED", "a device rejection was mistaken for an internal error code");
+    require(ResultProjector::collectorState(false, "write_ack_missing:s7_readback_mismatch") == "UNKNOWN", "an unconfirmed write was treated as a verified mismatch");
+    require(ResultProjector::collectorState(true, "modbus_readback_mismatch") == "READBACK_MISMATCH", "a verified readback mismatch was overridden by the transport result");
+    require(ResultProjector::collectorState(true, "polling_readback_timeout") == "UNKNOWN", "a missing readback was counted as successful verification");
+    require(ResultProjector::collectorState(false, "s7_prepare_failed") == "REJECTED", "a failed read before the physical write became ambiguous");
+    require(ResultProjector::collectorState(false, "queue_capacity_exceeded") == "REJECTED", "a refused TCP write was treated as possibly sent");
+    require(ResultProjector::collectorState(false, "sl651_reconnect_required") == "REJECTED", "the unsent successor inherited the previous SL651 command's ambiguity");
+    require(ResultProjector::collectorState(false, "sl651_command_result_unknown") == "UNKNOWN" && ResultProjector::collectorState(false, "connection_lost_after_send") == "UNKNOWN", "a command that may have reached the device was treated as unsent");
 }
 
 void testReceiptCapacity() {
@@ -302,6 +354,7 @@ int main() {
         testOfflineRecoveryAndBatching();
         testIndependentSettlement();
         testReceiptCapacity();
+        testReceiptReasons();
         std::cout << "protocol task tests passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

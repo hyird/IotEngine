@@ -25,6 +25,8 @@ namespace {
 RUVIA_MODEL(LogResponse, RUVIA_OPTIONAL_FIELD(qos, std::int64_t), RUVIA_OPTIONAL_FIELD(acknowledged, bool), RUVIA_OPTIONAL_FIELD(httpStatus, std::int64_t), RUVIA_REQUIRED_FIELD(body, ruvia::model_string), RUVIA_OPTIONAL_FIELD(error, ruvia::model_string));
 RUVIA_MODEL(Result, RUVIA_REQUIRED_FIELD(log_id, ruvia::model_string), RUVIA_REQUIRED_FIELD(event_id, ruvia::model_string), RUVIA_REQUIRED_FIELD(target_id, ruvia::model_string), RUVIA_REQUIRED_FIELD(access_key_id, ruvia::model_string), RUVIA_REQUIRED_FIELD(kind, ruvia::model_string), RUVIA_REQUIRED_FIELD(attempts, std::int64_t), RUVIA_REQUIRED_FIELD(failed, bool), RUVIA_REQUIRED_FIELD(finish, bool), RUVIA_REQUIRED_FIELD(completed_ms, std::int64_t), RUVIA_REQUIRED_FIELD(delay_ms, std::int64_t), RUVIA_REQUIRED_FIELD(target, ruvia::model_string), RUVIA_REQUIRED_FIELD(http_status, std::int64_t), RUVIA_REQUIRED_FIELD(message, ruvia::model_string), RUVIA_REQUIRED_FIELD(body, ruvia::model_string), RUVIA_REQUIRED_FIELD(response, LogResponse));
 
+RUVIA_MODEL(Retirement, RUVIA_REQUIRED_FIELD(event_id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(target_id, ruvia::model_string), RUVIA_REQUIRED_FIELD(attempts, std::int64_t));
+
 std::string logText(std::string_view text, std::size_t maxBytes) {
     // HTTP 对端可能返回二进制内容；Postgres 文本及 JSONB 不能包含 NUL。
     auto cleaned = utils::sanitize(ruvia::utf8_prefix(text, maxBytes), maxBytes);
@@ -97,16 +99,25 @@ std::shared_ptr<const Delivery> readEvent(const ruvia::db_row& row, bool retry, 
 
 ruvia::task<std::uint64_t> persist(ruvia::web_worker_context& context, const std::list<Attempt>& completed) {
     ruvia::model_array<Result> rows;
-    rows.reserve(completed.size());
+    ruvia::model_array<Retirement> retired;
     for (const auto& item : completed) {
-        if (item.completedAtMs > 0) {
+        if (item.retire) {
+            auto& row = retired.emplace_back();
+            row.set<"event_id">(item.event->id).set<"attempts">(item.previousAttempts);
+            if (item.previousAttempts) {
+                row.set<"target_id">(item.target.id);
+            }
+        } else if (item.completedAtMs > 0) {
+            if (rows.empty()) {
+                rows.reserve(completed.size() - retired.size());
+            }
             appendResult(rows.emplace_back(), item);
         }
     }
-    if (rows.empty()) {
+    if (rows.empty() && retired.empty()) {
         co_return 0;
     }
-    const auto result = co_await ruvia::db(context).query(persistence::kPersistDeliveries, ruvia::to_json(rows));
+    const auto result = co_await ruvia::db(context).query(persistence::kPersistDeliveries, ruvia::to_json(rows), ruvia::to_json(retired));
     co_return static_cast<std::uint64_t>(result.front().at("published").as<std::int64_t>().value());
 }
 
@@ -123,12 +134,8 @@ ruvia::task<Batch> advance(ruvia::web_worker_context& context, Capacity capacity
     busyRetryTargets.push_back('}');
     const auto rows = co_await ruvia::db(context).query(persistence::kDueDeliveries, std::move(busyDevices), std::move(busyRetries), initial, retries, static_cast<std::int64_t>(kDeliveryBytes - bytes), empty, std::move(busyRetryTargets));
     const auto first = rows.front();
-    batch.published = static_cast<std::uint64_t>(first.at("published").as<std::int64_t>().value());
-    batch.retired = first.at("retired").as<std::int64_t>().value() != 0;
-    // 在装载实时视图前记下截止，不等网络和写回。只有本轮确实推进了队首才立即续取。
-    if (batch.published || batch.retired) {
-        batch.deadline = std::chrono::steady_clock::now();
-    } else if (const auto delay = first.at("delay").as<std::int64_t>()) {
+    // 在装载实时视图前记下截止，不等网络和写回。
+    if (const auto delay = first.at("delay").as<std::int64_t>()) {
         batch.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(*delay);
     }
     if (first.at("event_id").is_null()) {
@@ -137,7 +144,7 @@ ruvia::task<Batch> advance(ruvia::web_worker_context& context, Capacity capacity
     Catalog devices;
     std::vector<std::string_view> realtimeIds;
     for (const auto row : rows) {
-        if (row.at("attempts").as<std::int32_t>().value() > 0) {
+        if (row.at("retire").as<bool>().value() || row.at("attempts").as<std::int32_t>().value() > 0) {
             continue;
         }
         const auto id = row.at("device_id").raw_text().value();
@@ -156,6 +163,19 @@ ruvia::task<Batch> advance(ruvia::web_worker_context& context, Capacity capacity
     for (const auto row : rows) {
         Attempt item;
         item.previousAttempts = row.at("attempts").as<std::int32_t>().value();
+        if (row.at("retire").as<bool>().value()) {
+            auto event = std::make_shared<Delivery>();
+            event->id = row.at("event_id").raw_text().value();
+            event->deviceId = row.at("device_id").raw_text().value();
+            item.event = std::move(event);
+            item.target.id = row.at("target_id").raw_text().value_or("");
+            item.retire = true;
+            if (!item.previousAttempts) {
+                --initial;
+            }
+            batch.attempts.push_back(std::move(item));
+            continue;
+        }
         item.lastTarget = row.at("last_target").as<bool>().value();
         if (!item.previousAttempts && !batch.attempts.empty() && !batch.attempts.back().previousAttempts && batch.attempts.back().event->id == row.at("event_id").raw_text().value()) {
             item.event = batch.attempts.back().event;

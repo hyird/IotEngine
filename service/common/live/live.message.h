@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <map>
 #include <optional>
@@ -18,17 +19,19 @@ inline constexpr std::string_view kAuthRevoked{ "auth.revoked" };
 inline constexpr std::size_t kMaximumIds = 1000;
 
 // Entity kinds published on independent Pub/Sub channels.
-// device/device.state/device.realtime/device.history → device ids
+// device/device.access/device.state/device.realtime/device.history → device ids
 // (device.realtime: latest values; device.history: persisted history rows);
 // device-group → group ids;
 // link → link ids; protocol → protocol config ids; edge, edge-dtu, edge-logs →
 // edge node ids; edge-group → edge node group ids; alert → alert record ids;
 // alert-rule → alert rule ids; command → command operation ids; packet-debug →
 // device and link ids; gb28181 → GB28181 device ids; vpn → VPN network ids;
+// vpn.desktop → Windows peer ids; user.profile → user ids (not authorization);
 // sync → sync rule ids; delivery-target → whole scope, telemetry owners reload
 // which devices are subscribed.
 namespace topic {
 inline constexpr std::string_view kDevice{ "device" };
+inline constexpr std::string_view kDeviceAccess{ "device.access" };
 inline constexpr std::string_view kDeviceGroup{ "device-group" };
 inline constexpr std::string_view kDeviceState{ "device.state" };
 inline constexpr std::string_view kDeviceRealtime{ "device.realtime" };
@@ -44,10 +47,12 @@ inline constexpr std::string_view kAlert{ "alert" };
 inline constexpr std::string_view kAlertRule{ "alert-rule" };
 inline constexpr std::string_view kAccess{ "access" };
 inline constexpr std::string_view kVpn{ "vpn" };
+inline constexpr std::string_view kVpnDesktop{ "vpn.desktop" };
 inline constexpr std::string_view kGb28181{ "gb28181" };
 inline constexpr std::string_view kCommand{ "command" };
 inline constexpr std::string_view kPacketDebug{ "packet-debug" };
 inline constexpr std::string_view kAuth{ "auth" };
+inline constexpr std::string_view kUserProfile{ "user.profile" };
 inline constexpr std::string_view kRuntimeConfig{ "runtime-config" };
 inline constexpr std::string_view kSync{ "sync" };
 inline constexpr std::string_view kDeliveryTarget{ "delivery-target" };
@@ -125,8 +130,9 @@ inline std::string authRevokeChannel(const RedisChannelScope& scope) {
 }
 
 inline std::vector<std::string> allTopicChannels(const RedisChannelScope& scope) {
-    static constexpr std::array<std::string_view, 23> kTopics{
+    static constexpr std::array kTopics{
         topic::kDevice,
+        topic::kDeviceAccess,
         topic::kDeviceGroup,
         topic::kDeviceState,
         topic::kDeviceRealtime,
@@ -142,10 +148,12 @@ inline std::vector<std::string> allTopicChannels(const RedisChannelScope& scope)
         topic::kAlertRule,
         topic::kAccess,
         topic::kVpn,
+        topic::kVpnDesktop,
         topic::kGb28181,
         topic::kCommand,
         topic::kPacketDebug,
         topic::kAuth,
+        topic::kUserProfile,
         topic::kRuntimeConfig,
         topic::kSync,
         topic::kDeliveryTarget,

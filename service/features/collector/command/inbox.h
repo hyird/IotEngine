@@ -14,11 +14,11 @@
 #include <string_view>
 #include <vector>
 
+#include <ruvia/model_scalars.h>
 #include <ruvia/worker_ref.h>
 
 #include "service/common/collector/protocol_task.h"
 #include "service/infra/worker/wake.h"
-#include "service/infra/worker/work_signal.h"
 
 namespace service::collector {
 
@@ -47,6 +47,22 @@ class Commands final {
 
     using Time = std::chrono::steady_clock::time_point;
 
+    // 每台设备只留最早的本地唤醒。取出后不占位，挂起期间的新通知不能被
+    // 旧批的成功、退避或更晚的数据库截止覆盖。
+    class DeviceSchedule final {
+      public:
+        [[nodiscard]] std::shared_ptr<infra::WakeLatch> listen(const ruvia::worker_ref& worker) { return signal_.listen(worker); }
+
+        void request(ruvia::uuid device, Time at = std::chrono::steady_clock::now());
+        [[nodiscard]] std::optional<Time> next() const;
+        [[nodiscard]] std::span<const ruvia::uuid> take(Time now, std::span<ruvia::uuid> storage);
+
+      private:
+        Signal signal_;
+        std::multimap<Time, ruvia::uuid> ordered_;
+        std::map<ruvia::uuid, decltype(ordered_)::iterator> devices_;
+    };
+
     struct Verification {
         std::string ids;
         std::string idempotencyLock;
@@ -55,7 +71,8 @@ class Commands final {
 
     // 引用只借给对应 Worker。运行根重启时未结算的回执仍占用原来的名额。
     struct Local final {
-        Signal dispatch;
+        DeviceSchedule dispatch;
+        DeviceSchedule expiry;
         Signal receipts;
         Signal verify;
         std::multimap<Time, Verification> uncertain;
@@ -75,8 +92,6 @@ class Commands final {
     Local& local(std::size_t index) { return targets_.at(index).local; }
 
     [[nodiscard]] bool recover();
-    // 只合并同一份持久截止的唤醒。期限与回执、认领及其重试互不占用。
-    infra::WorkSignal expiry{ true };
 
   private:
     struct Receiver {

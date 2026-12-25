@@ -15,7 +15,16 @@ inline constexpr std::int64_t kDeviceDataStoragePolicy{ 5282804697543808078 };
 // Two-key form pg_advisory_xact_lock(int4, int4) guarding firmware storage.
 inline constexpr std::int32_t kFirmwareStorageClass{ 17011 };
 inline constexpr std::int32_t kFirmwareStorageObject{ 1 };
+// 仅供 0001_initial 复现原 SQL；运行时按行、候选唯一键和 IO 通道互斥。
 inline constexpr std::int64_t kAcquisitionConfiguration{ 5282804697543808077 };
+inline constexpr std::int64_t kDeviceNameSeed{ 17021 };
+inline constexpr std::int64_t kLinkNameSeed{ 17022 };
+inline constexpr std::int64_t kLinkListenerSeed{ 17023 };
+inline constexpr std::int64_t kMqttClientSeed{ 17024 };
+inline constexpr std::int64_t kProtocolNameSeed{ 17025 };
+inline constexpr std::int64_t kIoRequestSeed{ 17026 };
+inline constexpr std::int64_t kDepartmentCodeSeed{ 17027 };
+inline constexpr std::int64_t kDeviceGroupNameSeed{ 17028 };
 // Seed for hashtextextended(<resource>, seed), which derives per-resource lock keys.
 inline constexpr std::int64_t kCommandIdempotencySeed{ 0 };
 // 数据同步规则写入（名称唯一与成环校验串行化）。

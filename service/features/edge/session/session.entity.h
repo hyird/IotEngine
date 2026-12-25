@@ -19,6 +19,7 @@ inline constexpr std::string_view kClaimScript = R"lua(
 local now=redis.call('TIME')
 redis.call('SET',KEYS[1],ARGV[1],'EX',930)
 redis.call('ZADD',KEYS[2],now[1]*1000+math.floor(now[2]/1000)+930000,KEYS[1])
+redis.call('PUBLISH',KEYS[1],'')
 redis.call('PUBLISH',KEYS[3],ARGV[2])
 return 1
 )lua";
@@ -33,6 +34,7 @@ inline constexpr std::string_view kReleaseScript = R"lua(
 if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end
 redis.call('DEL',KEYS[1])
 redis.call('ZREM',KEYS[2],KEYS[1])
+redis.call('PUBLISH',KEYS[1],'')
 redis.call('PUBLISH',KEYS[3],ARGV[2])
 return 1
 )lua";
@@ -47,6 +49,7 @@ for _,key in ipairs(due) do
  local ttl=redis.call('PTTL',key)
  if ttl == -2 then
   if redis.call('ZREM',KEYS[1],key) == 1 then
+   redis.call('PUBLISH',key,'')
    expired[#expired+1]=string.sub(key,#ARGV[1]+1)
   end
  elseif ttl >= 0 then

@@ -312,6 +312,7 @@ try {
     const currentLease = await redis.get(`iot:edge:session:${node}`);
     assert(currentLease && currentLease !== retiredLease && epoch !== retiredEpoch);
     const otherNode = uuid();
+    const legacyFirmware = uuid();
     try {
         await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status)
             VALUES(${otherNode},${uuid()},${imei},'approved')`;
@@ -329,7 +330,7 @@ try {
                 [otherNode, 'running', { sessionEpoch: epoch.toString() }, 'running'],
                 [node, 'running', { sessionEpoch: epoch.toString() }, accepted],
             ] as const;
-            const ids = cases.map(() => uuid());
+            const ids = cases.map((_, i) => (kind === 'firmware' && !i ? legacyFirmware : uuid()));
             for (const [i, [owner, status, request]] of cases.entries()) {
                 await db`INSERT INTO edge_task(id,node_id,task_type,status,request,created_by)
                     VALUES(${ids[i]},${owner},${kind},${status},${request}::jsonb,${admin})`;
@@ -348,6 +349,9 @@ try {
                 assert.equal(row?.status, expected, `${kind} receipt ${i}`);
                 if (before === expected) assert.deepEqual(row.result, {});
             }
+            // This marker only tests that a receipt cannot claim an unsent task.
+            // It is not a sealed command for the next Hello to decrypt and send.
+            await db`DELETE FROM edge_task WHERE id=${ids[1]}`;
         }
         const deadline = Date.now() + 60_000;
         const ioCases = [
@@ -376,6 +380,14 @@ try {
             assert.equal(row?.status, expected, `IO receipt ${i}`);
             if (before === expected) assert.deepEqual(row.result, {});
         }
+        await connect();
+        socket.send(envelope(63, Buffer.concat([field(1, bytes(legacyFirmware)), field(2, 5)])));
+        await throughPing();
+        assert.equal(
+            (await db`SELECT status FROM edge_task WHERE id=${legacyFirmware}`)[0].status,
+            'accepted',
+            'a successor took over a legacy firmware transfer'
+        );
     } finally {
         await db`DELETE FROM edge_task WHERE node_id=${node} AND task_type IN ('network','firmware','io')`;
         await db`DELETE FROM edge_node WHERE id=${otherNode}`;
@@ -892,6 +904,45 @@ try {
                 true
             );
 
+            // 拒绝已到网关，但写回 B 要等行锁，跨过 1500ms 投递截止。仍须恢复 A 的实时解码。
+            await db.begin(async (tx) => {
+                await tx`SELECT revision FROM edge_config_revision WHERE node_id=${node}
+                    AND revision=${pending.toString()}::bigint FOR UPDATE`;
+                assert(socket);
+                socket.send(envelope(34, Buffer.concat([field(1, pending), field(2, 'fixture')])));
+                await until(
+                    async () =>
+                        (
+                            await tx`SELECT 1 FROM pg_locks WHERE NOT granted
+                            AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`
+                        ).length > 0,
+                    'configuration rejection did not wait for the locked revision'
+                );
+                await Bun.sleep(1700);
+            });
+            await throughPing();
+            const [declined] = await db`SELECT status FROM edge_config_revision
+                WHERE node_id=${node} AND revision=${pending.toString()}::bigint`;
+            assert.equal(declined.status, 'rejected');
+            const fallback = uuid();
+            send(replay(fallback, 'disconnected', Date.now()));
+            await expectAcks(fallback);
+            assert.equal(
+                (await details()).connected,
+                false,
+                'late rejection hid the applied decoder'
+            );
+            assert.equal(
+                (await historyFrames(db, device)).find((frame) => frame.id === fallback)?.backfill,
+                false
+            );
+
+            // 重新产生未确认的 B，保留原有重连降级场景。
+            await debugSwitch('device', device, true);
+            await debugSwitch('device', device, false);
+            const replacement = await desired();
+            assert(replacement > pending);
+            await until(() => commits.has(replacement), 'new candidate was not delivered');
             // 新会话未携带本地版本，能力降级使当前候选被拒。恢复 A 而非最新的 B。
             await connect([1, 2, 3, 4, 5]);
             await throughPing();
@@ -902,7 +953,7 @@ try {
             assert.equal(fresh.connected, false, 'a new session inherited the old route');
             assert.deepEqual(fresh.edgeStatus, { state: 'connecting' });
             const restored = uuid();
-            send(replay(restored, 'connected', sampled + 1));
+            send(replay(restored, 'connected', Date.now()));
             await expectAcks(restored);
             const current = await details();
             assert.equal(

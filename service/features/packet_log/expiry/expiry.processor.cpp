@@ -12,7 +12,6 @@
 #include <ruvia/db_repository.h>
 #include <ruvia/redis_executor.h>
 
-#include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/live/change.port.h"
@@ -35,10 +34,24 @@ enum class Expiry { stale,
                     disabled,
                     snapshot };
 
-// The acquisition fence is always acquired before the event row, including
-// in management writes that supersede this event via the debug trigger.
 template <typename Resource>
-ruvia::task<Expiry> disable(ruvia::web_worker_context& context, ruvia::db_transaction& tx, std::string_view id) {
+ruvia::task<Expiry> disable(ruvia::web_worker_context& context, ruvia::db_transaction& tx, std::string_view id, std::string_view eventId, std::string_view claimId) {
+    // 与 schedule_debug_expiry 同序：先锁目标，再复核事件；等待期间可能已经续租或换主。
+    auto resource = tx.repository<Resource>().query_builder();
+    resource.select({ Resource::template column<"debug_enabled">().select() })
+        .where(common::database::activeId<Resource>(id))
+        .lock({ .mode_ = ruvia::db_row_lock::update });
+    if (!(co_await resource.template get_scalar<bool>()).value_or(false)) {
+        co_return Expiry::stale;
+    }
+    auto claim = tx.repository<Outbox>().query_builder();
+    claim.select({ Outbox::column<"id">().select() })
+        .where(Outbox::column<"id">() == eventId && Outbox::column<"claim_id">() == claimId)
+        .and_where(Outbox::column<"available_at">().to_expr() > ruvia::pg_expr::clock_timestamp())
+        .lock({ .mode_ = ruvia::db_row_lock::update });
+    if (!co_await claim.get_scalar<std::string>()) {
+        co_return Expiry::stale;
+    }
     auto changed = tx.repository<Resource>().update_builder();
     changed.set(Resource::template column<"debug_enabled">().set(false))
         .set(Resource::template column<"updated_at">().set_now())
@@ -91,21 +104,12 @@ ruvia::task<void> expireDebug(ruvia::web_worker_context& context, std::string_vi
         co_return;
     }
     (void)co_await infra::database::commitAndNotify(
-        ruvia::db(context),
+        infra::database::onRow<Outbox>(context, eventId),
         [&context, eventId, claimId, kind, id](ruvia::db_transaction& tx) -> ruvia::task<Expiry> {
-            co_await ruvia::pg_transaction(tx).advisory_lock(message::lock::kAcquisitionConfiguration);
-            auto claim = tx.repository<Outbox>().query_builder();
-            claim.select({ Outbox::column<"id">().select() })
-                .where(Outbox::column<"id">() == eventId && Outbox::column<"claim_id">() == claimId)
-                .and_where(Outbox::column<"available_at">().to_expr() > ruvia::pg_expr::clock_timestamp())
-                .lock({ .mode_ = ruvia::db_row_lock::update });
-            if (!co_await claim.get_scalar<std::string>()) {
-                co_return Expiry::stale;
-            }
             if (kind == "device") {
-                co_return co_await disable<Device>(context, tx, id);
+                co_return co_await disable<Device>(context, tx, id, eventId, claimId);
             }
-            co_return co_await disable<Link>(context, tx, id);
+            co_return co_await disable<Link>(context, tx, id, eventId, claimId);
         },
         [&](Expiry result) {
             if (result == Expiry::stale) {

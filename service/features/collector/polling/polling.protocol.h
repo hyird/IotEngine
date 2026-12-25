@@ -162,6 +162,21 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         return actions;
     }
 
+    std::vector<ProtocolAction> cancelSend(std::string_view commandId) override {
+        if (!pending_ || pending_->command.id != commandId) {
+            return {};
+        }
+        std::vector<ProtocolAction> actions;
+        cancelRequest(actions);
+        pending_.reset();
+        try {
+            advance(actions);
+        } catch (const std::exception& error) {
+            close(error.what(), actions);
+        }
+        return actions;
+    }
+
     std::vector<ProtocolAction> deadline(std::uint64_t token) override {
         std::vector<ProtocolAction> actions;
         if (closed_ || token == 0) {
@@ -322,7 +337,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
             }
             deadlineAfter = (std::min)(stepTimeout, remaining);
         }
-        actions.push_back({ .kind = ProtocolActionKind::Send, .connectionId = connectionId_, .deviceId = device.id, .deviceCode = device.code, .commandId = operation.command.id, .bytes = std::move(bytes), .acquisitionId = operation.command.id.empty() ? devices_[operation.device].cycle.id(connectionId_ + devices_[operation.device].device->id) : operation.command.id });
+        actions.push_back({ .kind = ProtocolActionKind::Send, .connectionId = connectionId_, .deviceId = device.id, .deviceCode = device.code, .commandId = operation.command.id, .bytes = std::move(bytes), .acquisitionId = operation.command.id.empty() ? devices_[operation.device].cycle.id(connectionId_ + devices_[operation.device].device->id) : operation.command.id, .commandStep = operation.phase == Phase::Readback ? CommandStep::Continuation : CommandStep::Request });
         requestDeadline_ = nextToken_++;
         actions.push_back({ .kind = ProtocolActionKind::ScheduleDeadline, .connectionId = connectionId_, .deviceId = device.id, .commandId = operation.command.id, .deadlineToken = requestDeadline_, .deadlineAfter = deadlineAfter });
     }

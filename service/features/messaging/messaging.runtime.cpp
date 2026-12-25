@@ -44,39 +44,32 @@ void OutboxRuntime::start(const infra::WorkerLaunch& launch) {
 ruvia::task<void> OutboxRuntime::deliver(ruvia::web_worker_context& context, Lane lane, ruvia::stop_token stop) {
     auto& actions = lane == Lane::Business ? queues_.business : queues_.vpn;
     infra::WorkSignal::Waiter work(actions.signal, context.worker());
+    ruvia::task_group tasks(context.worker());
+    const ruvia::stop_group lifetime({ stop, tasks.token() });
+    const auto token = lifetime.token();
     Deadline deadline;
-    while (co_await work.next(stop, deadline)) {
-        // 每批完成后释放推进权。下一批仍将结算与认领合并提交，但忙时新来的请求由触发者接续。
-        try {
-            auto batch = co_await advance(context, lane, actions.published, true);
-            if (batch.rows) {
-                co_await publish(context, batch, actions.published, stop);
-                deadline = Clock::now();
-            } else {
-                deadline = batch.deadline;
-            }
-        } catch (const std::exception& error) {
-            if (infra::workerCancelled(context, error)) {
-                co_return;
-            }
-            observability_.incrementCounter("iot_engine_outbox_dispatch_failures_total");
-            LOG_ERROR << "outbox dispatch failed: " << error.what();
-            deadline = Clock::now() + kRetryDelay;
-        }
-        if (stop.stop_requested()) {
-            // 仅组件停止时连接池仍能写回。Worker 已关闭则保留原认领身份，由重启恢复。
-            if (!actions.published.empty() && context.worker().accepting()) {
-                try {
-                    (void)co_await advance(context, lane, actions.published, false);
-                } catch (const std::exception& error) {
-                    if (!infra::workerCancelled(context, error)) {
-                        LOG_WARN << "outbox settlement interrupted: " << error.what();
-                    }
+    std::exception_ptr failure;
+    try {
+        while (co_await work.next(token, deadline)) {
+            try {
+                // 只串行认领，慢动作和结算不占用下次选批权。
+                deadline = co_await advance(context, lane, tasks, token);
+            } catch (const std::exception& error) {
+                if (infra::workerCancelled(context, error)) {
+                    break;
                 }
+                observability_.incrementCounter("iot_engine_outbox_dispatch_failures_total");
+                LOG_ERROR << "outbox dispatch failed: " << error.what();
+                deadline = Clock::now() + kRetryDelay;
             }
-            actions.signal.request();
-            co_return;
         }
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    tasks.request_stop();
+    co_await tasks.join();
+    if (failure) {
+        std::rethrow_exception(failure);
     }
 }
 

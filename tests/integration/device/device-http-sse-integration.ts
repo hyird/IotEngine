@@ -128,6 +128,60 @@ async function nextPayload(
 function change(topic: string, ...ids: string[]) {
     return redis.send('PUBLISH', [sharedChannel(redisUrl, `live:topic:${topic}`), ids.join(',')]);
 }
+
+async function checkInheritedSubscriptions(parentId: string, commandId: string) {
+    const lease = `iot:debug:lease:device:${device}`;
+    await db`INSERT INTO sys_resource_grant(id,subject_type,subject_id,resource_type,resource_id,actions,created_by)
+        VALUES(gen_random_uuid(),'user',${user},'device_group',${parentId},'["manage"]'::jsonb,${admin})`;
+    const path = `/v1/devices/events?debugDeviceId=${device}&commandIds=${commandId}`;
+    const stream = await subscribe(path, user);
+    const dedicated = await subscribe(
+        `/v1/modbus-server/commands/events?commandIds=${commandId}`,
+        user
+    );
+    const expectAccess = async (code: number) => {
+        const remaining = new Set(['packets', 'commands']);
+        while (remaining.size) {
+            const event = await stream.next(5000);
+            assert.notEqual(event.event, 'error', event.data);
+            if (!remaining.delete(event.event)) continue;
+            const payload = JSON.parse(event.data);
+            assert.equal(payload.code, code, `${event.event}: ${event.data}`);
+            if (code !== 0) assert(payload.data == null, 'denial leaked the previous snapshot');
+            else if (event.event === 'commands')
+                assert.equal(payload.data.statuses[0].command_id, commandId);
+            else assert.equal(payload.data[0].id, acquisition);
+        }
+    };
+    try {
+        await expectAccess(0);
+        assert.equal((await snapshot(dedicated, 'commands')).statuses[0].command_id, commandId);
+        assert.equal(Number(await redis.send('PEXPIRE', [lease, '60000'])), 1);
+        // The remaining direct group share grants read access, not control.
+        await request('PUT', `/v1/devices/groups/${group}`, { parent_id: '' });
+        await expectAccess(18005);
+        const terminal = await dedicated.next();
+        assert.equal(terminal.event, 'commands');
+        assert.equal(JSON.parse(terminal.data).code, 18005);
+        await change('packet-debug', device);
+        await change('command', commandId);
+        await stream.expectQuiet(300);
+        const remaining = Number(await redis.send('PTTL', [lease]));
+        assert(remaining > 0 && remaining <= 60000, 'an unauthorized stream renewed debug capture');
+        await request('PUT', `/v1/devices/groups/${group}`, { parent_id: parentId });
+        await expectAccess(0);
+        assert(Number(await redis.send('PTTL', [lease])) > 60000);
+        await request('PUT', '/v1/devices/order', { device_ids: [device], group_id: null });
+        await expectAccess(18001);
+        await request('PUT', '/v1/devices/order', { device_ids: [device], group_id: group });
+        await expectAccess(0);
+    } finally {
+        await dedicated.close();
+        await stream.close();
+        await db`DELETE FROM sys_resource_grant WHERE resource_type='device_group' AND resource_id=${parentId}`;
+    }
+}
+
 let source: TelemetrySource | undefined;
 try {
     await ensureAuthSession(db, admin);
@@ -666,6 +720,15 @@ try {
     assert.equal(initialCommandPage.get('commands').data.statuses[0].status, 'ACCEPTED');
     assert.equal(initialCommandPage.get('commands').data.statuses[0].actual_values, undefined);
     await commands.expectQuiet();
+    // Unrelated optional topics must not exhaust the subscriber's queue.
+    await redis.send('EVAL', [
+        "for i=1,100 do redis.call('PUBLISH',KEYS[1],ARGV[1]); redis.call('PUBLISH',KEYS[2],ARGV[1]) end;return 1",
+        '2',
+        sharedChannel(redisUrl, 'live:topic:packet-debug'),
+        sharedChannel(redisUrl, 'live:topic:command'),
+        crypto.randomUUID(),
+    ]);
+    await commands.expectQuiet();
     // The gateway's one-time send claim does not change the public command snapshot.
     await db`UPDATE command_operation SET sent_at=now() WHERE id=${awaitingId}`;
     await change('command', awaitingId);
@@ -701,8 +764,6 @@ try {
     assert.equal(completed.statuses[1].actual_values[0].value, '12.5');
     await commands.expectQuiet(1000);
     await commands.close();
-    await db`DELETE FROM command_operation WHERE request_id=${commandRequest}`;
-    await db`DELETE FROM command_request WHERE id=${commandRequest}`;
     await request('PUT', `/v1/devices/groups/${group}`, { name: `${tag}_updated` });
     assert.equal(
         (await db`SELECT name FROM device_group WHERE id=${group}`)[0].name,
@@ -894,11 +955,13 @@ try {
             'revocation must retain only inherited access'
         );
         assert.equal(inherited.can_command, false);
+        await checkInheritedSubscriptions(ancestor, commandIds[0]);
     } finally {
         await db`UPDATE device_group SET parent_id=NULL WHERE id=${group}`;
         await db`DELETE FROM device_group WHERE id IN (${emptyChild},${ancestor})`;
     }
-    await request('PUT', `/v1/devices/groups/${group}/shares`, { shares: [] });
+    await db`DELETE FROM command_operation WHERE request_id=${commandRequest}`;
+    await db`DELETE FROM command_request WHERE id=${commandRequest}`;
     // Each channel enforces its own permission without terminating authorized channels.
     await request('PUT', `/v1/roles/${role}`, { permissions: ['iot:device:query'] });
     await request('GET', modbusCommandEvents, undefined, 11007, user);
@@ -934,7 +997,24 @@ try {
     assert.notEqual(revokedChannels.get('devices').code, 0);
     assert.notEqual(revokedChannels.get('realtime').code, 0);
     assert.equal(revokedChannels.get('groups').code, 0);
+    await redis.send('EVAL', [
+        "for i=1,100 do redis.call('PUBLISH',KEYS[1],ARGV[1]); redis.call('PUBLISH',KEYS[2],ARGV[1]) end;return 1",
+        '2',
+        sharedChannel(redisUrl, 'live:topic:device.realtime'),
+        sharedChannel(redisUrl, 'live:topic:device.state'),
+        device,
+    ]);
+    await partial.expectQuiet(300);
+    await request('PUT', `/v1/roles/${role}`, {
+        permissions: ['iot:device:query', 'iot:device-group:query'],
+    });
+    assert.equal((await snapshot(partial, 'devices')).list[0].id, device);
+    assert.equal((await snapshot(partial, 'realtime')).list[0].id, device);
+    await source.report([{ device, values: { [modbusPointId]: 23 } }]);
+    const restored = await nextPayload(partial, 'realtime');
+    assert.equal(restored.delta?.upsert[0]?.elements?.[0]?.value, '23');
     for (const stream of streams) await stream.close();
+    await request('PUT', `/v1/devices/groups/${group}/shares`, { shares: [] });
 
     const bulkTag = `${tag}_bulk_`;
     try {

@@ -183,16 +183,15 @@ ruvia::task<std::vector<std::string>> reorderSlots(ruvia::db_transaction& transa
 
 ruvia::task<void> EdgeNodeService::syncNode(service::middleware::RequestContext& c, std::string_view nodeId) {
     co_await EdgeAccessService::requireNodeAccess(c, nodeId, "control");
-    std::string eventId;
-    try {
-        eventId = co_await service::common::stageEdgeSnapshot(c, db(c), nodeId, c.userId, true);
-    } catch (const ruvia::db_error&) {
-        if (infra::database::commitUncertain(std::current_exception())) {
+    const auto eventId = co_await infra::database::commitAndNotify(
+        infra::database::onRow<Node>(c, nodeId),
+        [&](ruvia::db_transaction& tx) {
+            return service::common::stageEdgeSnapshot(c, tx, nodeId, c.userId, true);
+        },
+        [&](const std::string&) {
             common::outboxReady(c);
         }
-        throw;
-    }
-    common::outboxReady(c);
+    );
     (void)co_await service::common::queueEdgeSnapshot(c, eventId);
 }
 
@@ -230,7 +229,7 @@ ruvia::task<void> EdgeNodeService::setEnrollment(service::middleware::RequestCon
     }
     const std::string name = body.get<"name">() ? std::string(body.get<"name">()->view()) : std::string{};
     try {
-        const auto result = co_await infra::database::commitAndNotify(db(c), [&c, id, &status, &name](ruvia::db_transaction& transaction) -> ruvia::task<std::pair<std::string, std::string>> {
+        const auto result = co_await infra::database::commitAndNotify(infra::database::onRow<Node>(c, id), [&c, id, &status, &name](ruvia::db_transaction& transaction) -> ruvia::task<std::pair<std::string, std::string>> {
             auto updateBuilder = transaction.repository<entities::EdgeNodeEntity>().update_builder();
             updateBuilder.set(entities::EdgeNodeEntity::column<"enrollment_status">().set(status)).set(entities::EdgeNodeEntity::column<"name">().set_null_if_empty(name)).set(entities::EdgeNodeEntity::column<"approved_by">().set(c.userId)).set(entities::EdgeNodeEntity::column<"approved_at">().set_now()).set(entities::EdgeNodeEntity::column<"updated_at">().set_now()).where(entities::EdgeNodeEntity::column<"id">() == id);
             updateBuilder.returning({ { "links", linkedIds(id) } });
@@ -298,16 +297,20 @@ ruvia::task<void> EdgeNodeService::removeEnrollment(service::middleware::Request
         common::changed(c, message::live::topic::kEdge, id);
     };
     bool removed = false;
+    std::exception_ptr failure;
     try {
         removed = (co_await pendingEnrollmentRemoval(nodes, id).execute()).affected_rows() != 0;
     } catch (const ruvia::db_error& error) {
-        if (error.kind() != ruvia::db_error_kind::foreign_key_violation) {
-            if (infra::database::commitUncertain(std::current_exception())) {
-                notify();
-            }
-            throw;
+        if (error.kind() == ruvia::db_error_kind::foreign_key_violation) {
+            service::common::fail(17008, "注册申请仍被采集链路引用，无法删除", 409);
         }
-        service::common::fail(17008, "注册申请仍被采集链路引用，无法删除", 409);
+        failure = std::current_exception();
+    }
+    if (failure) {
+        if (infra::database::commitUncertain(failure) && co_await infra::database::awaitSettlement(infra::database::onRow<Node>(c, id))) {
+            notify();
+        }
+        std::rethrow_exception(failure);
     }
     if (!removed) {
         auto existing = nodes.query_builder();

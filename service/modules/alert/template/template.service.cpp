@@ -248,16 +248,20 @@ ruvia::task<ApplyTemplateResult> AlertTemplateService::apply(service::middleware
         .and_where(Device::column<"deleted_at">("device").is_null())
         .and_where(!ruvia::db_predicate::exists(existing));
     rule::Changes changes;
-    co_await infra::database::commitAndNotify(db(c), [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    infra::database::CommitId xid;
+    co_await infra::database::commitAndNotify(infra::database::onCommit(c, xid), [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         auto createdBuilder = transaction.repository<Rule>().insert_builder();
         createdBuilder.insert_from(rule::kInsertColumns, source)
             .with("selected", selected)
             .with("requested", requested)
             .on_conflict(ruvia::db_do_nothing{})
-            .returning({ Rule::column<"id">().select(), Rule::column<"device_id">().select() });
-        for (auto& created : co_await createdBuilder.get_many()) {
-            changes.rules.push_back(std::move(created).take<"id">());
-            changes.devices.push_back(std::move(created).take<"device_id">());
+            .returning({ Rule::column<"id">().select(), Rule::column<"device_id">().select(), infra::database::CommitId::selection() });
+        for (const auto created : co_await createdBuilder.get_raw_many()) {
+            if (changes.rules.empty()) {
+                xid.observe(created.at("xid").as<std::string>().value());
+            }
+            changes.rules.push_back(created.at("id").as<std::string>().value());
+            changes.devices.push_back(created.at("device_id").as<std::string>().value());
             co_await service::auth::ResourceAcl::grantCreatorManage(
                 transaction,
                 c.worker_state<service::common::UuidV7State>(),

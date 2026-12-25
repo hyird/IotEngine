@@ -15,6 +15,7 @@ import {
     openSnapshotSubscription,
     type SnapshotSubscription,
 } from '../../fixtures/live/sse-fixture';
+import { watchTopic } from '../../fixtures/live/topic.fixture';
 import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const port = Number(new URL(apiBase).port);
@@ -266,11 +267,23 @@ async function sessionRevocation() {
                 AND published_at IS NOT NULL`;
             return row.n === 4;
         }, 'delayed session revocations were not recovered');
-        await api('PUT', `/v1/users/${user.id}`, { nickname: tag });
-        for (;;) {
-            const event = await stream.next();
-            assert.notEqual(event.event, 'error', 'late revocation rejected a newer login');
-            if (event.event === 'user' && JSON.parse(event.data).data.nickname === tag) break;
+        const auth = await watchTopic(redisUrl, 'auth');
+        try {
+            await api('PUT', `/v1/users/${user.id}`, {
+                nickname: tag,
+                role_ids: [role.id],
+                status: 'enabled',
+                department_id: '',
+            });
+            for (;;) {
+                const event = await stream.next();
+                assert.notEqual(event.event, 'error', 'late revocation rejected a newer login');
+                if (event.event === 'user' && JSON.parse(event.data).data.nickname === tag) break;
+            }
+            await auth.settled();
+            assert.deepEqual(auth.payloads, [], 'a profile edit invalidated every authorization');
+        } finally {
+            await auth.close();
         }
         await me(fresh.token);
 
@@ -473,6 +486,19 @@ async function dynamicScopes() {
             linkId,
             'empty PUT did not restore defaults'
         );
+        await api('PUT', address, { debugLinkId: linkId });
+        assert(Array.isArray((await filtered.next()).data), 'added scope did not read packets');
+        await api('PUT', address, { keyword: `${marker}-absent` });
+        assert.deepEqual((await filtered.next()).data?.list, []);
+        // A burst for the removed scope must not cause an overflow snapshot.
+        await redis.send('EVAL', [
+            "for i=1,100 do redis.call('PUBLISH',KEYS[1],ARGV[1]) end;return 1",
+            '1',
+            sharedChannel(redisUrl, 'live:topic:packet-debug'),
+            linkId,
+        ]);
+        await api('PUT', address, {});
+        assert.equal(linkView(await filtered.next())?.id, linkId);
         await filtered.close();
         filtered = undefined;
         await until(async () => {

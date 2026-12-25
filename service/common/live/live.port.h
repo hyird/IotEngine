@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <string>
@@ -35,11 +36,15 @@ struct LivePort {
         std::function<void(bool)> onStateChanged = {}
     ) = 0;
 
+    // Test the current connection scope before charging queue capacity.
+    // The index refers to the supplied channel order; payload is borrowed.
+    using Interest = std::function<bool(std::size_t, std::string_view)>;
     [[nodiscard]] virtual std::shared_ptr<Subscription> subscribe(
         std::vector<std::string> channels,
         std::string userId,
         std::string sessionId,
-        std::function<void()> wake
+        std::function<void()> wake,
+        Interest interested = {}
     ) = 0;
 };
 

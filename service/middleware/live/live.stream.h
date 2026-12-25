@@ -44,7 +44,6 @@ struct StreamOptions final {
     std::string endpointName;
     ruvia::move_only_function<ruvia::task<std::vector<LiveChannel>>(ruvia::context&, std::string_view)> resolveChannels;
     ruvia::move_only_function<void()> checkToken;
-    ruvia::move_only_function<ruvia::task<void>()> renewLease{};
     std::optional<SnapshotStream> numbered{};
 };
 
@@ -79,8 +78,7 @@ inline ruvia::task<void> serveLiveDynamic(
     std::vector<std::string> extraTopics,
     std::vector<LiveChannel> initialChannels,
     ruvia::move_only_function<ruvia::task<std::vector<LiveChannel>>(ruvia::context&, std::string_view)> resolveChannels,
-    ruvia::move_only_function<void()> checkToken,
-    ruvia::move_only_function<ruvia::task<void>()> renewLease = {}
+    ruvia::move_only_function<void()> checkToken
 ) {
     live_detail::StreamOptions options{
         std::move(userId),
@@ -88,8 +86,7 @@ inline ruvia::task<void> serveLiveDynamic(
         std::move(sessionId),
         std::string(endpointName),
         std::move(resolveChannels),
-        std::move(checkToken),
-        std::move(renewLease)
+        std::move(checkToken)
     };
     return live_detail::serve(live.context, std::move(options), std::move(extraTopics));
 }

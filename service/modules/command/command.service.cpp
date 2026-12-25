@@ -83,7 +83,8 @@ enqueueDevice(Context& context, std::string_view deviceId, const Body& body, std
     service::message::command::SubmitRequest request;
     request.set<"actor">(submittedBy);
     request.set<"idempotencyKey">(keyField->view());
-    request.set<"deviceId">(deviceId);
+    // 路由表与配置快照使用与数据库相同的规范设备 UUID。
+    request.set<"deviceId">(ruvia::uuid(deviceId).to_string());
     if (mqttMessage) {
         request.set<"mqttMessageId">(mqttMessage->view());
     }
