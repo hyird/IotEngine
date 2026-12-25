@@ -98,7 +98,8 @@ ruvia::task<service::common::Result<void>> requireDesktopSelectionAccess(service
         co_return service::common::Result<void>{};
     }
     const auto edgeAccess = (Edge::column<"approved_by">("edge").to_expr() == ruvia::db_expr::value(actor->userId).cast(ruvia::db_data_type::uuid)) || ruvia::db_expr::binary(Edge::column<"id">("edge").to_expr().cast(ruvia::db_data_type::text), ruvia::db_binary_operator::in, ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(*actor, "edge_node", "read"))).is_true();
-    auto edges = db(c).repository<Edge>().query_builder("edge");
+    const auto database = edgeNodeIds.empty() ? db(c) : db(c).with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot);
+    auto edges = database.repository<Edge>().query_builder("edge");
     edges.where(edgeAccess);
     if (edgeNodeIds.empty()) {
         if (!co_await edges.get_exists()) {

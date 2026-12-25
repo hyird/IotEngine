@@ -58,6 +58,16 @@ class LoginRateLimiter final {
         co_return entities::LoginFailureCounter::decode(*reply).failures >= threshold;
     }
 
+    static ruvia::task<bool> lockedAny(ruvia::redis_executor redisExecutor, std::string_view ipScope, std::string_view pairScope) {
+        const auto values = co_await redisExecutor.mget(
+            entities::LoginFailureCounter::key(ipScope),
+            entities::LoginFailureCounter::key(pairScope)
+        );
+        const bool ipLocked = values[0] && entities::LoginFailureCounter::decode(*values[0]).failures >= ipLimit;
+        const bool pairLocked = values[1] && entities::LoginFailureCounter::decode(*values[1]).failures >= limit;
+        co_return ipLocked || pairLocked;
+    }
+
     static ruvia::task<std::int64_t> incrementKey(ruvia::redis_executor redisExecutor, std::string_view redisKey, std::string_view windowMs) {
         const std::array<std::string_view, 1> keys{ redisKey };
         const std::array<std::string_view, 1> args{ windowMs };
@@ -218,10 +228,16 @@ ruvia::task<service::common::Result<void>> AuthService::requirePermission(
     std::string_view permission
 ) {
     auto granted = [&c, userId, permission]() -> ruvia::task<service::common::Result<bool>> {
-        const auto authority = co_await role::RoleService::authority(db(c), userId);
+        const auto authority = co_await role::RoleService::authority(db(c), userId, role::RoleService::Scope::Resource);
         if (!authority) {
             co_return service::common::err(authority.error());
         }
+        c.bindRequestAcl(service::middleware::RequestAclSnapshot{
+            .userId = std::string(userId),
+            .departmentId = authority->departmentId,
+            .departmentPath = authority->departmentPath,
+            .superadmin = authority->allows("*"),
+        });
         co_return authority->allows(permission);
     };
     const auto allowed = co_await c.authorization<service::common::Result<bool>>(
@@ -247,8 +263,7 @@ ruvia::task<service::common::Result<LoginResultDto>> AuthService::login(
     const std::string password(body.get<"password">().view());
     const std::string ipScope = "ip:" + std::string(clientIp);
     const std::string pairScope = "ip-user:" + std::string(clientIp) + ":" + username;
-    if (co_await LoginRateLimiter::lockedKey(redis(c), entities::LoginFailureCounter::key(ipScope), LoginRateLimiter::ipLimit) ||
-        co_await LoginRateLimiter::lockedKey(redis(c), entities::LoginFailureCounter::key(pairScope), LoginRateLimiter::limit)) {
+    if (co_await LoginRateLimiter::lockedAny(redis(c), ipScope, pairScope)) {
         co_return service::common::err(kLoginRateLimitedErrorCode, "登录失败次数过多，请 15 分钟后再试", 429);
     }
 

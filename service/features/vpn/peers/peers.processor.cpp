@@ -185,7 +185,7 @@ ruvia::task<common::Result<Clock::time_point>> reclaimExpired(Context& context, 
             if (Clock::now() >= snapshotEnd) {
                 co_return service::common::err(21005, "VPN desktop lease snapshot expired", 503);
             }
-            auto revoke = transaction.repository<Peer>().update_builder();
+            auto revoke = transaction.with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot).repository<Peer>().update_builder();
             revoke.set(Peer::column<"status">().set("revoked"))
                 .set(Peer::column<"revoked_at">().set_now())
                 .set(Peer::column<"updated_at">().set_now())
@@ -293,7 +293,7 @@ ruvia::task<common::Result<DesktopDemand>> reclaimUnusedPeers(Context& context) 
     demand.deadlines.reservationAt = *nextReservation;
     if (!activePeerIds.empty()) {
         using Access = service::entities::VpnEffectiveEdgeAccessEntity;
-        auto selected = db(context).template repository<Access>().query_builder();
+        auto selected = db(context).with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot).template repository<Access>().query_builder();
         selected.select({ Access::column<"edge_peer_id">().select() }).distinct().where(Access::column<"peer_id">().in(activePeerIds)).and_where(Access::column<"edge_peer_id">().is_not_null());
         auto edges = co_await selected.template get_scalars<std::string>();
         demand.edgePeers.reserve(edges.size());
@@ -336,7 +336,7 @@ ruvia::task<void> updatePeerHandshakes(
     }
     const auto targetTimestamp = ruvia::db_expr::case_when(branches);
     const auto handshakeCol = ruvia::db_expr::column(PeerRow::column<"last_handshake_at">().name());
-    auto handshakeBuilder = db(context).template repository<service::entities::VpnPeerEntity>().update_builder();
+    auto handshakeBuilder = db(context).with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot).template repository<service::entities::VpnPeerEntity>().update_builder();
     handshakeBuilder
         .set(PeerRow::column<"last_handshake_at">().set(targetTimestamp))
         .set(PeerRow::column<"updated_at">().set_now())
@@ -533,7 +533,7 @@ ruvia::task<wireguard::RuntimeStatus> applyHub(Context& context, const std::opti
     for (const auto& release : releases) {
         identities.push_back(release.template get<"release_id">());
     }
-    auto confirm = db(context).template repository<Peer>().update_builder();
+    auto confirm = db(context).with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot).template repository<Peer>().update_builder();
     confirm.set(Peer::column<"release_id">().set_null())
         .where(Peer::column<"release_id">().in(identities))
         .and_where(Peer::column<"status">() == "revoked");

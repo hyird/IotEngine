@@ -416,7 +416,7 @@ ruvia::task<service::common::Result<ruvia::model_boxed_array<EdgeNodeDto>>> Edge
 }
 
 ruvia::task<service::common::Result<ruvia::model_boxed_array<EdgeNodeDto>>> EdgeInventoryService::inventory(service::middleware::RequestContext& c, const service::message::live::ChangeSet::Ids& ids) {
-    auto query = nodeSelect(db(c));
+    auto query = nodeSelect(db(c).with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot));
     const auto values = service::common::changeUuids(ids);
     if (values.empty()) {
         co_return ruvia::model_boxed_array<EdgeNodeDto>{};
@@ -450,7 +450,7 @@ ruvia::task<std::optional<service::message::live::ChangeSet::Ids>> EdgeInventory
         }
         const auto groups = service::common::changeUuids(**ids);
         if (!groups.empty()) {
-            auto queryBuilder = db(c).repository<service::entities::EdgeNodeEntity>().query_builder();
+            auto queryBuilder = db(c).with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot).repository<service::entities::EdgeNodeEntity>().query_builder();
             queryBuilder.select({ { "id", ruvia::db_expr::column(service::entities::EdgeNodeEntity::column_name<"id">()).cast(Type::text) } }).where(service::entities::EdgeNodeEntity::column<"group_id">().in(groups));
             for (auto& id : co_await queryBuilder.get_scalars<std::string>()) {
                 result.emplace(std::move(id));
@@ -479,7 +479,7 @@ ruvia::task<service::message::live::ChangeSet::Ids> EdgeInventoryService::networ
         co_return result;
     }
     const auto node = ruvia::db_expr::column(service::entities::VpnPeerEntity::column_name<"edge_node_id">());
-    auto queryBuilder = db(c).repository<service::entities::VpnPeerEntity>().query_builder();
+    auto queryBuilder = db(c).with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot).repository<service::entities::VpnPeerEntity>().query_builder();
     queryBuilder.select({ { "edge_node_id", ruvia::db_expr(node).cast(Type::text) } }).where(service::entities::VpnPeerEntity::column<"network_id">().in(values)).and_where(node.is_not_null());
     for (auto& id : co_await queryBuilder.get_scalars<std::string>()) {
         result.emplace(std::move(id));

@@ -13,6 +13,7 @@
 #include <ruvia/http_status.h>
 #include <ruvia/model_json.h>
 #include <ruvia/model_schema.h>
+#include <ruvia/outbound_bytes.h>
 
 namespace service::common {
 
@@ -113,6 +114,12 @@ DataResponse<T> dataResponse(T data) {
 [[nodiscard]] ErrorViewResponse errorView(std::int64_t code, std::string_view message);
 
 [[nodiscard]] ruvia::http_response errorResponse(const ruvia::context& context, const DomainError& failure);
+
+[[nodiscard]] ruvia::http_response sharedJsonResponse(
+    const ruvia::context& context,
+    ruvia::shared_bytes body,
+    ruvia::http_status_code status = ruvia::http_status::ok
+);
 
 template <typename Response, typename Data>
 [[nodiscard]] inline ruvia::http_response respondOk(const ruvia::context& context, Result<Data>&& result) {

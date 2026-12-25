@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -43,7 +44,10 @@ class ProtocolController final {
 
   private:
     ruvia::task<ruvia::http_response> externalIoModels(ruvia::buffered_context& c) {
-        co_return c.json(service::common::ok<ExternalIoModelsResponse>(ProtocolExternalIoService::externalIoModels()));
+        static const ruvia::shared_bytes body = [] {
+            return ruvia::shared_bytes(std::make_shared<const std::string>(ruvia::to_json(service::common::ok<ExternalIoModelsResponse>(ProtocolExternalIoService::externalIoModels()))));
+        }();
+        co_return service::common::sharedJsonResponse(c, body);
     }
 
     ruvia::task<ruvia::http_response> list(ruvia::buffered_context& c, const ProtocolListQuery& query) {

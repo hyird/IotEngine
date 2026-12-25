@@ -222,7 +222,7 @@ ruvia::task<ruvia::entity_rows<State>> readSources(ruvia::db_executor database, 
     if (devices.empty()) {
         co_return ruvia::entity_rows<State>{};
     }
-    auto query = database.repository<State>().query_builder();
+    auto query = database.with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot).repository<State>().query_builder();
     query.select({ State::column<"device_id">().select(), State::column<"sync_sources">().select() })
         .where(State::column<"device_id">().in(devices))
         .and_where(State::column<"sync_sources">().is_not_null());

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -54,6 +55,19 @@ class AuthorizationCache final {
   private:
     std::map<std::string, std::any, std::less<>> values_;
     std::uint64_t generation_ = 0;
+};
+
+// Single-request authorization facts resolved during this HTTP request;
+// strictly bound to AuthMiddleware's coroutine frame and never shared across requests.
+struct RequestAclSnapshot final {
+    std::string userId;
+    std::string departmentId;
+    std::string departmentPath;
+    bool superadmin{};
+};
+
+struct RequestAclSlot final {
+    mutable std::optional<RequestAclSnapshot> value;
 };
 
 // Each operation binds its actor identity and cancellation scope on the accepting Worker.
@@ -121,8 +135,26 @@ class RequestContext {
                           connection_);
     }
 
-    // Plain requests do not cache; live requests borrow their connection cache.
+    // Plain requests do not cache across events; live requests borrow their connection cache.
     void shareAuthorization(AuthorizationCache& cache) { authorizations_ = &cache; }
+
+    // Single-request ACL snapshot (plain HTTP only; SSE relies on AuthorizationCache).
+    [[nodiscard]] const RequestAclSnapshot* requestAcl(std::string_view targetUserId) const noexcept {
+        if (authorizations_ != nullptr || !std::holds_alternative<ruvia::context*>(connection_)) {
+            return nullptr;
+        }
+        const auto* slot = std::get<ruvia::context*>(connection_)->state().try_get<RequestAclSlot>();
+        return slot && slot->value && slot->value->userId == targetUserId ? &*slot->value : nullptr;
+    }
+
+    void bindRequestAcl(RequestAclSnapshot snapshot) const {
+        if (authorizations_ != nullptr || !std::holds_alternative<ruvia::context*>(connection_)) {
+            return;
+        }
+        if (const auto* slot = std::get<ruvia::context*>(connection_)->state().try_get<RequestAclSlot>()) {
+            slot->value = std::move(snapshot);
+        }
+    }
 
     template <typename Value, typename Load>
     ruvia::task<Value> authorization(std::string key, Load load) {

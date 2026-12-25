@@ -184,7 +184,8 @@ void DeviceState::remember(Acquisition acquisition) {
 }
 
 ruvia::task<DeviceStates> loadStates(ruvia::db_executor database, LayoutCache& layouts, std::span<const std::string_view> ids, Restore mode) {
-    auto snapshots = database.repository<Device>().query_builder("d");
+    auto oneShot = database.with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot);
+    auto snapshots = oneShot.repository<Device>().query_builder("d");
     selectSnapshots(snapshots, ids, mode);
     const auto rows = co_await snapshots.get_many<persistence::Snapshot>();
     std::vector<SourceFrames> sources(rows.size());
@@ -261,7 +262,7 @@ ruvia::task<DeviceStates> loadStates(ruvia::db_executor database, LayoutCache& l
         state.calculation.restore(row.get<"derived">());
     }
     if (!replay.empty()) {
-        auto query = database.repository<State>().query_builder("s");
+        auto query = oneShot.repository<State>().query_builder("s");
         selectReplayIds(query, replay);
         for (const auto& row : co_await query.get_many<persistence::ReplayId>()) {
             states.at(row.get<"device_id">()).remember({ ruvia::uuid{ row.get<"id">() }, row.get<"at">(), row.get<"received">() });

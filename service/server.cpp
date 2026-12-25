@@ -300,6 +300,19 @@ void configureServer(
             .user_agent_ = "curl/8.0",
         }));
     }
+    ruvia::server_config serverConfig{
+        .max_requests_per_connection_ = 10000U,
+        .max_stream_body_bytes_ = 129U * 1024U * 1024U,
+        // Ruvia applies this limit to both incoming and outgoing frames.
+        .max_websocket_message_bytes_ = 16U * 1024U * 1024U,
+    };
+    if (process.httpCompression) {
+        serverConfig.compression_ = ruvia::compression_config{
+            .min_bytes_ = 1024U,
+            .sync_bytes_ = 64U * 1024U,
+            .max_bytes_ = 64U * 1024U * 1024U,
+        };
+    }
     app.add_start_hook([&app, components] {
            startApplication(app, *components);
        })
@@ -315,11 +328,7 @@ void configureServer(
             .worker_count_ = components->budget.count,
             .process_signal_handlers_ = ruvia::process_signal_handler_policy::install,
         })
-        .set_server_config(ruvia::server_config{
-            .max_stream_body_bytes_ = 129U * 1024U * 1024U,
-            // Ruvia applies this limit to both incoming and outgoing frames.
-            .max_websocket_message_bytes_ = 16U * 1024U * 1024U,
-        })
+        .set_server_config(std::move(serverConfig))
         .run();
 }
 

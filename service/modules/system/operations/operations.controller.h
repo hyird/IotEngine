@@ -1,7 +1,9 @@
 #pragma once
 
 #include <exception>
+#include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 
 #include <ruvia/connection_info.h>
@@ -56,9 +58,12 @@ class OperationsController final {
         if (const auto access = checkInternalAccess(context); !access) {
             co_return service::common::errorResponse(context, access.error());
         }
-        OperationsLiveness result;
-        result.set<"status">("alive");
-        co_return context.json(result);
+        static const ruvia::shared_bytes body = [] {
+            OperationsLiveness result;
+            result.set<"status">("alive");
+            return ruvia::shared_bytes(std::make_shared<const std::string>(ruvia::to_json(result)));
+        }();
+        co_return service::common::sharedJsonResponse(context, body);
     }
 
     ruvia::task<ruvia::http_response> ready(ruvia::buffered_context& context) {

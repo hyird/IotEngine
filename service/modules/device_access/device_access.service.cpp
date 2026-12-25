@@ -102,7 +102,7 @@ ruvia::task<service::common::Result<void>> DeviceAccessService::requireAll(servi
     std::vector<std::string_view> uniqueIds(deviceIds.begin(), deviceIds.end());
     std::ranges::sort(uniqueIds);
     uniqueIds.erase(std::unique(uniqueIds.begin(), uniqueIds.end()), uniqueIds.end());
-    auto query = DeviceScopeQuery::visibleDevices(db(c), *currentActor, "d");
+    auto query = DeviceScopeQuery::visibleDevices(db(c).with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot), *currentActor, "d");
     query.select(DeviceScopeQuery::accessRank("d"), "access_rank").where(Device::column<"id">("d").in(uniqueIds));
     const auto ranks = co_await query.get_scalars<std::int64_t>();
     if (ranks.size() != uniqueIds.size()) {

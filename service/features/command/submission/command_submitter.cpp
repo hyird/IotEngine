@@ -493,7 +493,7 @@ common::CommandDispatchPort dispatchPort() {
 ruvia::task<std::vector<CommandSubmitter::PrefetchedTarget>> CommandSubmitter::prefetchTargets(std::span<const std::string_view> deviceIds) const {
     using Device = service::entities::DeviceEntity;
     using Link = service::entities::LinkEntity;
-    auto edgeLookup = database_.repository<Device>().query_builder("d");
+    auto edgeLookup = database_.with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot).repository<Device>().query_builder("d");
     edgeLookup
         .select({ Device::column<"id">("d").select(), { "edge_node_id", Link::column<"edge_node_id">("l").to_expr().cast(ruvia::db_data_type::text) } })
         .join<Link>(ruvia::db_join_type::inner, "l", Link::column<"id">("l") == Device::column<"link_id">("d"))

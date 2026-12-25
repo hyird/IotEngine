@@ -111,7 +111,7 @@ ruvia::task<ruvia::db_query> normalizedSlots(ruvia::db_transaction& transaction,
 
 ruvia::task<service::common::Result<std::vector<std::string>>> reorderSlots(ruvia::db_transaction& transaction, const std::vector<std::string>& ids) {
     co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kEdgeNodeOrder);
-    auto nodes = transaction.repository<Node>();
+    auto nodes = transaction.with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot).repository<Node>();
     ruvia::db_query peer;
     peer.select(sql::integer(1))
         .from(Node::table_name(), "peer")

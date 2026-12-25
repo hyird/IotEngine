@@ -23,21 +23,31 @@ namespace service::protocol::internal {
 
 // 更新与加点在事务前检查所有权，删除则在取得配置锁后的事务内检查。
 ruvia::task<service::common::Result<std::string>> ownedProtocol(middleware::RequestContext& c, std::string_view id, ruvia::db_transaction* transaction) {
-    ruvia::db_find_options options;
-    options.where_ = common::database::activeId<service::entities::ProtocolConfigEntity>(id);
-    if (transaction) {
-        options.lock_ = ruvia::db_lock_options{};
-    }
-    const auto existing = co_await (transaction ? transaction->repository<service::entities::ProtocolConfigEntity>().find_first(options) : db(c).repository<service::entities::ProtocolConfigEntity>().find_first(options));
+    using Model = service::entities::ProtocolConfigEntity;
+    const auto loadOwner = [&](auto&& database) {
+        auto query = database.template repository<Model>().query_builder();
+        query.select({ Model::column<"created_by">().coalesce_text(), Model::column<"protocol">().select() })
+            .where(common::database::activeId<Model>(id));
+        if (transaction) {
+            query.lock({});
+        }
+        return query.get_first();
+    };
+    const auto existing = co_await (transaction ? loadOwner(*transaction) : loadOwner(db(c)));
     if (!existing) {
         co_return common::err(kNotFoundErrorCode, "协议配置不存在", 404);
     }
     if (c.userId != existing->get<"created_by">()) {
-        const auto authority = co_await (transaction ? service::role::RoleService::authority(*transaction, c.userId) : service::role::RoleService::authority(db(c), c.userId));
-        if (!authority) {
-            co_return common::err(authority.error());
-        }
-        if (!authority->superadmin) {
+        const auto* cached = transaction ? nullptr : c.requestAcl(c.userId);
+        if (!cached) {
+            const auto authority = co_await (transaction ? service::role::RoleService::authority(*transaction, c.userId) : service::role::RoleService::authority(db(c), c.userId));
+            if (!authority) {
+                co_return common::err(authority.error());
+            }
+            if (!authority->superadmin) {
+                co_return common::err(kPermissionDeniedErrorCode, "只能修改或删除自己创建的协议配置", 403);
+            }
+        } else if (!cached->superadmin) {
             co_return common::err(kPermissionDeniedErrorCode, "只能修改或删除自己创建的协议配置", 403);
         }
     }

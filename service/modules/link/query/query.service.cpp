@@ -188,7 +188,7 @@ ruvia::task<service::common::Result<ruvia::model_boxed_array<LinkItemDto>>> Link
     if (!scope) {
         co_return service::common::err(scope.error());
     }
-    auto query = linkSelect(db(c));
+    auto query = linkSelect(db(c).with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot));
     applyFilters(query, filter, *scope);
     query.and_where(service::entities::LinkEntity::column<"id">().in(values));
     const auto rows = co_await query.get_many<entities::LinkDetails>();
@@ -206,7 +206,7 @@ ruvia::task<std::vector<std::string>> LinkQueryService::linksOfDevices(
     if (values.empty()) {
         co_return std::vector<std::string>{};
     }
-    auto queryBuilder = db(c).repository<service::entities::DeviceEntity>().query_builder();
+    auto queryBuilder = db(c).with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot).repository<service::entities::DeviceEntity>().query_builder();
     queryBuilder.select({ { "link_id", ruvia::db_expr::column(service::entities::DeviceEntity::column_name<"link_id">()).cast(ruvia::db_data_type::text) } }).distinct().where(service::entities::DeviceEntity::column<"id">().in(values));
     co_return co_await queryBuilder.get_scalars<std::string>();
 }

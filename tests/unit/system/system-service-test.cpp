@@ -810,6 +810,53 @@ void requireDomainStateMachinesAndPatchDedup() {
     require(patch.is_set<"name">() && !patch.is_set<"sort_order">(), "discardUnchangedColumns failed to keep changed column only");
 }
 
+class RequestAclProbeController final {
+  public:
+    RUVIA_CONTROLLER_GROUP("/acl-probe")
+    RUVIA_ROUTES_BEGIN(RequestAclProbeController)
+    RUVIA_GET("/reuse", reuse);
+    RUVIA_ROUTES_END
+
+  private:
+    ruvia::task<ruvia::http_response> reuse(ruvia::buffered_context& c) {
+        const service::middleware::RequestAclSlot aclSlot{};
+        const auto aclBinding = c.state().bind(aclSlot);
+        service::middleware::RequestContext first(c, "018f0000-0000-7000-8000-000000000001");
+        require(first.requestAcl(first.userId) == nullptr, "fresh HTTP request must not carry stale ACL");
+        first.bindRequestAcl({
+            .userId = first.userId,
+            .departmentId = "dept-1",
+            .departmentPath = "/dept-1/",
+            .superadmin = true,
+        });
+        service::middleware::RequestContext second(c, "018f0000-0000-7000-8000-000000000001");
+        const auto* reused = second.requestAcl(second.userId);
+        require(reused != nullptr && reused->departmentId == "dept-1" && reused->departmentPath == "/dept-1/" && reused->superadmin, "single-request ACL snapshot was not reused");
+        require(second.requestAcl("018f0000-0000-7000-8000-000000000002") == nullptr, "request ACL leaked to a different user");
+
+        service::middleware::AuthorizationCache liveCache;
+        service::middleware::RequestContext sse(c, "018f0000-0000-7000-8000-000000000001");
+        sse.shareAuthorization(liveCache);
+        require(sse.requestAcl(sse.userId) == nullptr, "SSE context must bypass plain HTTP request ACL snapshot");
+        co_return c.text("ok");
+    }
+};
+
+void requireRequestAclAndCompressionConfig() {
+    ruvia::env defaults;
+    defaults.set("IOT_SECRET_KEY", "0123456789abcdef0123456789abcdef");
+    defaults.set("JWT_SECRET", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    defaults.set("JWT_REFRESH_SECRET", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    require(service::config::ProcessConfig::fromEnv(defaults).httpCompression, "HTTP_COMPRESSION must default to enabled");
+    defaults.set("HTTP_COMPRESSION", "false");
+    require(!service::config::ProcessConfig::fromEnv(defaults).httpCompression, "HTTP_COMPRESSION=false was ignored");
+
+    ruvia::test_app app;
+    app.controllers<RequestAclProbeController>();
+    const auto response = app.dispatch(ruvia::test_request::get("/acl-probe/reuse"));
+    require(response.status().value() == 200 && response.body() == "ok", "request ACL reuse test route failed");
+}
+
 } // namespace
 
 int main() {
@@ -826,6 +873,7 @@ int main() {
         requireAuthSessionCacheAndLiveHub();
         requireResourceAclContracts();
         requireDomainStateMachinesAndPatchDedup();
+        requireRequestAclAndCompressionConfig();
         std::cout << "system service tests passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -419,7 +419,8 @@ ruvia::task<std::optional<std::string>> AlertBatch::committedIds(ruvia::db_execu
     for (const auto& [id, count] : transitions_) {
         rules.push_back(id);
     }
-    auto wait = database.repository<RuleRow>().query_builder();
+    auto oneShot = database.with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot);
+    auto wait = oneShot.repository<RuleRow>().query_builder();
     wait.select({ RuleRow::column<"id">().select() }).where(RuleRow::column<"id">().in(rules)).order_by(RuleRow::column<"id">().asc()).lock({ .mode_ = ruvia::db_row_lock::update });
     (void)co_await wait.get_raw_many();
     std::vector<ruvia::uuid> events;
@@ -430,7 +431,7 @@ ruvia::task<std::optional<std::string>> AlertBatch::committedIds(ruvia::db_execu
             }
         }
     }
-    auto query = database.repository<Outbox>().query_builder();
+    auto query = oneShot.repository<Outbox>().query_builder();
     const auto data = ruvia::pg_expr::json_get(Outbox::column<"payload">().to_expr(), "data");
     query.select(ruvia::pg_expr::json_get_text(ruvia::pg_expr::json_get(data, "alert"), "id"), "record_id").where(Outbox::column<"id">().in(events));
     std::optional<std::string> ids;

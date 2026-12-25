@@ -217,7 +217,7 @@ ruvia::task<std::int64_t> DeviceHistoryService::count(ruvia::db_executor databas
 }
 
 ruvia::task<std::vector<FrameLayout>> DeviceHistoryService::layouts(ruvia::db_executor database, std::span<const std::string_view> ids) {
-    auto query = database.repository<Layout>().query_builder();
+    auto query = database.with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot).repository<Layout>().query_builder();
     query.where(Layout::column<"id">().in(ids));
     std::vector<FrameLayout> result;
     for (auto& row : co_await query.get_many()) {

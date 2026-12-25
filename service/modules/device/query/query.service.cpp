@@ -483,7 +483,8 @@ ruvia::task<service::common::Result<DevicePageDataDto>> DeviceQueryService::list
     if (!actor) {
         co_return service::common::err(actor.error());
     }
-    auto queryBuilder = DeviceScopeQuery::visibleDevices(db(c), *actor, "d");
+    const auto database = onlyIds ? db(c).with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot) : db(c);
+    auto queryBuilder = DeviceScopeQuery::visibleDevices(database, *actor, "d");
     selectItemColumns(queryBuilder);
     queryBuilder.order_by(service::entities::DeviceEntity::column<"group_id">("d").to_expr(), ruvia::order_direction::asc, ruvia::db_nulls_order::last).add_order_by(sortOrderExpression(service::entities::DeviceEntity::column<"protocol_params">("d").to_expr())).add_order_by(service::entities::DeviceEntity::column<"created_at">("d").asc()).add_order_by(service::entities::DeviceEntity::column<"id">("d").asc());
     if (onlyIds) {
@@ -513,7 +514,8 @@ ruvia::task<service::common::Result<DeviceRealtimePageDto>> DeviceQueryService::
     if (!actor) {
         co_return service::common::err(actor.error());
     }
-    auto queryBuilder = DeviceScopeQuery::visibleDevices(db(c), *actor, "d");
+    const auto database = onlyIds ? db(c).with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot) : db(c);
+    auto queryBuilder = DeviceScopeQuery::visibleDevices(database, *actor, "d");
     const auto executionIsEdge = service::entities::LinkEntity::column<"execution">("l").to_expr() == "edge";
 
     using Link = service::entities::LinkEntity;
@@ -586,7 +588,7 @@ ruvia::task<std::vector<std::string>> DeviceQueryService::devicesReferencing(
     if (links.empty() && protocols.empty() && nodes.empty() && groups.empty()) {
         co_return std::vector<std::string>{};
     }
-    auto queryBuilder = db(c).repository<Device>().query_builder("d");
+    auto queryBuilder = db(c).with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot).repository<Device>().query_builder("d");
     ruvia::db_predicate matches;
     if (!links.empty()) {
         matches.or_where(Device::column<"link_id">("d").in(links));

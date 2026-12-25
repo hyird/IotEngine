@@ -257,7 +257,7 @@ ruvia::task<service::common::Result<void>> DeviceService::reorder(service::middl
     const auto groupId = body.get<"groupId">() ? body.get<"groupId">()->view() : std::string_view{};
     const auto& witnessId = *std::min_element(ids.begin(), ids.end());
     const auto ordered = co_await infra::database::commitAndNotify(infra::database::onRow<Device>(c, witnessId), [&](ruvia::db_transaction& transaction) -> ruvia::task<service::common::Result<entities::DeviceOrderResult>> {
-        auto devices = transaction.repository<Device>();
+        auto devices = transaction.with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot).repository<Device>();
         auto result = devices.query_builder();
         ruvia::db_query incoming;
         for (std::size_t i = 0; i < ids.size(); ++i) {

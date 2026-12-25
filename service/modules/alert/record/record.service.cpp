@@ -84,15 +84,16 @@ ruvia::db_query recordSnapshots() {
     return snapshots;
 }
 
-auto activeDevices(service::middleware::RequestContext& c, const ruvia::db_predicate& matches) {
-    auto lookup = db(c).repository<Record>().query_builder();
+auto activeDevices(service::middleware::RequestContext& c, const ruvia::db_predicate& matches, bool oneShot = false) {
+    const auto database = oneShot ? db(c).with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot) : db(c);
+    auto lookup = database.repository<Record>().query_builder();
     lookup.select({ { "device_id", Record::column<"device_id">().to_expr().cast(Type::text) } })
         .and_where(matches)
         .and_where(Record::column<"status">().to_expr() == alertRecordStatusText(AlertRecordStatus::Active));
     return lookup;
 }
 
-ruvia::task<bool> acknowledgeActive(service::middleware::RequestContext& c, const ruvia::db_predicate& matches) {
+ruvia::task<bool> acknowledgeActive(service::middleware::RequestContext& c, const ruvia::db_predicate& matches, bool oneShot = false) {
     // 批量确认前一次性按主键升序加行锁，避免并发批量确认或告警处理器写行交叉导致死锁。
     ruvia::db_query locked;
     locked.select({ Record::column<"id">().to_expr() })
@@ -102,7 +103,8 @@ ruvia::task<bool> acknowledgeActive(service::middleware::RequestContext& c, cons
         .order_by(Record::column<"id">().to_expr())
         .lock({ .mode_ = ruvia::db_row_lock::update });
 
-    auto update = db(c).repository<Record>().update_builder("target");
+    const auto database = oneShot ? db(c).with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot) : db(c);
+    auto update = database.repository<Record>().update_builder("target");
     update.with("locked", locked)
         .set(Record::column<"status">().set(alertRecordStatusText(AlertRecordStatus::Acknowledged)))
         .set(Record::column<"acknowledged_at">().set_now())
@@ -199,7 +201,7 @@ ruvia::task<service::common::Result<std::vector<LiveCollection::Row>>> AlertReco
         co_return service::common::err(std::move(filtered.error()));
     }
     filtered->and_where(matches);
-    auto rowsBuilder = db(c).repository<Record>().query_builder("snapshots");
+    auto rowsBuilder = db(c).with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot).repository<Record>().query_builder("snapshots");
     rowsBuilder.with("page_rows", *filtered)
         .with("listed", recordListing())
         .with("snapshots", recordSnapshots())
@@ -239,12 +241,12 @@ ruvia::task<service::common::Result<void>> AlertRecordService::batchAcknowledge(
         co_return service::common::Result<void>{};
     }
     const auto matches = Record::column<"id">().in(std::span<const std::string>(ids));
-    auto lookup = activeDevices(c, matches);
+    auto lookup = activeDevices(c, matches, true);
     const auto deviceIds = co_await lookup.get_scalars<std::string>();
     if (auto allowed = co_await service::device::DeviceAccessService::requireAll(c, deviceIds, service::device::DeviceAccessLevel::operate); !allowed) {
         co_return service::common::err(std::move(allowed.error()));
     }
-    (void)co_await acknowledgeActive(c, matches);
+    (void)co_await acknowledgeActive(c, matches, true);
     co_return service::common::Result<void>{};
 }
 

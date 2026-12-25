@@ -141,6 +141,14 @@ ruvia::http_response errorResponse(const ruvia::context& context, const DomainEr
     return context.json(errorView(failure.code, text), { .status_ = status });
 }
 
+ruvia::http_response sharedJsonResponse(
+    const ruvia::context& context,
+    ruvia::shared_bytes body,
+    ruvia::http_status_code status
+) {
+    return context.json_raw(std::move(body), { .status_ = status });
+}
+
 Result<void> checkUuid(std::int64_t code, std::string_view value, std::string_view message) {
     if (!ruvia::uuid::try_parse(value)) {
         return err(code, message, 400);

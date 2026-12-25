@@ -103,7 +103,7 @@ auto candidates(ruvia::db_repository<Operation> operations, Devices devices) {
 // SKIP LOCKED 可跳过部分设备。只对仍看得见合格队首的设备退避，已经
 // DISPATCHING 的前项靠实际结算或持久截止释放，不在等待期间反复查库。
 ruvia::task<void> retrySkipped(ruvia::db_executor database, Local& local, Devices skipped) {
-    auto pending = candidates(database.repository<Operation>(), skipped);
+    auto pending = candidates(database.with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot).repository<Operation>(), skipped);
     pending.select({ Operation::column<"device_id">("o").select() });
     const auto locked = co_await pending.get_scalars<ruvia::uuid>();
     const auto retry = ruvia::deadline_after(kContention);
@@ -195,7 +195,8 @@ auto outcomeOperationsUpdate(ruvia::db_repository<Operation, Executor> operation
 }
 
 auto overdueOperationsUpdate(ruvia::db_transaction& expiry, Devices devices) {
-    auto due = activeDeliveries(expiry.repository<Operation>());
+    auto oneShot = expiry.with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot);
+    auto due = activeDeliveries(oneShot.repository<Operation>());
     due.select({ Operation::column<"id">("o").select() })
         .and_where(Operation::column<"device_id">("o").in(devices))
         .and_where(Operation::column<"deadline">("o").to_expr() <= ruvia::db_expr::now())
@@ -209,7 +210,7 @@ auto overdueOperationsUpdate(ruvia::db_transaction& expiry, Devices devices) {
         ((Operation::column<"queue_kind">("o") == "list") && Operation::column<"sent_at">("o").is_null());
     const auto status = ruvia::db_expr::case_when({ { unsent, ruvia::db_expr::value(CommandDispatcher::expiredState(false)) } }, ruvia::db_expr::value(CommandDispatcher::expiredState(true)));
     const auto reason = ruvia::db_expr::case_when({ { unsent, ruvia::db_expr::value("dispatch_deadline_expired") } }, ruvia::db_expr::value("result_not_confirmed"));
-    auto builder = expiry.repository<Operation>().update_builder("o");
+    auto builder = oneShot.repository<Operation>().update_builder("o");
     builder.set(Operation::column<"status">().set(status))
         .set(Operation::column<"reason">().set(reason))
         .set(Operation::column<"completed_at">().set_now());
@@ -709,7 +710,7 @@ ruvia::task<void> verifyCommit(ruvia::web_worker_context& context, ruvia::db_exe
         if (!check.idempotencyLock.empty()) {
             co_await ruvia::pg_transaction(tx).advisory_lock(check.idempotencyLock, message::lock::kCommandIdempotencySeed);
         }
-        auto query = tx.repository<Operation>().query_builder();
+        auto query = tx.with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot).repository<Operation>().query_builder();
         query.select({ Operation::column<"status">().select(), Operation::column<"device_id">().select() })
             .where(Operation::column<"id">().in(ids))
             .order_by(Operation::column<"id">().asc())
@@ -830,7 +831,7 @@ ruvia::task<void> CommandDispatcher::expire(ruvia::web_worker_context& context, 
             continue;
         }
         try {
-            auto query = deadlines(database);
+            auto query = deadlines(database.with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot));
             query.and_where(Operation::column<"device_id">("o").in(devices));
             const auto rows = co_await query.get_raw_many();
             const auto now = Clock::now();

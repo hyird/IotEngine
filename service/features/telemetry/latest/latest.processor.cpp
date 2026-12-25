@@ -508,7 +508,7 @@ ruvia::task<LiveBatch> LiveView::read(ruvia::db_executor database, LayoutCache& 
         do {
             batch.push_back(cursor++->first);
         } while (cursor != missing.end() && batch.size() < batchSize);
-        auto query = database.repository<Device>().query_builder("d");
+        auto query = database.with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot).repository<Device>().query_builder("d");
         selectDirectories(query, batch);
         const auto started = generation_;
         const auto rows = co_await query.get_many<persistence::LiveDirectory>();

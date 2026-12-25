@@ -105,7 +105,7 @@ ruvia::task<std::set<std::string, std::less<>>> stillConfigured(ruvia::db_execut
         ids.push_back(trigger->get<"device">().view());
         byDevice.emplace(ids.back(), trigger);
     }
-    auto query = database.repository<Device>().query_builder("d");
+    auto query = database.with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot).repository<Device>().query_builder("d");
     selectConfigurations(query, ids);
     for (const auto& row : co_await query.get_many<persistence::CurrentConfiguration>()) {
         const auto& trigger = *byDevice.at(row.get<"device_id">());

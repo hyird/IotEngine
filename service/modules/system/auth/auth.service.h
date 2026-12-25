@@ -278,9 +278,10 @@ class ResourceAcl final {
 
     static ruvia::task<service::common::Result<AclActor>> loadActor(ruvia::db_executor database, std::string_view userId);
     static ruvia::task<service::common::Result<AclActor>> loadActor(ruvia::db_transaction& transaction, std::string_view userId);
+    static ruvia::task<service::common::Result<AclActor>> loadActor(service::middleware::RequestContext& c, std::string_view userId);
 
     template <typename Source>
-        requires(!std::is_same_v<std::remove_cvref_t<Source>, ruvia::db_executor> && !std::is_same_v<std::remove_cvref_t<Source>, ruvia::db_transaction>)
+        requires(!std::is_same_v<std::remove_cvref_t<Source>, ruvia::db_executor> && !std::is_same_v<std::remove_cvref_t<Source>, ruvia::db_transaction> && !std::is_same_v<std::remove_cvref_t<Source>, service::middleware::RequestContext>)
     static ruvia::task<service::common::Result<AclActor>> loadActor(Source& source, std::string_view userId) {
         return loadActor(db(source), userId);
     }
@@ -346,8 +347,16 @@ class ResourceAcl final {
         std::string_view requiredAction
     );
 
+    static ruvia::task<service::common::Result<void>> requireAccess(
+        service::middleware::RequestContext& c,
+        std::string_view userId,
+        std::string_view resourceType,
+        std::string_view resourceId,
+        std::string_view requiredAction
+    );
+
     template <typename Context>
-        requires(!std::is_same_v<std::remove_cvref_t<Context>, ruvia::db_executor>)
+        requires(!std::is_same_v<std::remove_cvref_t<Context>, ruvia::db_executor> && !std::is_same_v<std::remove_cvref_t<Context>, service::middleware::RequestContext>)
     static ruvia::task<service::common::Result<void>> requireAccess(
         Context& c,
         std::string_view userId,

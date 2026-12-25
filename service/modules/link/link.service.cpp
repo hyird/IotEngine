@@ -267,10 +267,12 @@ ruvia::task<service::common::Result<void>> LinkService::remove(service::middlewa
     auto result = co_await infra::database::commitAndNotify(
         infra::database::onRow<service::entities::LinkEntity>(c, id),
         [&c, id](ruvia::db_transaction& transaction) -> ruvia::task<service::common::Result<bool>> {
-            ruvia::db_find_options options;
-            options.where_ = service::entities::LinkEntity::column<"id">() == id && service::entities::LinkEntity::column<"deleted_at">().is_null();
-            options.lock_ = ruvia::db_lock_options{};
-            const auto link = co_await transaction.repository<service::entities::LinkEntity>().find_first(options);
+            using Link = service::entities::LinkEntity;
+            auto linkQuery = transaction.repository<Link>().query_builder();
+            linkQuery.select({ Link::column<"execution">().select(), Link::column<"created_by">().coalesce_text(), Link::column<"debug_enabled">().select() })
+                .where(Link::column<"id">() == id && Link::column<"deleted_at">().is_null())
+                .lock({});
+            const auto link = co_await linkQuery.get_first();
             if (!link) {
                 co_return service::common::err(kNotFoundErrorCode, "链路不存在", 404);
             }

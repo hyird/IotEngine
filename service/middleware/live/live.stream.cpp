@@ -32,7 +32,7 @@ namespace {
 using service::message::live::ChangeSet;
 namespace topic = service::message::live::topic;
 using Clock = std::chrono::steady_clock;
-inline constexpr ruvia::http_header_view kSseHeaders[]{ { "X-Accel-Buffering", "no" }, { "Cache-Control", "no-store" }, { "Vary", "Accept" } };
+inline constexpr ruvia::http_header_view kSseHeaders[]{ { "X-Accel-Buffering", "no" }, { "Cache-Control", "no-store, no-transform" }, { "Vary", "Accept" } };
 constexpr auto kKeepaliveInterval = std::chrono::seconds(15);
 constexpr auto kLeaseRenewalInterval = std::chrono::seconds(15);
 

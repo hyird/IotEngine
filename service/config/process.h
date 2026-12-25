@@ -31,6 +31,8 @@ struct ProcessConfig final {
     std::optional<unsigned> workers;
     // 每个已提交响应记一行访问日志（方法、路径、状态、耗时）；集成测试夹具开启用于排查请求时序。
     bool accessLog{ false };
+    // 对大于阈值的可压缩 HTTP 响应开启内容协商压缩（SSE 通过 no-transform 显式跳过）。
+    bool httpCompression{ true };
     std::vector<std::string> trustedProxies;
     bool allowPrivateOutbound{ false };
     std::string publicIpEndpoint;
@@ -153,6 +155,7 @@ struct ProcessConfig final {
             throw std::invalid_argument("WORKERS must be between 1 and 64");
         }
         config.accessLog = env.get<bool>("HTTP_ACCESS_LOG").value_or(false);
+        config.httpCompression = env.get<bool>("HTTP_COMPRESSION").value_or(true);
         config.trustedProxies = parseTrustedProxies(env.get("TRUSTED_PROXIES").value_or(""));
         config.allowPrivateOutbound = env.get<bool>("IOT_ALLOW_PRIVATE_OUTBOUND").value_or(false);
         config.publicIpEndpoint = validatePublicIpEndpoint(env.get("PUBLIC_IP_ENDPOINT").value_or(""), config.allowPrivateOutbound);

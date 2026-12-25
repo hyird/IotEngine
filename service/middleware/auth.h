@@ -160,6 +160,8 @@ class AuthMiddleware final {
         }
         user->authEpoch = check.authEpoch;
         const auto userBinding = c.state().bind(*user);
+        const RequestAclSlot aclSlot{};
+        const auto aclBinding = c.state().bind(aclSlot);
         const AuthenticatedUserSnapshot snapshot{
             c.request().header("X-SSE-User").value_or("") == "1" ? (*port)->currentUserSnapshot : nullptr
         };

@@ -138,6 +138,27 @@ ruvia::task<service::common::Result<AclActor>> ResourceAcl::loadActor(ruvia::db_
     return loadActorImpl<ruvia::db_transaction&>(transaction, userId);
 }
 
+ruvia::task<service::common::Result<AclActor>> ResourceAcl::loadActor(service::middleware::RequestContext& c, std::string_view userId) {
+    if (const auto* cached = c.requestAcl(userId)) {
+        co_return AclActor{ cached->userId, cached->departmentId, cached->departmentPath, cached->superadmin };
+    }
+    auto loaded = co_await c.authorization<service::common::Result<AclActor>>(
+        "acl-actor:" + std::string(userId),
+        [&c, userId]() {
+            return loadActorImpl<ruvia::db_executor>(db(c), userId);
+        }
+    );
+    if (loaded) {
+        c.bindRequestAcl(service::middleware::RequestAclSnapshot{
+            .userId = loaded->userId,
+            .departmentId = loaded->departmentId,
+            .departmentPath = loaded->departmentPath,
+            .superadmin = loaded->superadmin,
+        });
+    }
+    co_return loaded;
+}
+
 ruvia::db_query ResourceAcl::matchingGrants(std::string_view userId, std::string_view departmentPath, std::string_view resourceType) {
     using Grant = service::entities::ResourceGrantEntity;
     using Dept = dept::DeptService;
@@ -218,6 +239,26 @@ ruvia::task<service::common::Result<void>> ResourceAcl::requireAccess(
         co_return service::common::err(actor.error());
     }
     if (!co_await hasAccess(database, *actor, resourceType, resourceId, requiredAction)) {
+        co_return service::common::err(service::common::kPermissionDeniedErrorCode, "无权限访问该资源", 403);
+    }
+    co_return service::common::Result<void>{};
+}
+
+ruvia::task<service::common::Result<void>> ResourceAcl::requireAccess(
+    service::middleware::RequestContext& c,
+    std::string_view userId,
+    std::string_view resourceType,
+    std::string_view resourceId,
+    std::string_view requiredAction
+) {
+    if (!isSupportedAction(requiredAction)) {
+        co_return service::common::err(service::common::kPermissionDeniedErrorCode, "无效的授权动作", 403);
+    }
+    const auto actor = co_await loadActor(c, userId);
+    if (!actor) {
+        co_return service::common::err(actor.error());
+    }
+    if (!co_await hasAccess(db(c), *actor, resourceType, resourceId, requiredAction)) {
         co_return service::common::err(service::common::kPermissionDeniedErrorCode, "无权限访问该资源", 403);
     }
     co_return service::common::Result<void>{};
