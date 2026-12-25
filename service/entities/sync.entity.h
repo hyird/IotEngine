@@ -1,11 +1,10 @@
 #pragma once
 
-#include <cstdint>
 #include <string>
 
 #include <ruvia/db_entity.h>
 
-namespace service::sync::entities {
+namespace service::entities {
 
 RUVIA_DB_ENTITY(
     DataSyncRuleEntity,
@@ -34,4 +33,4 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(deleted_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true })
 );
 
-} // namespace service::sync::entities
+} // namespace service::entities

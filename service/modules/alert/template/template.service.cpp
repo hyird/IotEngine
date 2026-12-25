@@ -16,17 +16,17 @@
 #include "service/common/http/http.h"
 #include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
+#include "service/entities/alert.entity.h"
+#include "service/entities/device.entity.h"
+#include "service/entities/protocol.entity.h"
 #include "service/infra/database/commit.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/alert/alert.entity.h"
 #include "service/modules/alert/alert.error.h"
-#include "service/modules/alert/alert.tables.entity.h"
 #include "service/modules/alert/listing/listing.internal.h"
 #include "service/modules/alert/rule/rule.internal.h"
 #include "service/modules/alert/validation/validation.internal.h"
-#include "service/modules/device/device.tables.entity.h"
 #include "service/modules/device_access/device_access.service.h"
-#include "service/modules/protocol/protocol.tables.entity.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/utils/text.h"
 
@@ -35,30 +35,32 @@ namespace service::alert {
 namespace {
 
 using Type = ruvia::db_data_type;
-using Template = entities::AlertTemplateEntity;
-using Rule = entities::AlertRuleEntity;
-using Device = service::device::entities::DeviceEntity;
-using ProtocolConfig = service::protocol::entities::ProtocolConfigEntity;
+using Template = service::entities::AlertTemplateEntity;
+using Rule = service::entities::AlertRuleEntity;
+using Device = service::entities::DeviceEntity;
+using ProtocolConfig = service::entities::ProtocolConfigEntity;
 
-ruvia::task<void> ensureProtocolConfig(service::middleware::RequestContext& c, std::string_view id) {
+ruvia::task<service::common::Result<void>> ensureProtocolConfig(service::middleware::RequestContext& c, std::string_view id) {
     auto queryBuilder = db(c).repository<ProtocolConfig>().query_builder();
     queryBuilder.where(ruvia::db_expr::column(ProtocolConfig::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid))
         .and_where(ruvia::db_expr::column(ProtocolConfig::column_name<"deleted_at">()).is_null());
     if (!co_await queryBuilder.get_exists()) {
-        service::common::fail(kNotFoundErrorCode, "协议配置不存在", 404);
+        co_return service::common::err(kNotFoundErrorCode, "协议配置不存在", 404);
     }
+    co_return service::common::Result<void>{};
 }
 
-ruvia::task<void> requireTemplate(service::middleware::RequestContext& c, std::string_view id) {
+ruvia::task<service::common::Result<void>> requireTemplate(service::middleware::RequestContext& c, std::string_view id) {
     auto queryBuilder = db(c).repository<Template>().query_builder();
     queryBuilder.where(ruvia::db_expr::column(Template::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid))
         .and_where(ruvia::db_expr::column(Template::column_name<"deleted_at">()).is_null());
     if (!co_await queryBuilder.get_exists()) {
-        service::common::fail(kNotFoundErrorCode, "告警模板不存在", 404);
+        co_return service::common::err(kNotFoundErrorCode, "告警模板不存在", 404);
     }
+    co_return service::common::Result<void>{};
 }
 
-ruvia::task<void> ensureTemplateName(service::middleware::RequestContext& c, std::string_view name, std::string_view excluded = {}) {
+ruvia::task<service::common::Result<void>> ensureTemplateName(service::middleware::RequestContext& c, std::string_view name, std::string_view excluded = {}) {
     auto queryBuilder = db(c).repository<Template>().query_builder();
     queryBuilder.where(ruvia::db_expr::column(Template::column_name<"name">()) == name)
         .and_where(ruvia::db_expr::column(Template::column_name<"deleted_at">()).is_null());
@@ -66,13 +68,14 @@ ruvia::task<void> ensureTemplateName(service::middleware::RequestContext& c, std
         queryBuilder.and_where(ruvia::db_expr::column(Template::column_name<"id">()) != ruvia::db_expr::value(excluded).cast(Type::uuid));
     }
     if (co_await queryBuilder.get_exists()) {
-        service::common::fail(kConflictErrorCode, "告警模板名称已存在", 409);
+        co_return service::common::err(kConflictErrorCode, "告警模板名称已存在", 409);
     }
+    co_return service::common::Result<void>{};
 }
 
 } // namespace
 
-ruvia::task<std::string> AlertTemplateService::list(service::middleware::RequestContext& c, const AlertListQuery& parameters) {
+ruvia::task<service::common::Result<std::string>> AlertTemplateService::list(service::middleware::RequestContext& c, const AlertListQuery& parameters) {
     ruvia::db_query filtered;
     filtered.select({ ruvia::db_selection::star("template"), ProtocolConfig::column<"name">("config").as("config_name"), ProtocolConfig::column<"protocol">("config").as("protocol_type") })
         .from(Template::table_name(), "template")
@@ -97,8 +100,10 @@ ruvia::task<std::string> AlertTemplateService::list(service::middleware::Request
     co_return co_await listing::pageResult(c, parameters, filtered, listed, fields, Template::column_name<"created_at">());
 }
 
-ruvia::task<std::string> AlertTemplateService::detail(service::middleware::RequestContext& c, std::string_view id) {
-    service::common::requireUuid(kInvalidRequestErrorCode, id, "告警模板 ID 无效");
+ruvia::task<service::common::Result<std::string>> AlertTemplateService::detail(service::middleware::RequestContext& c, std::string_view id) {
+    if (auto valid = service::common::checkUuid(kInvalidRequestErrorCode, id, "告警模板 ID 无效"); !valid) {
+        co_return service::common::err(std::move(valid.error()));
+    }
     auto queryBuilder = db(c).repository<Template>().query_builder();
     constexpr std::array<std::string_view, 15> fields{
         Template::column_name<"id">(),
@@ -122,16 +127,20 @@ ruvia::task<std::string> AlertTemplateService::detail(service::middleware::Reque
         .and_where(Template::column<"deleted_at">().is_null());
     auto item = co_await queryBuilder.get_scalar<std::string>();
     if (!item) {
-        service::common::fail(kNotFoundErrorCode, "告警模板不存在", 404);
+        co_return service::common::err(kNotFoundErrorCode, "告警模板不存在", 404);
     }
     co_return std::move(*item);
 }
 
-ruvia::task<void> AlertTemplateService::create(service::middleware::RequestContext& c, const TemplateInput& input) {
+ruvia::task<service::common::Result<void>> AlertTemplateService::create(service::middleware::RequestContext& c, const TemplateInput& input) {
     const auto name = service::utils::trim(input.get<"name">().view());
-    co_await ensureTemplateName(c, name);
+    if (auto unique = co_await ensureTemplateName(c, name); !unique) {
+        co_return service::common::err(std::move(unique.error()));
+    }
     if (!input.get<"protocolConfigId">().view().empty()) {
-        co_await ensureProtocolConfig(c, input.get<"protocolConfigId">().view());
+        if (auto config = co_await ensureProtocolConfig(c, input.get<"protocolConfigId">().view()); !config) {
+            co_return service::common::err(std::move(config.error()));
+        }
     }
     const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     constexpr std::array<std::string_view, 13> queryColumns{
@@ -169,15 +178,24 @@ ruvia::task<void> AlertTemplateService::create(service::middleware::RequestConte
     queryBuilder.insert_from(queryColumns, queryValues.query());
     (void)co_await queryBuilder.execute();
     common::changed(c, message::live::topic::kAlertRule);
+    co_return service::common::Result<void>{};
 }
 
-ruvia::task<void> AlertTemplateService::update(service::middleware::RequestContext& c, std::string_view id, const TemplateInput& input) {
-    service::common::requireUuid(kInvalidRequestErrorCode, id, "告警模板 ID 无效");
-    co_await requireTemplate(c, id);
+ruvia::task<service::common::Result<void>> AlertTemplateService::update(service::middleware::RequestContext& c, std::string_view id, const TemplateInput& input) {
+    if (auto valid = service::common::checkUuid(kInvalidRequestErrorCode, id, "告警模板 ID 无效"); !valid) {
+        co_return service::common::err(std::move(valid.error()));
+    }
+    if (auto exists = co_await requireTemplate(c, id); !exists) {
+        co_return service::common::err(std::move(exists.error()));
+    }
     const auto name = service::utils::trim(input.get<"name">().view());
-    co_await ensureTemplateName(c, name, id);
+    if (auto unique = co_await ensureTemplateName(c, name, id); !unique) {
+        co_return service::common::err(std::move(unique.error()));
+    }
     if (!input.get<"protocolConfigId">().view().empty()) {
-        co_await ensureProtocolConfig(c, input.get<"protocolConfigId">().view());
+        if (auto config = co_await ensureProtocolConfig(c, input.get<"protocolConfigId">().view()); !config) {
+            co_return service::common::err(std::move(config.error()));
+        }
     }
     auto queryBuilder = db(c).repository<Template>().update_builder();
     queryBuilder.set(Template::column<"name">().set(name))
@@ -197,11 +215,16 @@ ruvia::task<void> AlertTemplateService::update(service::middleware::RequestConte
     if ((co_await queryBuilder.execute()).affected_rows()) {
         common::changed(c, message::live::topic::kAlertRule);
     }
+    co_return service::common::Result<void>{};
 }
 
-ruvia::task<void> AlertTemplateService::remove(service::middleware::RequestContext& c, std::string_view id) {
-    service::common::requireUuid(kInvalidRequestErrorCode, id, "告警模板 ID 无效");
-    co_await requireTemplate(c, id);
+ruvia::task<service::common::Result<void>> AlertTemplateService::remove(service::middleware::RequestContext& c, std::string_view id) {
+    if (auto valid = service::common::checkUuid(kInvalidRequestErrorCode, id, "告警模板 ID 无效"); !valid) {
+        co_return service::common::err(std::move(valid.error()));
+    }
+    if (auto exists = co_await requireTemplate(c, id); !exists) {
+        co_return service::common::err(std::move(exists.error()));
+    }
     auto removalBuilder = db(c).repository<Template>().update_builder();
     removalBuilder.set(Template::column<"deleted_at">().set_now())
         .set(Template::column<"updated_at">().set_now())
@@ -210,13 +233,18 @@ ruvia::task<void> AlertTemplateService::remove(service::middleware::RequestConte
     if ((co_await removalBuilder.execute()).affected_rows()) {
         common::changed(c, message::live::topic::kAlertRule);
     }
+    co_return service::common::Result<void>{};
 }
 
-ruvia::task<ApplyTemplateResult> AlertTemplateService::apply(service::middleware::RequestContext& c, const ApplyTemplateInput& input) {
+ruvia::task<service::common::Result<ApplyTemplateResult>> AlertTemplateService::apply(service::middleware::RequestContext& c, const ApplyTemplateInput& input) {
     const auto templateId = input.get<"templateId">().view();
     const auto deviceIds = uniqueAlertIds(input.get<"deviceIds">());
-    co_await requireTemplate(c, templateId);
-    co_await service::device::DeviceAccessService::requireAll(c, deviceIds, service::device::DeviceAccessLevel::operate);
+    if (auto exists = co_await requireTemplate(c, templateId); !exists) {
+        co_return service::common::err(std::move(exists.error()));
+    }
+    if (auto allowed = co_await service::device::DeviceAccessService::requireAll(c, deviceIds, service::device::DeviceAccessLevel::operate); !allowed) {
+        co_return service::common::err(std::move(allowed.error()));
+    }
     ruvia::db_query selected;
     selected.select(ruvia::db_selection::star()).from(Template::table_name()).and_where(ruvia::db_expr::column(Template::column_name<"id">()) == ruvia::db_expr::value(templateId).cast(Type::uuid)).and_where(ruvia::db_expr::column(Template::column_name<"deleted_at">()).is_null());
     const std::array<std::string_view, 1> requestedColumns{ Rule::column_name<"device_id">() };

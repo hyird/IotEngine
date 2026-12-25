@@ -1,16 +1,16 @@
 #include <ruvia/db_repository.h>
 
 #include "service/common/http/http.h"
-#include "service/modules/edge_node/edge_node.tables.entity.h"
+#include "service/entities/edge_node.entity.h"
+#include "service/entities/vpn.entity.h"
 #include "service/modules/vpn/query.internal.h"
 #include "service/modules/vpn/vpn.error.h"
-#include "service/modules/vpn/vpn.tables.entity.h"
 
 namespace service::vpn {
 
 namespace {
 ruvia::task<bool> canAccessNetwork(service::middleware::RequestContext& c, const service::auth::AclActor& actor, std::string_view networkId, std::string_view requiredAction) {
-    using Network = entities::VpnNetworkEntity;
+    using Network = service::entities::VpnNetworkEntity;
     if (actor.superadmin || co_await service::auth::ResourceAcl::hasAccess(c, actor, "vpn_network", networkId, requiredAction)) {
         co_return true;
     }
@@ -36,8 +36,8 @@ ruvia::model_array<ruvia::json_value> jsonObjectList(std::vector<std::string> ob
 }
 
 ruvia::db_predicate vpnReadScope(const service::auth::AclActor& actor, const ruvia::db_expr& networkIdExpr, const ruvia::db_expr& edgeNodeIdExpr) {
-    using Network = entities::VpnNetworkEntity;
-    using Edge = service::edge_node::entities::EdgeNodeEntity;
+    using Network = service::entities::VpnNetworkEntity;
+    using Edge = service::entities::EdgeNodeEntity;
 
     ruvia::db_query ownedNetworks;
     ownedNetworks.select(ruvia::db_expr::column(Network::column_name<"id">()).cast(ruvia::db_data_type::text))
@@ -77,32 +77,40 @@ ruvia::db_predicate vpnReadScope(const service::auth::AclActor& actor, const ruv
     return ((netGrant || netOwner) || edgeGrant) || edgeOwner;
 }
 
-ruvia::task<void> requireNetworkAccess(service::middleware::RequestContext& c, std::string_view networkId, std::string_view requiredAction) {
+ruvia::task<service::common::Result<void>> requireNetworkAccess(service::middleware::RequestContext& c, std::string_view networkId, std::string_view requiredAction) {
     const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
-    if (!co_await canAccessNetwork(c, actor, networkId, requiredAction)) {
-        service::common::fail(kPermissionDeniedErrorCode, "没有该 VPN 网络操作权限", 403);
+    if (!actor) {
+        co_return service::common::err(actor.error());
     }
+    if (!co_await canAccessNetwork(c, *actor, networkId, requiredAction)) {
+        co_return service::common::err(kPermissionDeniedErrorCode, "没有该 VPN 网络操作权限", 403);
+    }
+    co_return service::common::Result<void>{};
 }
 
-ruvia::task<void> requireDesktopSelectionAccess(service::middleware::RequestContext& c, std::string_view networkId, const std::vector<std::string>& edgeNodeIds) {
-    using Edge = service::edge_node::entities::EdgeNodeEntity;
+ruvia::task<service::common::Result<void>> requireDesktopSelectionAccess(service::middleware::RequestContext& c, std::string_view networkId, const std::vector<std::string>& edgeNodeIds) {
+    using Edge = service::entities::EdgeNodeEntity;
     const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
-    if (co_await canAccessNetwork(c, actor, networkId, "control")) {
-        co_return;
+    if (!actor) {
+        co_return service::common::err(actor.error());
     }
-    const auto edgeAccess = (Edge::column<"approved_by">("edge").to_expr() == ruvia::db_expr::value(actor.userId).cast(ruvia::db_data_type::uuid)) || ruvia::db_expr::binary(Edge::column<"id">("edge").to_expr().cast(ruvia::db_data_type::text), ruvia::db_binary_operator::in, ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(actor, "edge_node", "read"))).is_true();
+    if (co_await canAccessNetwork(c, *actor, networkId, "control")) {
+        co_return service::common::Result<void>{};
+    }
+    const auto edgeAccess = (Edge::column<"approved_by">("edge").to_expr() == ruvia::db_expr::value(actor->userId).cast(ruvia::db_data_type::uuid)) || ruvia::db_expr::binary(Edge::column<"id">("edge").to_expr().cast(ruvia::db_data_type::text), ruvia::db_binary_operator::in, ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(*actor, "edge_node", "read"))).is_true();
     auto edges = db(c).repository<Edge>().query_builder("edge");
     edges.where(edgeAccess);
     if (edgeNodeIds.empty()) {
         if (!co_await edges.get_exists()) {
-            service::common::fail(kPermissionDeniedErrorCode, "没有可用的桌面 VPN 权限", 403);
+            co_return service::common::err(kPermissionDeniedErrorCode, "没有可用的桌面 VPN 权限", 403);
         }
-        co_return;
+        co_return service::common::Result<void>{};
     }
     edges.and_where(Edge::column<"id">("edge").in(edgeNodeIds));
     if (co_await edges.get_count() != edgeNodeIds.size()) {
-        service::common::fail(kPermissionDeniedErrorCode, "包含无权访问的 Edge 节点", 403);
+        co_return service::common::err(kPermissionDeniedErrorCode, "包含无权访问的 Edge 节点", 403);
     }
+    co_return service::common::Result<void>{};
 }
 
 } // namespace service::vpn

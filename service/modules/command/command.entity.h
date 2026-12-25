@@ -5,8 +5,6 @@
 
 #include <ruvia/db_entity.h>
 
-#include "service/modules/command/command.tables.entity.h"
-
 namespace service::command::entities {
 
 RUVIA_DB_PROJECTION(CommandStatus, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(device_id, std::string), RUVIA_DB_COLUMN(device_code, std::string), RUVIA_DB_COLUMN(protocol, std::string), RUVIA_DB_COLUMN(status, std::string), RUVIA_DB_COLUMN(reason, std::string), RUVIA_DB_COLUMN(created_at_ms, std::int64_t), RUVIA_DB_COLUMN(completed_at_ms, std::int64_t, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(actual_values, std::string));

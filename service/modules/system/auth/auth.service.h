@@ -17,9 +17,7 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/app.h>
 #include <ruvia/binary_text_encoding.h>
-#include <ruvia/context.h>
 #include <ruvia/crypto.h>
 #include <ruvia/db_executor.h>
 #include <ruvia/db_installer.h>
@@ -29,8 +27,10 @@
 #include <ruvia/task.h>
 
 #include "service/common/http/http.h"
+#include "service/common/security/secret_key.h"
 #include "service/common/types/uuid.h"
 #include "service/middleware/auth.h"
+#include "service/middleware/request_context.h"
 #include "service/modules/system/auth/auth.error.h"
 #include "service/modules/system/auth/auth.types.h"
 #include "service/utils/text.h"
@@ -86,19 +86,6 @@ class AuthSessionCache final {
 
 class AuthTokenService final {
   public:
-    static std::string requiredSecret(const ruvia::env& env, std::string_view name) {
-        const auto access = env.get("JWT_SECRET");
-        const auto refresh = env.get("JWT_REFRESH_SECRET");
-        if (access && refresh && *access == *refresh) {
-            throw std::runtime_error("JWT_REFRESH_SECRET must differ from JWT_SECRET");
-        }
-        const auto value = env.get(name);
-        if (!value || value->size() < 32) {
-            throw std::runtime_error(std::string(name) + " must contain at least 32 characters");
-        }
-        return std::string(*value);
-    }
-
     static std::chrono::seconds duration(std::string_view value, std::chrono::seconds fallback, std::string_view name = "JWT_EXPIRES_IN") {
         if (value.empty()) {
             return fallback;
@@ -106,9 +93,20 @@ class AuthTokenService final {
         return service::utils::parsePositiveDuration(value, name);
     }
 
-    template <typename Context>
-    static std::string sign(Context& c, const JwtPayload& payload, std::string_view secretName, std::string_view type, std::string_view durationName, std::chrono::seconds fallback) {
-        const auto secret = requiredSecret(c.env(), secretName);
+    static void validateConfig(const service::common::AuthTokenConfig& config) {
+        if (config.accessSecret.size() < 32) {
+            throw std::runtime_error("JWT_SECRET must contain at least 32 characters");
+        }
+        if (config.refreshSecret.size() < 32) {
+            throw std::runtime_error("JWT_REFRESH_SECRET must contain at least 32 characters");
+        }
+        if (config.accessSecret == config.refreshSecret) {
+            throw std::runtime_error("JWT_REFRESH_SECRET must differ from JWT_SECRET");
+        }
+    }
+
+    static std::string sign(const service::common::AuthTokenConfig& config, const JwtPayload& payload, std::string_view secret, std::string_view type, std::chrono::seconds expiresIn) {
+        validateConfig(config);
         ruvia::jwt_sign_options options;
         options.key_ = ruvia::jwt_signing_key::hs256(secret);
         options.issuer_ = "iot-engine";
@@ -124,7 +122,7 @@ class AuthTokenService final {
             rotationId = ruvia::encode_lower_hex(bytes);
             options.id_ = rotationId;
         }
-        options.expires_in_ = duration(c.env().get(durationName).value_or(""), fallback, durationName);
+        options.expires_in_ = expiresIn;
         JwtClaims claims;
         claims.set<"user_id">(payload.userId)
             .set<"username">(payload.username)
@@ -134,10 +132,9 @@ class AuthTokenService final {
         return ruvia::sign_jwt_claims(claims, options).value();
     }
 
-    template <typename Context>
-    static JwtPayload verify(Context& c, std::string_view token, std::string_view secretName, std::string_view expectedType) {
+    static JwtPayload verify(const service::common::AuthTokenConfig& config, std::string_view token, std::string_view secret, std::string_view expectedType) {
         try {
-            const auto secret = requiredSecret(c.env(), secretName);
+            validateConfig(config);
             ruvia::jwt_verify_options options;
             options.token_ = token;
             options.key_ = ruvia::jwt_verifier::hs256(secret);
@@ -180,24 +177,44 @@ class AuthTokenService final {
         }
     }
 
+    static std::string signAccessToken(const service::common::AuthTokenConfig& config, const JwtPayload& payload) {
+        return sign(config, payload, config.accessSecret, "access", config.accessExpiresIn);
+    }
+
+    static std::string signRefreshToken(const service::common::AuthTokenConfig& config, const JwtPayload& payload) {
+        return sign(config, payload, config.refreshSecret, "refresh", config.refreshExpiresIn);
+    }
+
+    static JwtPayload verifyAccessToken(const service::common::AuthTokenConfig& config, std::string_view token) {
+        return verify(config, token, config.accessSecret, "access");
+    }
+
+    static JwtPayload verifyRefreshToken(const service::common::AuthTokenConfig& config, std::string_view token) {
+        return verify(config, token, config.refreshSecret, "refresh");
+    }
+
     template <typename Context>
+        requires(!std::same_as<std::remove_cvref_t<Context>, service::common::AuthTokenConfig>)
     static std::string signAccessToken(Context& c, const JwtPayload& payload) {
-        return sign(c, payload, "JWT_SECRET", "access", "JWT_EXPIRES_IN", std::chrono::hours(1));
+        return signAccessToken(c.template worker_state<service::common::AuthTokenConfig>(), payload);
     }
 
     template <typename Context>
+        requires(!std::same_as<std::remove_cvref_t<Context>, service::common::AuthTokenConfig>)
     static std::string signRefreshToken(Context& c, const JwtPayload& payload) {
-        return sign(c, payload, "JWT_REFRESH_SECRET", "refresh", "JWT_REFRESH_EXPIRES_IN", std::chrono::hours(24 * 30));
+        return signRefreshToken(c.template worker_state<service::common::AuthTokenConfig>(), payload);
     }
 
     template <typename Context>
+        requires(!std::same_as<std::remove_cvref_t<Context>, service::common::AuthTokenConfig>)
     static JwtPayload verifyAccessToken(Context& c, std::string_view token) {
-        return verify(c, token, "JWT_SECRET", "access");
+        return verifyAccessToken(c.template worker_state<service::common::AuthTokenConfig>(), token);
     }
 
     template <typename Context>
+        requires(!std::same_as<std::remove_cvref_t<Context>, service::common::AuthTokenConfig>)
     static JwtPayload verifyRefreshToken(Context& c, std::string_view token) {
-        return verify(c, token, "JWT_REFRESH_SECRET", "refresh");
+        return verifyRefreshToken(c.template worker_state<service::common::AuthTokenConfig>(), token);
     }
 };
 
@@ -239,16 +256,16 @@ class ResourceAcl final {
         return std::find(kSupportedActions.begin(), kSupportedActions.end(), value) != kSupportedActions.end();
     }
 
-    static std::string normalizeActionsJson(const ruvia::model_array<ruvia::model_string>& actions) {
+    static service::common::Result<std::string> normalizeActionsJson(const ruvia::model_array<ruvia::model_string>& actions) {
         if (actions.empty()) {
-            service::common::fail(service::common::kValidationErrorCode, "授权动作不能为空", 400);
+            return service::common::err(service::common::kValidationErrorCode, "授权动作不能为空", 400);
         }
         ruvia::model_array<ruvia::model_string> unique;
         unique.reserve(std::min(actions.size(), kSupportedActions.size()));
         for (const auto& entry : actions) {
             const auto view = entry.view();
             if (!isSupportedAction(view)) {
-                service::common::fail(service::common::kValidationErrorCode, "不支持的授权动作: " + std::string(view), 400);
+                return service::common::err(service::common::kValidationErrorCode, "不支持的授权动作: " + std::string(view), 400);
             }
             if (std::find(unique.begin(), unique.end(), view) == unique.end()) {
                 unique.emplace_back(view);
@@ -259,12 +276,12 @@ class ResourceAcl final {
 
     [[nodiscard]] static ruvia::db_predicate actionsMatchExpr(const ruvia::db_expr& actionsCol, std::string_view requiredAction);
 
-    static ruvia::task<AclActor> loadActor(ruvia::db_executor database, std::string_view userId);
-    static ruvia::task<AclActor> loadActor(ruvia::db_transaction& transaction, std::string_view userId);
+    static ruvia::task<service::common::Result<AclActor>> loadActor(ruvia::db_executor database, std::string_view userId);
+    static ruvia::task<service::common::Result<AclActor>> loadActor(ruvia::db_transaction& transaction, std::string_view userId);
 
     template <typename Source>
         requires(!std::is_same_v<std::remove_cvref_t<Source>, ruvia::db_executor> && !std::is_same_v<std::remove_cvref_t<Source>, ruvia::db_transaction>)
-    static ruvia::task<AclActor> loadActor(Source& source, std::string_view userId) {
+    static ruvia::task<service::common::Result<AclActor>> loadActor(Source& source, std::string_view userId) {
         return loadActor(db(source), userId);
     }
 
@@ -321,7 +338,7 @@ class ResourceAcl final {
         return hasAccess(db(source), actor, resourceType, resourceId, requiredAction);
     }
 
-    static ruvia::task<void> requireAccess(
+    static ruvia::task<service::common::Result<void>> requireAccess(
         ruvia::db_executor database,
         std::string_view userId,
         std::string_view resourceType,
@@ -331,7 +348,7 @@ class ResourceAcl final {
 
     template <typename Context>
         requires(!std::is_same_v<std::remove_cvref_t<Context>, ruvia::db_executor>)
-    static ruvia::task<void> requireAccess(
+    static ruvia::task<service::common::Result<void>> requireAccess(
         Context& c,
         std::string_view userId,
         std::string_view resourceType,
@@ -349,22 +366,20 @@ class ResourceAcl final {
         std::string_view resourceId
     );
 
-    static ruvia::task<ruvia::model_array<ResourceGrantItemDto>> listGrants(
-        ruvia::context& c,
+    static ruvia::task<service::common::Result<ruvia::model_array<ResourceGrantItemDto>>> listGrants(
+        ruvia::db_executor database,
         std::string_view actorUserId,
         std::string_view resourceType,
         std::string_view resourceId
     );
 
-    static ruvia::task<void> upsertGrant(
-        ruvia::context& c,
-        std::string_view actorUserId,
+    static ruvia::task<service::common::Result<void>> upsertGrant(
+        service::middleware::RequestContext& c,
         const UpsertResourceGrantBody& body
     );
 
-    static ruvia::task<void> revokeGrant(
-        ruvia::context& c,
-        std::string_view actorUserId,
+    static ruvia::task<service::common::Result<void>> revokeGrant(
+        service::middleware::RequestContext& c,
         const RevokeResourceGrantBody& body
     );
 };
@@ -380,26 +395,41 @@ class AuthService final {
         }
     }
 
-    static bool isCachedSessionRevoked(ruvia::context& c, const service::middleware::AuthenticatedUser& user);
+    [[nodiscard]] static bool isCachedSessionRevoked(const AuthSessionCache& cache, const service::middleware::AuthenticatedUser& user);
 
-    static ruvia::task<void> verifyActiveSession(ruvia::context& c, service::middleware::AccessTokenCheck& check);
-    static ruvia::task<void> verifyActiveSession(ruvia::upgraded_context& c, service::middleware::AccessTokenCheck& check);
+    static ruvia::task<service::common::Result<void>> verifyActiveSession(
+        ruvia::db_executor database,
+        std::shared_ptr<AuthSessionCache> cache,
+        service::middleware::AccessTokenCheck& check
+    );
 
-    static ruvia::task<void> requirePermission(
+    static ruvia::task<service::common::Result<void>> requirePermission(
         service::middleware::RequestContext& c,
         std::string_view userId,
         std::string_view permission
     );
 
-    static ruvia::task<LoginResultDto> login(ruvia::context& c, const LoginBody& body);
-    static ruvia::task<LoginResultDto> refresh(ruvia::context& c, const RefreshBody& body);
-    static ruvia::task<void> logout(ruvia::context& c);
+    static ruvia::task<service::common::Result<LoginResultDto>> login(
+        service::middleware::RequestContext& c,
+        const LoginBody& body,
+        std::string_view clientIp,
+        std::string_view userAgent
+    );
+    static ruvia::task<service::common::Result<LoginResultDto>> refresh(
+        service::middleware::RequestContext& c,
+        const RefreshBody& body,
+        std::string_view clientIp
+    );
+    static ruvia::task<service::common::Result<void>> logout(
+        service::middleware::RequestContext& c,
+        std::string_view authorization
+    );
 
-    static ruvia::task<AuthUserInfoDto> current(ruvia::context& c, std::string_view userId);
-    static ruvia::task<AuthUserInfoDto> current(service::middleware::RequestContext& c, std::string_view userId);
+    static ruvia::task<service::common::Result<AuthUserInfoDto>> current(ruvia::db_executor database, std::string_view userId);
 
     static ruvia::task<std::vector<std::string>> revokeUserSessions(ruvia::db_transaction& tx, service::common::UuidV7State& state, std::string_view userId);
-    static void invalidateLocal(ruvia::context& c, std::span<const std::string> sessionIds);
+    static void invalidateLocal(AuthSessionCache& cache, std::span<const std::string> sessionIds);
+    static void invalidateLocal(const service::middleware::RequestContext& c, std::span<const std::string> sessionIds);
 };
 
 } // namespace service::auth

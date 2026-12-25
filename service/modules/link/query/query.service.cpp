@@ -15,8 +15,9 @@
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/port.h"
-#include "service/modules/device/device.tables.entity.h"
-#include "service/modules/edge_node/edge_node.tables.entity.h"
+#include "service/entities/device.entity.h"
+#include "service/entities/edge_node.entity.h"
+#include "service/entities/link.entity.h"
 #include "service/modules/link/link.entity.h"
 #include "service/modules/link/link.error.h"
 #include "service/modules/link/link.internal.h"
@@ -37,51 +38,51 @@ std::string text(const std::optional<ruvia::model_string>& value) {
 ruvia::db_expr displayName() {
     static constexpr std::string_view kNodeAlias = "edge_link_node";
     ruvia::db_query node;
-    node.select(ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(service::edge_node::entities::EdgeNodeEntity::column<"name">(kNodeAlias).to_expr(), ruvia::db_expr::value("")), ruvia::db_expr::null_if(service::edge_node::entities::EdgeNodeEntity::column<"hostname">(kNodeAlias).to_expr(), ruvia::db_expr::value("")), service::edge_node::entities::EdgeNodeEntity::column<"imei">(kNodeAlias).to_expr() }))
-        .from(service::edge_node::entities::EdgeNodeEntity::table_name(), kNodeAlias)
-        .where(service::edge_node::entities::EdgeNodeEntity::column<"id">(kNodeAlias) == entities::LinkEntity::column<"edge_node_id">());
-    return ruvia::db_expr::case_when({ { entities::LinkEntity::column<"execution">() == "edge", ruvia::db_expr::call("concat", { ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(node), ruvia::db_expr::value("边缘节点") }), sql::text(" · "), entities::LinkEntity::column<"protocol">().to_expr() }) } }, entities::LinkEntity::column<"name">().to_expr());
+    node.select(ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(service::entities::EdgeNodeEntity::column<"name">(kNodeAlias).to_expr(), ruvia::db_expr::value("")), ruvia::db_expr::null_if(service::entities::EdgeNodeEntity::column<"hostname">(kNodeAlias).to_expr(), ruvia::db_expr::value("")), service::entities::EdgeNodeEntity::column<"imei">(kNodeAlias).to_expr() }))
+        .from(service::entities::EdgeNodeEntity::table_name(), kNodeAlias)
+        .where(service::entities::EdgeNodeEntity::column<"id">(kNodeAlias) == service::entities::LinkEntity::column<"edge_node_id">());
+    return ruvia::db_expr::case_when({ { service::entities::LinkEntity::column<"execution">() == "edge", ruvia::db_expr::call("concat", { ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(node), ruvia::db_expr::value("边缘节点") }), sql::text(" · "), service::entities::LinkEntity::column<"protocol">().to_expr() }) } }, service::entities::LinkEntity::column<"name">().to_expr());
 }
 
 auto linkSelect(ruvia::db_executor database) {
-    const auto endpoint = entities::LinkEntity::column<"endpoint">().to_expr();
-    auto queryBuilder = database.repository<entities::LinkEntity>().query_builder();
-    queryBuilder.select({ { "id", sql::text(entities::LinkEntity::column<"id">().to_expr()) }, { "name", displayName() }, entities::LinkEntity::column<"protocol">().select(), entities::LinkEntity::column<"status">().select(), { "created_by", sql::text(entities::LinkEntity::column<"created_by">().to_expr()) }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::LinkEntity::column<"created_at">().to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::LinkEntity::column<"updated_at">().to_expr() }) }, entities::LinkEntity::column<"execution">().select(), entities::LinkEntity::column<"edge_node_id">().coalesce_text(), entities::LinkEntity::column<"debug_enabled">().select(), { "endpoint", endpoint.cast(ruvia::db_data_type::text) } });
+    const auto endpoint = service::entities::LinkEntity::column<"endpoint">().to_expr();
+    auto queryBuilder = database.repository<service::entities::LinkEntity>().query_builder();
+    queryBuilder.select({ { "id", sql::text(service::entities::LinkEntity::column<"id">().to_expr()) }, { "name", displayName() }, service::entities::LinkEntity::column<"protocol">().select(), service::entities::LinkEntity::column<"status">().select(), { "created_by", sql::text(service::entities::LinkEntity::column<"created_by">().to_expr()) }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { service::entities::LinkEntity::column<"created_at">().to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { service::entities::LinkEntity::column<"updated_at">().to_expr() }) }, service::entities::LinkEntity::column<"execution">().select(), service::entities::LinkEntity::column<"edge_node_id">().coalesce_text(), service::entities::LinkEntity::column<"debug_enabled">().select(), { "endpoint", endpoint.cast(ruvia::db_data_type::text) } });
     return queryBuilder;
 }
 
 void applyFilters(auto& target, const LinkFilter& filter, const std::optional<service::auth::AclActor>& scope) {
-    target.where(entities::LinkEntity::column<"deleted_at">().is_null());
+    target.where(service::entities::LinkEntity::column<"deleted_at">().is_null());
     static constexpr std::string_view kDeviceAlias = "linked_device";
     ruvia::db_query devices;
-    devices.select(ruvia::db_expr::value(1)).from(service::device::entities::DeviceEntity::table_name(), kDeviceAlias).where(service::device::entities::DeviceEntity::column<"link_id">(kDeviceAlias) == entities::LinkEntity::column<"id">()).and_where(service::device::entities::DeviceEntity::column<"deleted_at">(kDeviceAlias).to_expr().is_null());
-    target.and_where((entities::LinkEntity::column<"execution">() == "collector") || ruvia::db_predicate::exists(devices));
+    devices.select(ruvia::db_expr::value(1)).from(service::entities::DeviceEntity::table_name(), kDeviceAlias).where(service::entities::DeviceEntity::column<"link_id">(kDeviceAlias) == service::entities::LinkEntity::column<"id">()).and_where(service::entities::DeviceEntity::column<"deleted_at">(kDeviceAlias).to_expr().is_null());
+    target.and_where((service::entities::LinkEntity::column<"execution">() == "collector") || ruvia::db_predicate::exists(devices));
 
     if (!filter.keyword.empty()) {
         target.and_where(ruvia::pg_expr::ilike(displayName(), "%" + filter.keyword + "%"));
     }
     if (!filter.mode.empty()) {
-        target.and_where(ruvia::pg_column<entities::LinkEntity, "endpoint">().json_text_equals("mode", filter.mode));
+        target.and_where(ruvia::pg_column<service::entities::LinkEntity, "endpoint">().json_text_equals("mode", filter.mode));
     }
     if (!filter.protocol.empty()) {
-        target.and_where(entities::LinkEntity::column<"protocol">() == filter.protocol);
+        target.and_where(service::entities::LinkEntity::column<"protocol">() == filter.protocol);
     }
     if (!filter.status.empty()) {
-        target.and_where(entities::LinkEntity::column<"status">() == filter.status);
+        target.and_where(service::entities::LinkEntity::column<"status">() == filter.status);
     }
     if (!scope || scope->superadmin) {
         return;
     }
     const auto& actor = *scope;
-    const auto ownerMatch = entities::LinkEntity::column<"created_by">() == actor.userId;
+    const auto ownerMatch = service::entities::LinkEntity::column<"created_by">() == actor.userId;
     const auto directGrant = ruvia::db_expr::binary(
-                                 entities::LinkEntity::column<"id">().to_expr().cast(ruvia::db_data_type::text),
+                                 service::entities::LinkEntity::column<"id">().to_expr().cast(ruvia::db_data_type::text),
                                  ruvia::db_binary_operator::in,
                                  ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(actor, "link", "read"))
     )
                                  .is_true();
     const auto edgeNodeGrant = ruvia::db_expr::binary(
-                                   entities::LinkEntity::column<"edge_node_id">().to_expr().cast(ruvia::db_data_type::text),
+                                   service::entities::LinkEntity::column<"edge_node_id">().to_expr().cast(ruvia::db_data_type::text),
                                    ruvia::db_binary_operator::in,
                                    ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(actor, "edge_node", "read"))
     )
@@ -89,22 +90,30 @@ void applyFilters(auto& target, const LinkFilter& filter, const std::optional<se
     target.and_where((ownerMatch || directGrant) || edgeNodeGrant);
 }
 
-ruvia::task<std::optional<service::auth::AclActor>> readScope(service::middleware::RequestContext& c) {
+ruvia::task<service::common::Result<std::optional<service::auth::AclActor>>> readScope(service::middleware::RequestContext& c) {
     if (c.userId.empty()) {
-        co_return std::nullopt;
+        co_return std::optional<service::auth::AclActor>{};
     }
-    co_return co_await service::auth::ResourceAcl::loadActor(c, c.userId);
+    auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
+    if (!actor) {
+        co_return service::common::err(std::move(actor.error()));
+    }
+    co_return std::optional<service::auth::AclActor>(std::move(*actor));
 }
 
-void fillMany(service::middleware::RequestContext& c, ruvia::model_boxed_array<LinkItemDto>& out, std::span<const entities::LinkDetails> rows) {
-    const auto& collector = common::requirePort<common::CollectorPort>(c, "Collector port is not registered");
+service::common::Result<void> fillMany(service::middleware::RequestContext& c, ruvia::model_boxed_array<LinkItemDto>& out, std::span<const entities::LinkDetails> rows) {
+    const auto collector = common::tryPort<common::CollectorPort>(c, "Collector port is not registered");
+    if (!collector) {
+        return service::common::err(collector.error());
+    }
     out.reserve(rows.size());
     for (const auto& row : rows) {
-        const auto runtime = collector.link(row.get<"id">());
+        const auto runtime = (*collector)->link(row.get<"id">());
         auto& item = out.emplace_back(ruvia::from_entity<LinkItemDto>(row));
         item.set<"runtime">(LinkRuntimeService::describe(runtime));
         item.set<"endpointConfig">(LinkTargetService::readEndpoint(row, runtime));
     }
+    return {};
 }
 
 } // namespace
@@ -114,13 +123,20 @@ LinkFilter::LinkFilter(const LinkListQuery& query)
       keyword(text(query.get<"keyword">())), mode(text(query.get<"mode">())),
       protocol(text(query.get<"protocol">())), status(text(query.get<"status">())) {}
 
-ruvia::task<LinkPageDataDto> LinkQueryService::list(service::middleware::RequestContext& c, const LinkFilter& filter) {
-    const auto [page, pageSize, offset] = service::common::normalizePage(filter.page, filter.pageSize);
+ruvia::task<service::common::Result<LinkPageDataDto>> LinkQueryService::list(service::middleware::RequestContext& c, const LinkFilter& filter) {
+    const auto paging = service::common::tryNormalizePage(filter.page, filter.pageSize);
+    if (!paging) {
+        co_return service::common::err(paging.error());
+    }
+    const auto [page, pageSize, offset] = *paging;
     const auto scope = co_await readScope(c);
-    using Link = entities::LinkEntity;
+    if (!scope) {
+        co_return service::common::err(scope.error());
+    }
+    using Link = service::entities::LinkEntity;
     auto visible = db(c).repository<Link>().query_builder();
     visible.select({ Link::column<"id">().select(), Link::column<"execution">().select() });
-    applyFilters(visible, filter, scope);
+    applyFilters(visible, filter, *scope);
 
     ruvia::db_query counted;
     counted.select(ruvia::db_expr::count().as("total")).from("visible");
@@ -149,7 +165,9 @@ ruvia::task<LinkPageDataDto> LinkQueryService::list(service::middleware::Request
     ruvia::model_boxed_array<LinkItemDto> links{};
     if (total > offset) {
         const auto rows = ruvia::decode_db_rows<entities::LinkDetails>(resultRows);
-        fillMany(c, links, rows);
+        if (auto filled = fillMany(c, links, rows); !filled) {
+            co_return service::common::err(std::move(filled.error()));
+        }
     }
     LinkPageDataDto result{};
     result.set<"list">(std::move(links))
@@ -160,18 +178,23 @@ ruvia::task<LinkPageDataDto> LinkQueryService::list(service::middleware::Request
     co_return result;
 }
 
-ruvia::task<ruvia::model_boxed_array<LinkItemDto>> LinkQueryService::listByIds(service::middleware::RequestContext& c, const service::message::live::ChangeSet::Ids& ids, const LinkFilter& filter) {
+ruvia::task<service::common::Result<ruvia::model_boxed_array<LinkItemDto>>> LinkQueryService::listByIds(service::middleware::RequestContext& c, const service::message::live::ChangeSet::Ids& ids, const LinkFilter& filter) {
     ruvia::model_boxed_array<LinkItemDto> links{};
     const auto values = service::common::changeUuids(ids);
     if (values.empty()) {
         co_return links;
     }
     const auto scope = co_await readScope(c);
+    if (!scope) {
+        co_return service::common::err(scope.error());
+    }
     auto query = linkSelect(db(c));
-    applyFilters(query, filter, scope);
-    query.and_where(entities::LinkEntity::column<"id">().in(values));
+    applyFilters(query, filter, *scope);
+    query.and_where(service::entities::LinkEntity::column<"id">().in(values));
     const auto rows = co_await query.get_many<entities::LinkDetails>();
-    fillMany(c, links, rows);
+    if (auto filled = fillMany(c, links, rows); !filled) {
+        co_return service::common::err(std::move(filled.error()));
+    }
     co_return links;
 }
 
@@ -183,22 +206,26 @@ ruvia::task<std::vector<std::string>> LinkQueryService::linksOfDevices(
     if (values.empty()) {
         co_return std::vector<std::string>{};
     }
-    auto queryBuilder = db(c).repository<service::device::entities::DeviceEntity>().query_builder();
-    queryBuilder.select({ { "link_id", ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"link_id">()).cast(ruvia::db_data_type::text) } }).distinct().where(service::device::entities::DeviceEntity::column<"id">().in(values));
+    auto queryBuilder = db(c).repository<service::entities::DeviceEntity>().query_builder();
+    queryBuilder.select({ { "link_id", ruvia::db_expr::column(service::entities::DeviceEntity::column_name<"link_id">()).cast(ruvia::db_data_type::text) } }).distinct().where(service::entities::DeviceEntity::column<"id">().in(values));
     co_return co_await queryBuilder.get_scalars<std::string>();
 }
 
-ruvia::task<LinkItemDto> LinkQueryService::detail(service::middleware::RequestContext& c, std::string_view id) {
+ruvia::task<service::common::Result<LinkItemDto>> LinkQueryService::detail(service::middleware::RequestContext& c, std::string_view id) {
     auto query = linkSelect(db(c));
-    query.where(entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null());
+    query.where(service::entities::LinkEntity::column<"id">() == id && service::entities::LinkEntity::column<"deleted_at">().is_null());
     const auto row = co_await query.get_first<entities::LinkDetails>();
     if (!row) {
-        service::common::fail(kNotFoundErrorCode, "链路不存在", 404);
+        co_return service::common::err(kNotFoundErrorCode, "链路不存在", 404);
     }
     ruvia::model_boxed_array<LinkItemDto> items{};
-    fillMany(c, items, std::span(&*row, 1));
+    if (auto filled = fillMany(c, items, std::span(&*row, 1)); !filled) {
+        co_return service::common::err(std::move(filled.error()));
+    }
     if (!c.userId.empty()) {
-        co_await requireLinkAccess(c, c.userId, id, row->get<"created_by">(), "read", row->get<"edge_node_id">());
+        if (auto access = co_await requireLinkAccess(c, c.userId, id, row->get<"created_by">(), "read", row->get<"edge_node_id">()); !access) {
+            co_return service::common::err(std::move(access.error()));
+        }
     }
     co_return std::move(items.front());
 }

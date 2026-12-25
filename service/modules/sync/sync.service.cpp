@@ -29,14 +29,16 @@
 #include "service/common/telemetry/telemetry.port.h"
 #include "service/common/types/timestamp.h"
 #include "service/common/types/uuid.h"
+#include "service/entities/command.entity.h"
+#include "service/entities/device.entity.h"
+#include "service/entities/protocol.entity.h"
+#include "service/entities/sync.entity.h"
+#include "service/entities/telemetry.entity.h"
 #include "service/infra/database/commit.h"
 #include "service/infra/worker/uuid_v7.h"
-#include "service/modules/command/command.tables.entity.h"
-#include "service/modules/device/device.tables.entity.h"
 #include "service/modules/device/device.types.h"
 #include "service/modules/device_access/device_access.service.h"
 #include "service/modules/device_access/device_scope_query.service.h"
-#include "service/modules/protocol/protocol.tables.entity.h"
 #include "service/modules/sync/sync.entity.h"
 #include "service/modules/sync/sync.error.h"
 #include "service/modules/system/auth/auth.service.h"
@@ -48,10 +50,10 @@ namespace service::sync {
 namespace {
 
 using Expr = ruvia::db_expr;
-using State = service::device::entities::TelemetryStateEntity;
+using State = service::entities::TelemetryStateEntity;
 using Type = ruvia::db_data_type;
-using Rule = entities::DataSyncRuleEntity;
-using Device = service::device::entities::DeviceEntity;
+using Rule = service::entities::DataSyncRuleEntity;
+using Device = service::entities::DeviceEntity;
 
 struct NormalizedRule {
     std::string name;
@@ -66,8 +68,12 @@ struct NormalizedRule {
     std::string status;
 };
 
-ruvia::task<message::telemetry::LiveBatch> readLive(service::middleware::RequestContext& c, std::span<const std::string_view> ids) {
-    return common::requirePort<common::TelemetryPort>(c, "Telemetry port is not registered").readLive(c.connection(), ids);
+ruvia::task<service::common::Result<message::telemetry::LiveBatch>> readLive(service::middleware::RequestContext& c, std::span<const std::string_view> ids) {
+    const auto& port = c.worker_state<common::TelemetryPort>();
+    if (!port) {
+        co_return service::common::err(service::common::kServiceUnavailableErrorCode, "Telemetry port is not registered", 503);
+    }
+    co_return co_await port.readLive(c.connection(), ids);
 }
 
 // 每个派生点的同设备输入点位。
@@ -77,21 +83,22 @@ ruvia::db_expr limitValue(const std::optional<double>& limit) {
     return limit ? ruvia::db_expr::value(*limit).cast(Type::double_) : ruvia::db_expr::null().cast(Type::double_);
 }
 
-void validateExpression(std::string_view text) {
+service::common::Result<void> validateExpression(std::string_view text) {
     try {
         const service::utils::Expression expression(text);
         if (expression.variables().size() != 1 || expression.variables().front() != "x") {
-            service::common::fail(kSyncExpressionInvalid, "公式必须且只能引用变量 x", 400);
+            return service::common::err(kSyncExpressionInvalid, "公式必须且只能引用变量 x", 400);
         }
     } catch (const std::invalid_argument& error) {
-        service::common::fail(kSyncExpressionInvalid, error.what(), 400);
+        return service::common::err(kSyncExpressionInvalid, error.what(), 400);
     }
+    return {};
 }
 
 template <typename Database>
-ruvia::task<std::map<std::string, DerivedInputs, std::less<>>> derivedPoints(Database&& database, const std::set<std::string, std::less<>>& deviceIds) {
-    using Model = service::protocol::entities::ProtocolConfigEntity;
-    using IoSource = service::device::entities::ExternalIoSourceEntity;
+ruvia::task<service::common::Result<std::map<std::string, DerivedInputs, std::less<>>>> derivedPoints(Database&& database, const std::set<std::string, std::less<>>& deviceIds) {
+    using Model = service::entities::ProtocolConfigEntity;
+    using IoSource = service::entities::ExternalIoSourceEntity;
     const auto derivedArray = [](const ruvia::db_expr& config) {
         const auto points = ruvia::pg_expr::json_get(config, "derivedPoints");
         return ruvia::db_expr::case_when({ { ruvia::db_expr::call("jsonb_typeof", { points }) == "array", points } }, ruvia::db_expr::value("[]").cast(Type::jsonb));
@@ -112,7 +119,7 @@ ruvia::task<std::map<std::string, DerivedInputs, std::less<>>> derivedPoints(Dat
         const std::string_view text = row.template get<"derived">();
         const auto parsed = ruvia::parse_json<service::common::DerivedElements>(text);
         if (!parsed) {
-            service::common::fail(kSyncPointInvalid, "设备派生点配置无效", 400);
+            co_return service::common::err(kSyncPointInvalid, "设备派生点配置无效", 400);
         }
         auto& inputs = result[std::move(row).template take<"id">()];
         const auto& points = parsed->get<"derivedPoints">();
@@ -136,7 +143,7 @@ ruvia::task<std::map<std::string, DerivedInputs, std::less<>>> derivedPoints(Dat
     co_return result;
 }
 
-ruvia::task<std::vector<std::string>> pointNames(service::middleware::RequestContext& c, const std::vector<std::pair<std::string, std::string>>& points) {
+ruvia::task<service::common::Result<std::vector<std::string>>> pointNames(service::middleware::RequestContext& c, const std::vector<std::pair<std::string, std::string>>& points) {
     std::vector<std::string> names;
     names.reserve(points.size());
     if (points.empty()) {
@@ -147,7 +154,11 @@ ruvia::task<std::vector<std::string>> pointNames(service::middleware::RequestCon
     for (const auto& point : points) {
         ids.push_back(point.first);
     }
-    const auto snapshots = co_await readLive(c, ids);
+    const auto snapshotsResult = co_await readLive(c, ids);
+    if (!snapshotsResult) {
+        co_return service::common::err(snapshotsResult.error());
+    }
+    const auto& snapshots = *snapshotsResult;
     for (std::size_t index = 0; index < points.size(); ++index) {
         const auto& id = points[index].second;
         const auto* point = snapshots[index] ? snapshots[index]->find(id) : nullptr;
@@ -156,16 +167,17 @@ ruvia::task<std::vector<std::string>> pointNames(service::middleware::RequestCon
     co_return names;
 }
 
-ruvia::task<void> requireAccess(service::middleware::RequestContext& c, std::string_view sourceDeviceId, std::string_view targetDeviceId, bool requireCommand) {
-    co_await service::device::DeviceAccessService::require(c, sourceDeviceId, service::device::DeviceAccessLevel::view);
-    if (requireCommand) {
-        co_await service::device::DeviceAccessService::requireCommand(c, targetDeviceId, "目标设备未开启远程控制或当前账号无下发权限");
-    } else {
-        co_await service::device::DeviceAccessService::require(c, targetDeviceId, service::device::DeviceAccessLevel::operate);
+ruvia::task<service::common::Result<void>> requireAccess(service::middleware::RequestContext& c, std::string_view sourceDeviceId, std::string_view targetDeviceId, bool requireCommand) {
+    if (auto allowed = co_await service::device::DeviceAccessService::require(c, sourceDeviceId, service::device::DeviceAccessLevel::view); !allowed) {
+        co_return service::common::err(std::move(allowed.error()));
     }
+    if (requireCommand) {
+        co_return co_await service::device::DeviceAccessService::requireCommand(c, targetDeviceId, "目标设备未开启远程控制或当前账号无下发权限");
+    }
+    co_return co_await service::device::DeviceAccessService::require(c, targetDeviceId, service::device::DeviceAccessLevel::operate);
 }
 
-ruvia::task<NormalizedRule> validated(service::middleware::RequestContext& c, const SyncRuleInput& input) {
+ruvia::task<service::common::Result<NormalizedRule>> validated(service::middleware::RequestContext& c, const SyncRuleInput& input) {
     NormalizedRule rule{
         .name = service::utils::trim(input.get<"name">().view()),
         .sourceDeviceId = ruvia::uuid{ input.get<"sourceDeviceId">().view() }.to_string(),
@@ -182,42 +194,56 @@ ruvia::task<NormalizedRule> validated(service::middleware::RequestContext& c, co
         rule.expression = "x";
     }
     if (!std::isfinite(rule.deadband) || rule.deadband < 0) {
-        service::common::fail(kSyncValidationError, "死区必须是不小于 0 的有限数值", 400);
+        co_return service::common::err(kSyncValidationError, "死区必须是不小于 0 的有限数值", 400);
     }
     if ((rule.lowerLimit && !std::isfinite(*rule.lowerLimit)) || (rule.upperLimit && !std::isfinite(*rule.upperLimit))) {
-        service::common::fail(kSyncValidationError, "写入上下限必须是有限数值", 400);
+        co_return service::common::err(kSyncValidationError, "写入上下限必须是有限数值", 400);
     }
     if (rule.lowerLimit && rule.upperLimit && *rule.lowerLimit > *rule.upperLimit) {
-        service::common::fail(kSyncValidationError, "写入下限不能大于上限", 400);
+        co_return service::common::err(kSyncValidationError, "写入下限不能大于上限", 400);
     }
     if (rule.sourceDeviceId == rule.targetDeviceId && rule.sourcePointId == rule.targetPointId) {
-        service::common::fail(kSyncPointInvalid, "源点位与目标点位不能相同", 400);
+        co_return service::common::err(kSyncPointInvalid, "源点位与目标点位不能相同", 400);
     }
-    validateExpression(rule.expression);
-    co_await requireAccess(c, rule.sourceDeviceId, rule.targetDeviceId, rule.status == "enabled");
+    if (auto expressionResult = validateExpression(rule.expression); !expressionResult) {
+        co_return service::common::err(std::move(expressionResult.error()));
+    }
+    if (auto allowed = co_await requireAccess(c, rule.sourceDeviceId, rule.targetDeviceId, rule.status == "enabled"); !allowed) {
+        co_return service::common::err(std::move(allowed.error()));
+    }
     const std::string_view ids[]{ rule.sourceDeviceId, rule.targetDeviceId };
-    const auto snapshots = co_await readLive(c, ids);
+    const auto snapshotsResult = co_await readLive(c, ids);
+    if (!snapshotsResult) {
+        co_return service::common::err(snapshotsResult.error());
+    }
+    const auto& snapshots = *snapshotsResult;
     if (!snapshots[0] || !snapshots[0]->find(rule.sourcePointId)) {
-        service::common::fail(kSyncPointInvalid, "源点位不在源设备点位目录中", 400);
+        co_return service::common::err(kSyncPointInvalid, "源点位不在源设备点位目录中", 400);
     }
     const auto* target = snapshots[1] ? snapshots[1]->find(rule.targetPointId) : nullptr;
     if (!target || !target->writable || target->derived) {
-        service::common::fail(kSyncPointInvalid, "目标点位必须是目标设备的可写原生点位", 400);
+        co_return service::common::err(kSyncPointInvalid, "目标点位必须是目标设备的可写原生点位", 400);
     }
     co_return rule;
 }
 
-ruvia::task<Rule> requireRule(middleware::RequestContext& c, std::string_view id, std::string_view action) {
+ruvia::task<service::common::Result<Rule>> requireRule(middleware::RequestContext& c, std::string_view id, std::string_view action) {
     auto builder = db(c).repository<Rule>().query_builder();
     builder.select({ Rule::column<"id">().select(), Rule::column<"source_device_id">().select(), Rule::column<"target_device_id">().select(), Rule::column<"source_point_id">().select(), Rule::column<"target_point_id">().select(), Rule::column<"expression">().select(), Rule::column<"deadband">().select(), Rule::column<"lower_limit">().select(), Rule::column<"upper_limit">().select(), Rule::column<"status">().select(), { "updated_at", Rule::column<"updated_at">().to_expr().cast(Type::text) } })
         .where(common::database::activeId<Rule>(id));
     auto rule = co_await builder.get_first();
     if (!rule) {
-        common::fail(kSyncRuleMissing, "同步规则不存在", 404);
+        co_return service::common::err(kSyncRuleMissing, "同步规则不存在", 404);
     }
-    const auto aclActor = co_await auth::ResourceAcl::loadActor(c, c.userId);
+    const auto aclActorResult = co_await auth::ResourceAcl::loadActor(c, c.userId);
+    if (!aclActorResult) {
+        co_return service::common::err(aclActorResult.error());
+    }
+    const auto& aclActor = *aclActorResult;
     if (!aclActor.superadmin && !co_await auth::ResourceAcl::hasAccess(c, aclActor, "sync_task", id, action)) {
-        co_await requireAccess(c, rule->get<"source_device_id">(), rule->get<"target_device_id">(), false);
+        if (auto allowed = co_await requireAccess(c, rule->get<"source_device_id">(), rule->get<"target_device_id">(), false); !allowed) {
+            co_return service::common::err(std::move(allowed.error()));
+        }
     }
     co_return std::move(*rule);
 }
@@ -259,7 +285,7 @@ void notify(middleware::RequestContext& c, std::string_view id, std::string_view
     common::changed(c, message::live::topic::kSync, id);
 }
 
-ruvia::task<void> ensureConsistent(ruvia::db_transaction& transaction, const NormalizedRule& rule, std::optional<std::string_view> excluded) {
+ruvia::task<service::common::Result<void>> ensureConsistent(ruvia::db_transaction& transaction, const NormalizedRule& rule, std::optional<std::string_view> excluded) {
     co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kDataSyncRuleWrite);
     auto names = transaction.repository<Rule>().query_builder();
     names.where(Rule::column<"name">().to_expr() == ruvia::db_expr::value(rule.name))
@@ -268,10 +294,10 @@ ruvia::task<void> ensureConsistent(ruvia::db_transaction& transaction, const Nor
         names.and_where(Rule::column<"id">().to_expr() != ruvia::db_expr::value(*excluded).cast(Type::uuid));
     }
     if (co_await names.get_exists()) {
-        service::common::fail(kSyncRuleNameTaken, "同步规则名称已存在", 409);
+        co_return service::common::err(kSyncRuleNameTaken, "同步规则名称已存在", 409);
     }
     if (rule.status != "enabled") {
-        co_return;
+        co_return service::common::Result<void>{};
     }
     auto enabled = transaction.repository<Rule>().query_builder();
     enabled.select({ { "source_device_id", Rule::column<"source_device_id">().to_expr().cast(Type::text) }, Rule::column<"source_point_id">().select(), { "target_device_id", Rule::column<"target_device_id">().to_expr().cast(Type::text) }, Rule::column<"target_point_id">().select() })
@@ -286,7 +312,11 @@ ruvia::task<void> ensureConsistent(ruvia::db_transaction& transaction, const Nor
         sourceDevices.insert(row.get<"source_device_id">());
         graph.ruleTargets[{ std::move(row).take<"source_device_id">(), std::move(row).take<"source_point_id">() }].push_back({ std::move(row).take<"target_device_id">(), std::move(row).take<"target_point_id">() });
     }
-    for (const auto& [deviceId, derived] : co_await derivedPoints(transaction, sourceDevices)) {
+    const auto derivedResult = co_await derivedPoints(transaction, sourceDevices);
+    if (!derivedResult) {
+        co_return service::common::err(derivedResult.error());
+    }
+    for (const auto& [deviceId, derived] : *derivedResult) {
         for (const auto& [derivedId, inputs] : derived) {
             for (const auto& input : inputs) {
                 graph.derivedDependents[{ deviceId, input }].push_back({ deviceId, derivedId });
@@ -294,8 +324,9 @@ ruvia::task<void> ensureConsistent(ruvia::db_transaction& transaction, const Nor
         }
     }
     if (graph.reaches({ rule.targetDeviceId, rule.targetPointId }, { rule.sourceDeviceId, rule.sourcePointId })) {
-        service::common::fail(kSyncRuleCycle, "规则之间形成同步回路：目标点位的变化最终会回写源点位", 409);
+        co_return service::common::err(kSyncRuleCycle, "规则之间形成同步回路：目标点位的变化最终会回写源点位", 409);
     }
+    co_return service::common::Result<void>{};
 }
 
 void visibleRules(auto& builder, const service::device::DeviceActor& actor, const service::auth::AclActor& aclActor, const SyncListQuery& parameters) {
@@ -326,7 +357,7 @@ void visibleRules(auto& builder, const service::device::DeviceActor& actor, cons
 }
 
 auto rulePageQuery(service::middleware::RequestContext& c, const service::device::DeviceActor& actor, const service::auth::AclActor& aclActor, const SyncListQuery& parameters, std::int64_t page, std::int64_t pageSize) {
-    using Operation = service::command::entities::CommandOperationEntity;
+    using Operation = service::entities::CommandOperationEntity;
     auto builder = db(c).repository<Rule>().query_builder("r");
     const auto timestamp = [](const ruvia::db_expr& value) {
         return ruvia::db_expr::call("iot_utc_timestamp", { value });
@@ -350,14 +381,22 @@ ruvia::task<std::int64_t> visibleCount(service::middleware::RequestContext& c, c
 
 } // namespace
 
-ruvia::task<SyncRulePageDto> SyncRuleService::list(service::middleware::RequestContext& c, const SyncListQuery& parameters) {
+ruvia::task<service::common::Result<SyncRulePageDto>> SyncRuleService::list(service::middleware::RequestContext& c, const SyncListQuery& parameters) {
     const auto page = parameters.get<"page">();
     const auto pageSize = parameters.get<"pageSize">();
     if (page > INT64_MAX / pageSize) {
-        service::common::fail(kSyncValidationError, "分页超出范围", 400);
+        co_return service::common::err(kSyncValidationError, "分页超出范围", 400);
     }
-    const auto actor = co_await service::device::DeviceAccessService::actor(c);
-    const auto aclActor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
+    const auto actorResult = co_await service::device::DeviceAccessService::actor(c);
+    if (!actorResult) {
+        co_return service::common::err(actorResult.error());
+    }
+    const auto& actor = *actorResult;
+    const auto aclActorResult = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
+    if (!aclActorResult) {
+        co_return service::common::err(aclActorResult.error());
+    }
+    const auto& aclActor = *aclActorResult;
     auto builder = rulePageQuery(c, actor, aclActor, parameters, page, pageSize);
     const auto rows = co_await builder.get_many<entities::RulePageRow>();
 
@@ -367,7 +406,11 @@ ruvia::task<SyncRulePageDto> SyncRuleService::list(service::middleware::RequestC
         points.emplace_back(row.get<"source_device_id">(), row.get<"source_point_id">());
         points.emplace_back(row.get<"target_device_id">(), row.get<"target_point_id">());
     }
-    const auto names = co_await pointNames(c, points);
+    const auto namesResult = co_await pointNames(c, points);
+    if (!namesResult) {
+        co_return service::common::err(namesResult.error());
+    }
+    const auto& names = *namesResult;
 
     ruvia::model_boxed_array<SyncRuleDto> list;
     std::int64_t total = rows.empty() ? 0 : rows.front().get<"total">();
@@ -429,10 +472,16 @@ ruvia::task<SyncRulePageDto> SyncRuleService::list(service::middleware::RequestC
     co_return result;
 }
 
-ruvia::task<ruvia::model_boxed_array<SyncPointDto>> SyncRuleService::points(service::middleware::RequestContext& c, std::string_view deviceId) {
-    co_await service::device::DeviceAccessService::require(c, deviceId, service::device::DeviceAccessLevel::view);
+ruvia::task<service::common::Result<ruvia::model_boxed_array<SyncPointDto>>> SyncRuleService::points(service::middleware::RequestContext& c, std::string_view deviceId) {
+    if (auto allowed = co_await service::device::DeviceAccessService::require(c, deviceId, service::device::DeviceAccessLevel::view); !allowed) {
+        co_return service::common::err(std::move(allowed.error()));
+    }
     const std::string_view ids[]{ deviceId };
-    const auto snapshots = co_await readLive(c, ids);
+    const auto snapshotsResult = co_await readLive(c, ids);
+    if (!snapshotsResult) {
+        co_return service::common::err(snapshotsResult.error());
+    }
+    const auto& snapshots = *snapshotsResult;
     ruvia::model_boxed_array<SyncPointDto> result;
     const auto& device = snapshots.front();
     if (!device) {
@@ -451,11 +500,17 @@ ruvia::task<ruvia::model_boxed_array<SyncPointDto>> SyncRuleService::points(serv
     co_return result;
 }
 
-ruvia::task<void> SyncRuleService::create(service::middleware::RequestContext& c, const SyncRuleInput& input) {
-    const auto rule = co_await validated(c, input);
+ruvia::task<service::common::Result<void>> SyncRuleService::create(service::middleware::RequestContext& c, const SyncRuleInput& input) {
+    auto ruleResult = co_await validated(c, input);
+    if (!ruleResult) {
+        co_return service::common::err(std::move(ruleResult.error()));
+    }
+    const auto& rule = *ruleResult;
     const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
-    co_await infra::database::commitAndNotify(infra::database::onRow<Device>(c, rule.sourceDeviceId), [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        co_await ensureConsistent(transaction, rule, std::nullopt);
+    co_return co_await infra::database::commitAndNotify(infra::database::onRow<Device>(c, rule.sourceDeviceId), [&](ruvia::db_transaction& transaction) -> ruvia::task<service::common::Result<void>> {
+        if (auto consistent = co_await ensureConsistent(transaction, rule, std::nullopt); !consistent) {
+            co_return consistent;
+        }
         const std::array<std::string_view, 12> columns{ Rule::column_name<"id">(), Rule::column_name<"name">(), Rule::column_name<"source_device_id">(), Rule::column_name<"source_point_id">(), Rule::column_name<"target_device_id">(), Rule::column_name<"target_point_id">(), Rule::column_name<"expression">(), Rule::column_name<"deadband">(), Rule::column_name<"lower_limit">(), Rule::column_name<"upper_limit">(), Rule::column_name<"status">(), Rule::column_name<"created_by">() };
         ruvia::db_values_builder values(columns);
         values.row({ ruvia::db_expr::value(id).cast(Type::uuid), ruvia::db_expr::value(rule.name), ruvia::db_expr::value(rule.sourceDeviceId).cast(Type::uuid), ruvia::db_expr::value(rule.sourcePointId), ruvia::db_expr::value(rule.targetDeviceId).cast(Type::uuid), ruvia::db_expr::value(rule.targetPointId), ruvia::db_expr::value(rule.expression), ruvia::db_expr::value(rule.deadband).cast(Type::double_), limitValue(rule.lowerLimit), limitValue(rule.upperLimit), ruvia::db_expr::value(rule.status).cast({ .custom_name_ = "status_enum" }), ruvia::db_expr::value(c.userId).cast(Type::uuid) });
@@ -469,19 +524,30 @@ ruvia::task<void> SyncRuleService::create(service::middleware::RequestContext& c
             "sync_task",
             id
         );
+        co_return service::common::Result<void>{};
     },
-                                              [&] {
-                                                  common::changed(c, message::live::topic::kAuth);
-                                                  notify(c, id, {}, rule.status == "enabled" ? std::string_view(rule.sourceDeviceId) : std::string_view{});
-                                              });
+                                                        [&] {
+                                                            common::changed(c, message::live::topic::kAuth);
+                                                            notify(c, id, {}, rule.status == "enabled" ? std::string_view(rule.sourceDeviceId) : std::string_view{});
+                                                        });
 }
 
-ruvia::task<void> SyncRuleService::update(service::middleware::RequestContext& c, std::string_view id, const SyncRuleInput& input) {
-    const auto existing = co_await requireRule(c, id, "write");
-    const auto rule = co_await validated(c, input);
+ruvia::task<service::common::Result<void>> SyncRuleService::update(service::middleware::RequestContext& c, std::string_view id, const SyncRuleInput& input) {
+    auto existingResult = co_await requireRule(c, id, "write");
+    if (!existingResult) {
+        co_return service::common::err(std::move(existingResult.error()));
+    }
+    const auto& existing = *existingResult;
+    auto ruleResult = co_await validated(c, input);
+    if (!ruleResult) {
+        co_return service::common::err(std::move(ruleResult.error()));
+    }
+    const auto& rule = *ruleResult;
     const bool changed = definitionChanged(existing, rule);
-    co_await infra::database::commitAndNotify(infra::database::onRow<Rule>(c, id), [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        co_await ensureConsistent(transaction, rule, id);
+    co_return co_await infra::database::commitAndNotify(infra::database::onRow<Rule>(c, id), [&](ruvia::db_transaction& transaction) -> ruvia::task<service::common::Result<void>> {
+        if (auto consistent = co_await ensureConsistent(transaction, rule, id); !consistent) {
+            co_return consistent;
+        }
         auto updateBuilder = transaction.repository<Rule>().update_builder();
         updateBuilder.set(Rule::column<"name">().set(rule.name)).where(authorizedVersion(existing));
         // 名称仅供展示，不能擦除死区基线或使正在提交的版本失效。
@@ -506,32 +572,38 @@ ruvia::task<void> SyncRuleService::update(service::middleware::RequestContext& c
                 .set(Rule::column<"updated_at">().set(ruvia::pg_expr::clock_timestamp()));
         }
         if ((co_await updateBuilder.execute()).affected_rows() == 0) {
-            common::fail(kSyncRuleMissing, "同步规则不存在或已变更", 404);
+            co_return service::common::err(kSyncRuleMissing, "同步规则不存在或已变更", 404);
         }
         if (changed) {
             co_await forgetSource(transaction, existing);
         }
+        co_return service::common::Result<void>{};
     },
-                                              [&] {
-                                                  notify(c, id, changed && existing.get<"status">() == "enabled" ? std::string_view(existing.get<"source_device_id">()) : std::string_view{}, changed && rule.status == "enabled" ? std::string_view(rule.sourceDeviceId) : std::string_view{});
-                                              });
+                                                        [&] {
+                                                            notify(c, id, changed && existing.get<"status">() == "enabled" ? std::string_view(existing.get<"source_device_id">()) : std::string_view{}, changed && rule.status == "enabled" ? std::string_view(rule.sourceDeviceId) : std::string_view{});
+                                                        });
 }
 
-ruvia::task<void> SyncRuleService::remove(service::middleware::RequestContext& c, std::string_view id) {
-    const auto existing = co_await requireRule(c, id, "manage");
-    co_await infra::database::commitAndNotify(infra::database::onRow<Rule>(c, id), [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+ruvia::task<service::common::Result<void>> SyncRuleService::remove(service::middleware::RequestContext& c, std::string_view id) {
+    auto existingResult = co_await requireRule(c, id, "manage");
+    if (!existingResult) {
+        co_return service::common::err(std::move(existingResult.error()));
+    }
+    const auto& existing = *existingResult;
+    co_return co_await infra::database::commitAndNotify(infra::database::onRow<Rule>(c, id), [&](ruvia::db_transaction& transaction) -> ruvia::task<service::common::Result<void>> {
         auto removal = transaction.repository<Rule>().update_builder();
         removal.set(Rule::column<"deleted_at">().set_now())
             .set(Rule::column<"updated_at">().set_now())
             .where(authorizedVersion(existing));
         if ((co_await removal.execute()).affected_rows() == 0) {
-            common::fail(kSyncRuleMissing, "同步规则不存在或已变更", 404);
+            co_return service::common::err(kSyncRuleMissing, "同步规则不存在或已变更", 404);
         }
         co_await forgetSource(transaction, existing);
+        co_return service::common::Result<void>{};
     },
-                                              [&] {
-                                                  notify(c, id, existing.get<"status">() == "enabled" ? std::string_view(existing.get<"source_device_id">()) : std::string_view{}, {});
-                                              });
+                                                        [&] {
+                                                            notify(c, id, existing.get<"status">() == "enabled" ? std::string_view(existing.get<"source_device_id">()) : std::string_view{}, {});
+                                                        });
 }
 
 } // namespace service::sync

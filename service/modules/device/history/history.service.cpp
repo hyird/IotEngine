@@ -16,6 +16,7 @@
 
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
+#include "service/entities/telemetry.entity.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device_access/device_access.service.h"
 #include "service/modules/device_access/device_scope_query.service.h"
@@ -51,8 +52,8 @@ namespace {
 
 using Type = ruvia::db_data_type;
 using Expr = ruvia::db_expr;
-using Frame = entities::TelemetryFrameEntity;
-using Layout = entities::TelemetryLayoutEntity;
+using Frame = service::entities::TelemetryFrameEntity;
+using Layout = service::entities::TelemetryLayoutEntity;
 using message::telemetry::FrameLayout;
 
 // 导出整个范围时分段读取，单段的解析不长时间占用 Worker。
@@ -85,7 +86,7 @@ ruvia::db_query cursorQuery(const HistoryRange& range, const HistoryCursor& curs
 
 // 原文只对整包设备均可见的管理端用户开放；归属不明、设备已删除或被撤权均不返回。
 Expr rawPackets(const DeviceActor& reader) {
-    using Packet = entities::TelemetryPacketEntity;
+    using Packet = service::entities::TelemetryPacketEntity;
     const auto devices = Packet::column<"device_ids">("packet").to_expr();
     const auto deviceId = Expr::table_column("member", "id").cast(Type::uuid);
     const std::array<ruvia::pg_source_column, 1> columns{ { { .name_ = "id" } } };
@@ -155,16 +156,19 @@ void append(ruvia::model_boxed_array<HistoryRecordDto>& list, const HistoryRecor
     }
 }
 
-ruvia::task<HistoryPageDto> readPage(ruvia::db_executor database, HistoryRange range, const DeviceHistoryQuery& body, const DeviceActor& reader) {
-    const auto page = service::common::normalizePage(*body.get<"page">(), *body.get<"pageSize">());
-    HistoryWindow window{ .limit = page.pageSize, .offset = page.offset, .after = {} };
+ruvia::task<service::common::Result<HistoryPageDto>> readPage(ruvia::db_executor database, HistoryRange range, const DeviceHistoryQuery& body, const DeviceActor& reader) {
+    const auto page = service::common::tryNormalizePage(*body.get<"page">(), *body.get<"pageSize">());
+    if (!page) {
+        co_return service::common::err(page.error());
+    }
+    HistoryWindow window{ .limit = page->pageSize, .offset = page->offset, .after = {} };
     if (const auto& cursorTime = body.get<"cursorReportTime">()) {
         window.offset = 0;
         window.after = HistoryCursor{ cursorTime->view(), body.get<"cursorId">()->view() };
         // 过期或不属于本设备、范围的游标不能当作空页。
         const auto anchor = co_await database.query(cursorQuery(range, *window.after));
         if (anchor.front()[0].as<std::int64_t>().value() == 0) {
-            service::common::fail(18002, "历史游标已失效，请按页码重新查询", 400);
+            co_return service::common::err(18002, "历史游标已失效，请按页码重新查询", 400);
         }
     }
     const auto total = co_await DeviceHistoryService::count(database, range);
@@ -173,15 +177,15 @@ ruvia::task<HistoryPageDto> readPage(ruvia::db_executor database, HistoryRange r
     for (const auto& record : co_await DeviceHistoryService::records(database, range, window, &reader)) {
         append(list, record);
     }
-    result.set<"total">(total).set<"page">(page.page).set<"pageSize">(page.pageSize).set<"totalPages">((total + page.pageSize - 1) / page.pageSize);
+    result.set<"total">(total).set<"page">(page->page).set<"pageSize">(page->pageSize).set<"totalPages">((total + page->pageSize - 1) / page->pageSize);
     co_return result;
 }
 
 // 不分页时整个范围即唯一一页，按时间升序返回。先限量计数，超限时不读取点值。
-ruvia::task<HistoryPageDto> readRange(ruvia::db_executor database, HistoryRange range, const DeviceActor& reader) {
+ruvia::task<service::common::Result<HistoryPageDto>> readRange(ruvia::db_executor database, HistoryRange range, const DeviceActor& reader) {
     const auto total = co_await DeviceHistoryService::count(database, range, kHistoryRangeRecordLimit + 1);
     if (total > kHistoryRangeRecordLimit) {
-        service::common::fail(18002, "所选时间范围内历史记录超过 " + std::to_string(kHistoryRangeRecordLimit) + " 条，请缩小时间范围", 400);
+        co_return service::common::err(18002, "所选时间范围内历史记录超过 " + std::to_string(kHistoryRangeRecordLimit) + " 条，请缩小时间范围", 400);
     }
     HistoryPageDto result;
     auto& list = result.ensure<"list">();
@@ -264,16 +268,21 @@ ruvia::task<std::vector<HistoryRecord>> DeviceHistoryService::records(ruvia::db_
     co_return result;
 }
 
-ruvia::task<HistoryPageDto> DeviceHistoryService::list(service::middleware::RequestContext& c, std::string_view id, const DeviceHistoryQuery& body) {
-    co_await DeviceAccessService::require(c, id, DeviceAccessLevel::view);
+ruvia::task<service::common::Result<HistoryPageDto>> DeviceHistoryService::list(service::middleware::RequestContext& c, std::string_view id, const DeviceHistoryQuery& body) {
+    if (auto access = co_await DeviceAccessService::require(c, id, DeviceAccessLevel::view); !access) {
+        co_return service::common::err(std::move(access.error()));
+    }
     const auto reader = co_await DeviceAccessService::actor(c);
+    if (!reader) {
+        co_return service::common::err(reader.error());
+    }
     const HistoryRange range{ id, body.get<"startTime">().view(), body.get<"endTime">().view() };
     try {
-        co_return co_await (body.get<"page">() ? readPage(db(c), range, body, reader) : readRange(db(c), range, reader));
+        co_return co_await (body.get<"page">() ? readPage(db(c), range, body, *reader) : readRange(db(c), range, *reader));
     } catch (const ruvia::db_error& error) {
         const auto state = error.sqlstate();
         if (state == "22007" || state == "22008" || state == "22009") {
-            service::common::fail(18002, "时间范围格式错误", 400);
+            co_return service::common::err(18002, "时间范围格式错误", 400);
         }
         throw;
     }

@@ -4,17 +4,19 @@
 #include <optional>
 #include <string_view>
 
-#include <ruvia/context.h>
+#include <ruvia/db_executor.h>
 #include <ruvia/task.h>
 
+#include "service/common/http/http.h"
+#include "service/middleware/request_context.h"
 #include "service/modules/system/user/user.types.h"
 
 namespace service::user {
 
 class UserService final {
   public:
-    static ruvia::task<UserPageDataDto> list(
-        ruvia::context& c,
+    static ruvia::task<service::common::Result<UserPageDataDto>> list(
+        ruvia::db_executor database,
         std::int64_t page,
         std::int64_t pageSize,
         std::optional<std::string_view> keyword,
@@ -22,15 +24,15 @@ class UserService final {
     );
 
     static ruvia::task<ruvia::model_boxed_array<identity::UserOptionDto>> options(
-        ruvia::context& c,
+        ruvia::db_executor database,
         std::optional<std::string_view> keyword
     );
 
-    static ruvia::task<void> create(ruvia::context& c, const CreateUserBody& body, std::string_view operatorId);
+    static ruvia::task<service::common::Result<void>> create(service::middleware::RequestContext& c, const CreateUserBody& body);
 
-    static ruvia::task<void> update(ruvia::context& c, std::string_view id, const UpdateUserBody& body, std::string_view operatorId);
+    static ruvia::task<service::common::Result<void>> update(service::middleware::RequestContext& c, std::string_view id, const UpdateUserBody& body);
 
-    static ruvia::task<void> remove(ruvia::context& c, std::string_view id, std::string_view operatorId);
+    static ruvia::task<service::common::Result<void>> remove(service::middleware::RequestContext& c, std::string_view id);
 };
 
 } // namespace service::user

@@ -7,6 +7,7 @@
 
 #include <ruvia/task.h>
 
+#include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
 #include "service/middleware/live/live.stream.h"
 #include "service/middleware/request_context.h"
@@ -18,15 +19,15 @@ namespace service::link {
 class LinkLiveQuery final {
   public:
     static ruvia::task<void> serve(ruvia::stream_context& c, const LinkListQuery& query, const LinkEventsQuery& eventsQuery);
-    static ruvia::task<void> updateScope(service::middleware::RequestContext& request, std::string_view sessionId, const LinkEventsScopeBody& body);
+    static ruvia::task<service::common::Result<void>> updateScope(service::middleware::RequestContext& request, std::string_view sessionId, const LinkEventsScopeBody& body);
 
   private:
     explicit LinkLiveQuery(const LinkListQuery& query);
     std::vector<service::middleware::LiveChannel> channels(std::string_view debugLinkId);
     ruvia::task<std::vector<service::middleware::LiveChannel>> resolve(std::string_view scopeJson);
-    ruvia::task<std::string> snapshot(service::middleware::RequestContext& request);
-    ruvia::task<std::optional<std::string>> update(service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes);
-    ruvia::task<std::string> packets(service::middleware::RequestContext& request);
+    ruvia::task<service::common::Result<std::string>> snapshot(service::middleware::RequestContext& request);
+    ruvia::task<service::common::Result<std::optional<std::string>>> update(service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes);
+    ruvia::task<service::common::Result<std::string>> packets(service::middleware::RequestContext& request);
 
     const LinkListQuery& defaults_;
     LinkFilter filter_;

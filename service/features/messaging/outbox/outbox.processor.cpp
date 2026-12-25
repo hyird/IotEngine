@@ -38,6 +38,7 @@
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/vpn.port.h"
 #include "service/common/worker/identity.h"
+#include "service/entities/outbox.entity.h"
 #include "service/features/messaging/messaging.config.h"
 #include "service/features/messaging/outbox/outbox.entity.h"
 #include "service/features/observability/runtime_diagnostics.h"
@@ -47,11 +48,10 @@
 #include "service/infra/logging/log.h"
 #include "service/infra/worker/task_group.h"
 #include "service/infra/worker/uuid_v7.h"
-#include "service/modules/system/outbox/outbox.tables.entity.h"
 
 namespace service::messaging::outbox {
 namespace {
-using Outbox = service::system::entities::OutboxEventEntity;
+using Outbox = service::entities::OutboxEventEntity;
 constexpr std::size_t kMaxActions = 100;
 constexpr std::size_t kPage = 32;
 constexpr std::size_t kBatchBytes = 4 * 1024 * 1024;
@@ -92,7 +92,9 @@ ruvia::task<void> publishEvent(ruvia::web_worker_context& context, const Action&
         co_return;
     }
     if (eventType == common::kEdgeSnapshotEvent && aggregate == "edge_node") {
-        (void)co_await common::queueEdgeSnapshot(context, eventId);
+        if (const auto queued = co_await common::queueEdgeSnapshot(context, eventId); !queued) {
+            throw std::runtime_error(queued.error().message);
+        }
         co_return;
     }
     if (eventType == common::kDiscardEdgeCommand && aggregate == "edge_command") {
@@ -116,7 +118,10 @@ ruvia::task<void> publishEvent(ruvia::web_worker_context& context, const Action&
         if (!parsed.has_value()) {
             throw std::invalid_argument("invalid edge capability request");
         }
-        const auto& vpn = service::common::requirePort<service::common::VpnControlPort>(context, "VPN control port is not registered");
+        const auto& vpn = context.worker_state<service::common::VpnControlPort>();
+        if (!vpn) {
+            throw std::runtime_error("VPN control port is not registered");
+        }
         co_await vpn.notifyEdgeCapability(context, parsed.value());
         co_return;
     }
@@ -125,7 +130,10 @@ ruvia::task<void> publishEvent(ruvia::web_worker_context& context, const Action&
         if (!parsed.has_value()) {
             throw std::invalid_argument("invalid edge configuration result");
         }
-        const auto& vpn = service::common::requirePort<service::common::VpnControlPort>(context, "VPN control port is not registered");
+        const auto& vpn = context.worker_state<service::common::VpnControlPort>();
+        if (!vpn) {
+            throw std::runtime_error("VPN control port is not registered");
+        }
         co_await vpn.notifyEdgeConfigResult(context, parsed.value());
         co_return;
     }

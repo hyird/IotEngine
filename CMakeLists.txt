@@ -76,8 +76,8 @@ set(RUVIA_ENABLE_HTTP3 OFF CACHE BOOL "" FORCE)
 # Ruvia resolves its packages from this project's vcpkg manifest.
 # Ruvia v2.0.0 was reissued. Pin the release commit, not the movable tag.
 FetchContent_Declare(ruvia
-    URL https://github.com/hyird/Ruvia/archive/18357d1fbc1b512b9e9532321b6220b0900efb11.tar.gz
-    URL_HASH SHA256=ae5c6aed072c9ae1fd96de2a2aaa683716dd1ad1e0876e70dc121b1736efb152)
+    URL https://github.com/hyird/Ruvia/archive/1638fcc5d9cb1c7bd1bea7f6b41f9dcdce35aa27.tar.gz
+    URL_HASH SHA256=73e7bceaea4907cff85b0c8967b5b39994f64bd190ef845024bdd560bd682830)
 FetchContent_MakeAvailable(ruvia)
 
 FetchContent_Declare(nanopb
@@ -301,6 +301,23 @@ target_link_libraries(edgenode-protocol PUBLIC protobuf::libprotobuf)
 iot_engine_configure_target(edgenode-protocol)
 
 
+add_library(iot-engine-foundation STATIC
+    service/common/http/http.cpp
+    service/common/types/uuid.cpp
+    service/utils/crypto.cpp
+    service/utils/expression.cpp
+    service/utils/json.cpp
+    service/utils/mqtt.cpp
+    service/utils/network.cpp
+    service/utils/payload.cpp
+    service/utils/text.cpp)
+target_include_directories(iot-engine-foundation PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(iot-engine-foundation PUBLIC
+    ruvia::web
+    OpenSSL::Crypto)
+iot_engine_configure_target(iot-engine-foundation)
+
 add_library(iot-engine-schema STATIC
     service/config/schema.cpp)
 target_include_directories(iot-engine-schema PUBLIC
@@ -357,6 +374,7 @@ add_library(iot-engine-core STATIC
     service/modules/debug/debug.service.cpp
     service/modules/device/debug/debug.service.cpp
     service/modules/device/device.service.cpp
+    service/modules/device/device_validation.service.cpp
     service/modules/device/external_io/external_io.service.cpp
     service/modules/device/group/group.service.cpp
     service/modules/device/history/history.service.cpp
@@ -421,6 +439,7 @@ add_library(iot-engine-core STATIC
     service/modules/protocol/validation/industrial.service.cpp
     service/modules/protocol/validation/validation.service.cpp
     service/modules/sync/sync.service.cpp
+    service/modules/system/auth/acl.service.cpp
     service/modules/system/auth/auth.service.cpp
     service/modules/system/dept/dept.service.cpp
     service/modules/system/identity/identity.service.cpp
@@ -439,6 +458,7 @@ target_include_directories(iot-engine-core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${EDGENODE_GENERATED_DIR}")
 target_link_libraries(iot-engine-core PUBLIC
+    iot-engine-foundation
     iot-engine-schema
     ruvia::db
     spdlog::spdlog
@@ -549,7 +569,8 @@ add_library(iot-engine-gb28181 STATIC
     service/features/gb28181/projection/projection_queue.cpp
     service/features/gb28181/query/status_query.cpp
     service/features/gb28181/sip/sip.protocol.cpp
-    service/features/gb28181/sip/sip.transport.cpp)
+    service/features/gb28181/sip/sip.transport.cpp
+    service/features/gb28181/sip/sip_control.transport.cpp)
 target_link_libraries(iot-engine-gb28181
     PUBLIC iot-engine-core pugixml::pugixml
     PRIVATE mk_api)
@@ -612,8 +633,9 @@ foreach(engine_target iot-engine iot-engine-edge-liveness-fixture)
         target_sources(${engine_target} PRIVATE ports/musl/memory.c)
     endif()
 endforeach()
-# The compiler must not turn these definitions back into calls to themselves.
-set_source_files_properties(ports/musl/memory.c PROPERTIES COMPILE_OPTIONS "-O3;-fno-builtin")
+# The compiler must not turn these definitions back into calls to themselves,
+# and static libraries must see the override symbols.
+set_source_files_properties(ports/musl/memory.c PROPERTIES COMPILE_OPTIONS "-O3;-fno-builtin;-fvisibility=default")
 target_compile_definitions(iot-engine-edge-liveness-fixture PRIVATE IOT_ENGINE_TESTING)
 
 enable_testing()
@@ -623,14 +645,14 @@ iot_engine_add_test(base64
 
 iot_engine_add_test(expression
     SOURCES tests/unit/derived/expression-test.cpp
-    LIBRARIES ruvia::http ruvia::core)
+    LIBRARIES iot-engine-foundation ruvia::http ruvia::core)
 
 iot_engine_add_test(derived-point LARGE
     SOURCES tests/unit/derived/derived-point-test.cpp
     LIBRARIES iot-engine-core)
 iot_engine_add_test(request-validation LARGE
     SOURCES tests/unit/http/request-validation-test.cpp
-    LIBRARIES ruvia::db)
+    LIBRARIES iot-engine-foundation ruvia::db)
 
 iot_engine_add_test(industrial-protocol
     SOURCES tests/unit/protocol/industrial-protocol-test.cpp
@@ -683,7 +705,7 @@ iot_engine_add_test(open-mqtt
 
 iot_engine_add_test(storage-policy LARGE
     SOURCES tests/unit/storage/storage-policy-test.cpp
-    LIBRARIES iot-engine-schema ruvia::db OpenSSL::Crypto)
+    LIBRARIES iot-engine-foundation iot-engine-schema ruvia::db OpenSSL::Crypto)
 
 iot_engine_add_test(edge-protocol
     SOURCES tests/unit/edge/edge-protocol-test.cpp
@@ -809,7 +831,7 @@ iot_engine_add_test(alert-rule LARGE
 
 iot_engine_add_test(data-sync
     SOURCES tests/unit/sync/data-sync-test.cpp
-    LIBRARIES ruvia::web OpenSSL::Crypto)
+    LIBRARIES iot-engine-foundation ruvia::web OpenSSL::Crypto)
 
 iot_engine_add_test(access-service LARGE
     SOURCES tests/unit/access/access-service-test.cpp

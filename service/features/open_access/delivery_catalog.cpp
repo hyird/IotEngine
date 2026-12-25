@@ -8,16 +8,16 @@
 #include <ruvia/db_repository.h>
 
 #include "service/common/database/expression.h"
-#include "service/modules/open_access/open_access.tables.entity.h"
+#include "service/entities/open_access.entity.h"
 
 namespace service::access::delivery {
 
 namespace {
 
 namespace sql = service::common::database;
-using Key = service::open_access::entities::OpenAccessKeyEntity;
-using Binding = service::open_access::entities::OpenAccessKeyDeviceEntity;
-using Entity = service::open_access::entities::OpenDeliveryTargetEntity;
+using Key = service::entities::OpenAccessKeyEntity;
+using Binding = service::entities::OpenAccessKeyDeviceEntity;
+using Entity = service::entities::OpenDeliveryTargetEntity;
 
 } // namespace
 

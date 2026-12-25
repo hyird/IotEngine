@@ -15,6 +15,7 @@
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 
+#include "service/common/http/http.h"
 #include "service/features/vpn/wireguard/wireguard.config.h"
 #include "service/features/vpn/wireguard/wireguard.types.h"
 
@@ -67,12 +68,12 @@ struct DesktopDemand final {
 namespace peers {
 
 template <typename Context>
-ruvia::task<bool> needsReconciliation(Context& context, HubDeadlines& deadlines);
+ruvia::task<common::Result<bool>> needsReconciliation(Context& context, HubDeadlines& deadlines);
 
 // Derive demand and idle candidates from the same batch of Redis leases.
 // Idle times are revalidated at the conditional revocation write.
 template <typename Context>
-ruvia::task<DesktopDemand> reclaimUnusedPeers(Context& context);
+ruvia::task<common::Result<DesktopDemand>> reclaimUnusedPeers(Context& context);
 
 template <typename Context>
 ruvia::task<void> updatePeerHandshakes(

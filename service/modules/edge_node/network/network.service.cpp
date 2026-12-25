@@ -19,6 +19,7 @@
 #include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/entities/edge_node.entity.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.entity.h"
@@ -57,23 +58,24 @@ bool ipv4(std::string_view input, std::uint32_t& output) {
     return false;
 }
 
-void validateStaticNetwork(std::string_view ipText, std::uint32_t prefix, std::string_view gatewayText) {
+service::common::Result<void> validateStaticNetwork(std::string_view ipText, std::uint32_t prefix, std::string_view gatewayText) {
     std::uint32_t address{};
     if (!ipv4(ipText, address) || prefix == 0 || prefix > 30) {
-        service::common::fail(17003, "静态 IPv4 地址或前缀长度无效", 400);
+        return service::common::err(17003, "静态 IPv4 地址或前缀长度无效", 400);
     }
     const auto mask = 0xffffffffU << (32U - prefix);
     const auto host = address & ~mask;
     if (host == 0 || host == ~mask) {
-        service::common::fail(17003, "静态 IPv4 不能是网络地址或广播地址", 400);
+        return service::common::err(17003, "静态 IPv4 不能是网络地址或广播地址", 400);
     }
     if (!gatewayText.empty()) {
         std::uint32_t gateway{};
         if (!ipv4(gatewayText, gateway) || (gateway & mask) != (address & mask) ||
             gateway == address || (gateway & ~mask) == 0 || (gateway & ~mask) == ~mask) {
-            service::common::fail(17003, "网关必须是同网段内不同的合法主机地址", 400);
+            return service::common::err(17003, "网关必须是同网段内不同的合法主机地址", 400);
         }
     }
+    return {};
 }
 
 std::vector<std::string> bridgePorts(std::string_view json) {
@@ -87,7 +89,7 @@ std::vector<std::string> bridgePorts(std::string_view json) {
     return ports;
 }
 
-void validateNetworkConfig(
+service::common::Result<void> validateNetworkConfig(
     std::string_view name,
     std::string_view mode,
     std::string_view device,
@@ -100,7 +102,7 @@ void validateNetworkConfig(
     std::unordered_set<std::string>& selected
 ) {
     if (name.size() > 15 || (bridge && name.size() > 12)) {
-        service::common::fail(
+        return service::common::err(
             17003,
             bridge ? "网桥逻辑名称不能超过 12 个字符"
                    : "逻辑接口名称不能超过 15 个字符",
@@ -108,92 +110,99 @@ void validateNetworkConfig(
         );
     }
     if (mode != "dhcp" && mode != "static") {
-        service::common::fail(17003, "地址模式只支持 DHCP 或静态 IPv4", 400);
+        return service::common::err(17003, "地址模式只支持 DHCP 或静态 IPv4", 400);
     }
 
-    const auto useDevice = [&](std::string_view value) {
+    const auto useDevice = [&](std::string_view value) -> service::common::Result<void> {
         const std::string text(value);
         if (!available.contains(text)) {
-            service::common::fail(
+            return service::common::err(
                 17003,
                 "网卡 " + text + " 不可管理、未上报或属于受保护的 4G 上联",
                 400
             );
         }
         if (!selected.emplace(text).second) {
-            service::common::fail(17003, "网卡 " + text + " 在同一请求中被重复占用", 400);
+            return service::common::err(17003, "网卡 " + text + " 在同一请求中被重复占用", 400);
         }
+        return {};
     };
 
     if (bridge) {
         if (!device.empty()) {
-            service::common::fail(17003, "网桥不能同时指定单一设备", 400);
+            return service::common::err(17003, "网桥不能同时指定单一设备", 400);
         }
         if (!ports || ports->empty()) {
-            service::common::fail(17003, "网桥至少需要一个成员网卡", 400);
+            return service::common::err(17003, "网桥至少需要一个成员网卡", 400);
         }
         for (const auto& port : *ports) {
-            useDevice(port.view());
+            if (auto used = useDevice(port.view()); !used) {
+                return used;
+            }
         }
     } else {
         if (device.empty()) {
-            service::common::fail(17003, "非网桥接口必须选择一个网卡", 400);
+            return service::common::err(17003, "非网桥接口必须选择一个网卡", 400);
         }
         if (ports && !ports->empty()) {
-            service::common::fail(17003, "非网桥接口不能配置网桥成员", 400);
+            return service::common::err(17003, "非网桥接口不能配置网桥成员", 400);
         }
-        useDevice(device);
+        if (auto used = useDevice(device); !used) {
+            return used;
+        }
     }
 
     if (mode == "static") {
-        validateStaticNetwork(ip, prefix, gateway);
-    } else if (!ip.empty() || prefix != 0 || !gateway.empty()) {
-        service::common::fail(17003, "DHCP 接口不能携带静态 IPv4 配置", 400);
+        return validateStaticNetwork(ip, prefix, gateway);
     }
+    if (!ip.empty() || prefix != 0 || !gateway.empty()) {
+        return service::common::err(17003, "DHCP 接口不能携带静态 IPv4 配置", 400);
+    }
+    return {};
 }
 
-ruvia::task<std::int64_t> requireNetworkManagement(
+ruvia::task<service::common::Result<std::int64_t>> requireNetworkManagement(
     service::middleware::RequestContext& c,
     std::string_view nodeId,
     bool requireUplink,
     bool requireSwitch
 ) {
-    const auto capability = ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"capability">());
-    auto queryBuilder = db(c).repository<entities::EdgeNodeEntity>().query_builder();
-    queryBuilder.select({ entities::EdgeNodeEntity::column<"enrollment_status">().select(), { "network_config", booleanText(ruvia::pg_expr::json_get_text(capability, "networkConfig")) }, { "network_config_version", safeBigInt(ruvia::pg_expr::json_get_text(capability, "networkConfigVersion"), 0) } }).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid)).limit(1);
+    const auto capability = ruvia::db_expr::column(service::entities::EdgeNodeEntity::column_name<"capability">());
+    auto queryBuilder = db(c).repository<service::entities::EdgeNodeEntity>().query_builder();
+    queryBuilder.select({ service::entities::EdgeNodeEntity::column<"enrollment_status">().select(), { "network_config", booleanText(ruvia::pg_expr::json_get_text(capability, "networkConfig")) }, { "network_config_version", safeBigInt(ruvia::pg_expr::json_get_text(capability, "networkConfigVersion"), 0) } }).where(ruvia::db_expr::column(service::entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid)).limit(1);
     if (requireUplink || requireSwitch) {
         queryBuilder.add_select({ { "managed_network", ruvia::pg_expr::json_get(capability, "managedNetwork") } });
     }
     const auto node = co_await queryBuilder.get_first<entities::NetworkCapability>();
     if (!node) {
-        service::common::fail(17001, "边缘节点不存在", 404);
+        co_return service::common::err(17001, "边缘节点不存在", 404);
     }
     if (node->get<"enrollment_status">() != "approved") {
-        service::common::fail(17002, "边缘节点尚未批准注册", 409);
+        co_return service::common::err(17002, "边缘节点尚未批准注册", 409);
     }
     if (!node->get<"network_config">()) {
-        service::common::fail(17004, "网络配置不可用", 409);
+        co_return service::common::err(17004, "网络配置不可用", 409);
     }
     const auto version = node->get<"network_config_version">();
     if (version < 3) {
-        service::common::fail(17004, "节点代理版本过旧，请先升级后再管理网络", 409);
+        co_return service::common::err(17004, "节点代理版本过旧，请先升级后再管理网络", 409);
     }
     if (requireUplink || requireSwitch) {
         if (version < service::message::edge::managed_network::kConfigVersion) {
-            service::common::fail(17004, "节点代理版本过旧，请先升级后再使用网络预设", 409);
+            co_return service::common::err(17004, "节点代理版本过旧，请先升级后再使用网络预设", 409);
         }
         const auto managed = ruvia::parse_json<service::message::edge::managed_network::Capability>(node->is_null<"managed_network">() ? std::string_view{ "{}" } : std::string_view(node->get<"managed_network">()));
         if (requireUplink && (!managed.has_value() || !managed.value().get<"uplinkPreference">())) {
-            service::common::fail(17004, "节点未报告上行优先级支持", 409);
+            co_return service::common::err(17004, "节点未报告上行优先级支持", 409);
         }
         if (requireSwitch && (!managed.has_value() || managed.value().get<"switchPorts">().empty())) {
-            service::common::fail(17004, "节点未报告可用于交换机模式的端口", 409);
+            co_return service::common::err(17004, "节点未报告可用于交换机模式的端口", 409);
         }
     }
     co_return version;
 }
 
-ruvia::task<void> createNetworkTaskAndQueue(
+ruvia::task<service::common::Result<void>> createNetworkTaskAndQueue(
     service::middleware::RequestContext& c,
     std::string_view nodeId,
     std::string_view taskId,
@@ -208,30 +217,42 @@ ruvia::task<void> createNetworkTaskAndQueue(
     if (request.switch_mode()) {
         metadata.set<"switchMode">(true);
     }
-    (void)co_await EdgeOperationService::commitTask(c, nodeId, [&](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
-        co_await EdgeOperationService::stageTask(c, transaction, message::edge::NodeOperation::QueueNetwork, nodeId, taskId, ruvia::to_json(metadata), request);
+    auto committed = co_await EdgeOperationService::commitTask(c, nodeId, [&](ruvia::db_transaction& transaction) -> ruvia::task<service::common::Result<bool>> {
+        if (auto staged = co_await EdgeOperationService::stageTask(c, transaction, message::edge::NodeOperation::QueueNetwork, nodeId, taskId, ruvia::to_json(metadata), request); !staged) {
+            co_return service::common::err(std::move(staged.error()));
+        }
         co_return true;
     });
+    if (!committed) {
+        co_return service::common::err(std::move(committed.error()));
+    }
+    co_return service::common::Result<void>{};
 }
 
 } // namespace
 
-ruvia::task<void> NetworkService::queueNetwork(service::middleware::RequestContext& c, std::string_view nodeId, const NetworkBody& body) {
-    co_await EdgeAccessService::requireNodeAccess(c, nodeId, "write");
+ruvia::task<service::common::Result<void>> NetworkService::queueNetwork(service::middleware::RequestContext& c, std::string_view nodeId, const NetworkBody& body) {
+    if (auto access = co_await EdgeAccessService::requireNodeAccess(c, nodeId, "write"); !access) {
+        co_return service::common::err(std::move(access.error()));
+    }
     const auto& configs = body.get<"interfaces">();
     const auto& preference = body.get<"uplinkPreference">();
     const bool switchMode = body.get<"switchMode">().value_or(false);
     if (configs.empty() && !preference && !switchMode) {
-        service::common::fail(17003, "请至少选择一项网络配置", 400);
+        co_return service::common::err(17003, "请至少选择一项网络配置", 400);
     }
     if ((preference || switchMode) && !configs.empty()) {
-        service::common::fail(17003, "网络预设不能与手动接口配置同时提交", 400);
+        co_return service::common::err(17003, "网络预设不能与手动接口配置同时提交", 400);
     }
-    const auto networkConfigVersion = co_await requireNetworkManagement(c, nodeId, preference.has_value(), switchMode);
+    auto versionResult = co_await requireNetworkManagement(c, nodeId, preference.has_value(), switchMode);
+    if (!versionResult) {
+        co_return service::common::err(std::move(versionResult.error()));
+    }
+    const auto networkConfigVersion = *versionResult;
     std::unordered_set<std::string> available;
     std::unordered_map<std::string, std::vector<std::string>> existingNetworks;
     if (!configs.empty()) {
-        using Resource = entities::EdgeNodeResourceEntity;
+        using Resource = service::entities::EdgeNodeResourceEntity;
         auto query = db(c).repository<Resource>().query_builder();
         query.select({
                          Resource::column<"kind">().select(),
@@ -308,7 +329,7 @@ ruvia::task<void> NetworkService::queueNetwork(service::middleware::RequestConte
     module_pb::NetworkConfigRequest request;
     std::uint8_t requestId[16]{};
     if (!service::common::uuidBytes(taskId, requestId)) {
-        service::common::fail(17010, "边缘命令编码失败", 500);
+        co_return service::common::err(17010, "边缘命令编码失败", 500);
     }
     request.set_request_id(EdgeOperationService::binary(requestId, 16));
     if (preference) {
@@ -319,48 +340,48 @@ ruvia::task<void> NetworkService::queueNetwork(service::middleware::RequestConte
     }
     for (const auto& config : configs) {
         if (config.get<"operation">().view().empty()) {
-            service::common::fail(17003, "网络接口操作不能为空", 400);
+            co_return service::common::err(17003, "网络接口操作不能为空", 400);
         }
         if (config.get<"name">().view().empty()) {
-            service::common::fail(17003, "逻辑接口名称不能为空", 400);
+            co_return service::common::err(17003, "逻辑接口名称不能为空", 400);
         }
         const std::string operation(config.get<"operation">().view());
         const std::string name(config.get<"name">().view());
         if (operation != "upsert" && operation != "delete") {
-            service::common::fail(17003, "网络接口操作只支持 upsert 或 delete", 400);
+            co_return service::common::err(17003, "网络接口操作只支持 upsert 或 delete", 400);
         }
         const std::string previousName =
             config.get<"previousName">() ? std::string(config.get<"previousName">()->view())
                                          : std::string{};
         if (!names.emplace(name).second) {
-            service::common::fail(17003, "同一请求不能重复配置逻辑接口 " + name, 400);
+            co_return service::common::err(17003, "同一请求不能重复配置逻辑接口 " + name, 400);
         }
         if (name == "loopback") {
-            service::common::fail(17003, "loopback 接口不允许远程修改", 400);
+            co_return service::common::err(17003, "loopback 接口不允许远程修改", 400);
         }
         if (!previousName.empty()) {
             if (operation != "upsert" || previousName == name ||
                 previousName == "loopback") {
-                service::common::fail(17003, "原逻辑接口名称无效", 400);
+                co_return service::common::err(17003, "原逻辑接口名称无效", 400);
             }
             if (!previousNames.emplace(previousName).second) {
-                service::common::fail(
+                co_return service::common::err(
                     17003,
                     "同一请求不能重复修改原逻辑接口 " + previousName,
                     400
                 );
             }
             if (existingNetworks.contains(name) && !touchedOriginalNames.contains(name)) {
-                service::common::fail(17003, "逻辑接口 " + name + " 已存在", 400);
+                co_return service::common::err(17003, "逻辑接口 " + name + " 已存在", 400);
             }
         }
         const auto& dhcpServer = config.get<"dhcpServer">();
         if (dhcpServer.has_value()) {
             if (operation == "delete") {
-                service::common::fail(17003, "删除接口时不能配置 DHCP 服务器", 400);
+                co_return service::common::err(17003, "删除接口时不能配置 DHCP 服务器", 400);
             }
             if (networkConfigVersion < kDhcpServerNetworkConfigVersion) {
-                service::common::fail(17004, "节点代理版本过旧，请先升级后再配置 DHCP 服务器", 409);
+                co_return service::common::err(17004, "节点代理版本过旧，请先升级后再配置 DHCP 服务器", 409);
             }
         }
 
@@ -374,7 +395,7 @@ ruvia::task<void> NetworkService::queueNetwork(service::middleware::RequestConte
             const std::string mode =
                 config.get<"mode">() ? std::string(config.get<"mode">()->view()) : std::string{};
             if (dhcpServer.value_or(false) && mode != "static") {
-                service::common::fail(17003, "启用 DHCP 服务器需要静态 IPv4 地址", 400);
+                co_return service::common::err(17003, "启用 DHCP 服务器需要静态 IPv4 地址", 400);
             }
             const std::string device = config.get<"device">()
                 ? std::string(config.get<"device">()->view())
@@ -387,7 +408,9 @@ ruvia::task<void> NetworkService::queueNetwork(service::middleware::RequestConte
             const auto prefix =
                 static_cast<std::uint32_t>(config.get<"prefixLength">());
             const auto& ports = config.get<"bridgePorts">();
-            validateNetworkConfig(name, mode, device, bridge, ports, ip, prefix, gateway, available, devices);
+            if (auto valid = validateNetworkConfig(name, mode, device, bridge, ports, ip, prefix, gateway, available, devices); !valid) {
+                co_return service::common::err(std::move(valid.error()));
+            }
             item->set_mode(mode == "static" ? module_pb::NETWORK_ADDRESS_STATIC : module_pb::NETWORK_ADDRESS_DHCP);
             item->set_bridge(bridge);
             item->set_device(device);
@@ -407,10 +430,10 @@ ruvia::task<void> NetworkService::queueNetwork(service::middleware::RequestConte
     }
     const auto rollbackTimeoutSec = body.get<"rollbackTimeoutSec">();
     if (rollbackTimeoutSec < 30 || rollbackTimeoutSec > 300) {
-        service::common::fail(17003, "回滚等待时间必须在 30 - 300 秒之间", 400);
+        co_return service::common::err(17003, "回滚等待时间必须在 30 - 300 秒之间", 400);
     }
     request.set_rollback_timeout_sec(static_cast<std::uint32_t>(rollbackTimeoutSec));
-    co_await createNetworkTaskAndQueue(c, nodeId, taskId, preference ? preference->view() : std::string_view{}, request);
+    co_return co_await createNetworkTaskAndQueue(c, nodeId, taskId, preference ? preference->view() : std::string_view{}, request);
 }
 
 } // namespace service::edge_node

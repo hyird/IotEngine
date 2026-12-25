@@ -16,19 +16,19 @@
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/live/change.port.h"
 #include "service/common/packet_log/packet_log.message.h"
+#include "service/entities/device.entity.h"
+#include "service/entities/edge_node.entity.h"
+#include "service/entities/link.entity.h"
+#include "service/entities/outbox.entity.h"
 #include "service/features/packet_log/expiry/expiry.entity.h"
 #include "service/infra/database/commit.h"
-#include "service/modules/device/device.tables.entity.h"
-#include "service/modules/edge_node/edge_node.tables.entity.h"
-#include "service/modules/link/link.tables.entity.h"
-#include "service/modules/system/outbox/outbox.tables.entity.h"
 
 namespace service::packet_log {
 namespace {
-using Outbox = service::system::entities::OutboxEventEntity;
-using Device = service::device::entities::DeviceEntity;
-using Link = service::link::entities::LinkEntity;
-using Node = service::edge_node::entities::EdgeNodeEntity;
+using Outbox = service::entities::OutboxEventEntity;
+using Device = service::entities::DeviceEntity;
+using Link = service::entities::LinkEntity;
+using Node = service::entities::EdgeNodeEntity;
 
 enum class Expiry { stale,
                     disabled,

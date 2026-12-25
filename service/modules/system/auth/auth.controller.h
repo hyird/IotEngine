@@ -1,14 +1,17 @@
 #pragma once
 
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
 #include <ruvia/controller.h>
+#include <ruvia/db_installer.h>
 #include <ruvia/model_binding.h>
 #include <ruvia/model_json.h>
 
 #include "service/common/http/http.h"
 #include "service/middleware/auth.h"
+#include "service/middleware/request_context.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/auth/auth.types.h"
 
@@ -62,52 +65,82 @@ class AuthController final {
     }
 
     template <typename Context>
-    static ruvia::task<void> verifySession(Context& c, service::middleware::AccessTokenCheck& check) {
-        return AuthService::verifyActiveSession(c, check);
+    static ruvia::task<service::common::Result<void>> verifySession(Context& c, service::middleware::AccessTokenCheck& check) {
+        return AuthService::verifyActiveSession(ruvia::db(c), AuthService::sessionCache(c), check);
     }
 
     static bool isRevoked(ruvia::context& c, const service::middleware::AuthenticatedUser& user) {
-        return AuthService::isCachedSessionRevoked(c, user);
+        if (const auto cache = AuthService::sessionCache(c)) {
+            return AuthService::isCachedSessionRevoked(*cache, user);
+        }
+        return false;
     }
 
-    static ruvia::task<std::string> currentUserSnapshot(service::middleware::RequestContext& request) {
-        const auto response = service::common::ok<CurrentUserResponse>(co_await AuthService::current(request, request.userId));
-        co_return ruvia::to_json(response);
+    static ruvia::task<service::common::Result<std::string>> currentUserSnapshot(service::middleware::RequestContext& request) {
+        auto user = co_await AuthService::current(db(request), request.userId);
+        if (!user) {
+            co_return service::common::err(std::move(user.error()));
+        }
+        co_return ruvia::to_json(service::common::ok<CurrentUserResponse>(std::move(*user)));
+    }
+
+    static std::string resolveClientIpSafe(const ruvia::context& c) {
+        try {
+            return service::common::clientIp(c);
+        } catch (const std::logic_error&) {
+            return "127.0.0.1";
+        }
+    }
+
+    static std::string trimmedHeader(const ruvia::context& c, std::string_view name) {
+        const auto value = c.request().header(name).value_or("");
+        constexpr std::size_t kMaxLength = 512;
+        return std::string(value.substr(0, kMaxLength));
     }
 
     ruvia::task<ruvia::http_response> login(ruvia::buffered_context& c, const LoginBody& body) {
-        co_return c.json(service::common::ok<LoginResponse>(co_await AuthService::login(c, body)));
+        service::middleware::RequestContext request(c, {});
+        const auto ip = resolveClientIpSafe(c);
+        const auto userAgent = trimmedHeader(c, "User-Agent");
+        co_return service::common::respondOk<LoginResponse>(c, co_await AuthService::login(request, body, ip, userAgent));
     }
 
     ruvia::task<ruvia::http_response> refresh(ruvia::buffered_context& c, const RefreshBody& body) {
-        co_return c.json(service::common::ok<LoginResponse>(co_await AuthService::refresh(c, body)));
+        service::middleware::RequestContext request(c, {});
+        const auto ip = resolveClientIpSafe(c);
+        co_return service::common::respondOk<LoginResponse>(c, co_await AuthService::refresh(request, body, ip));
     }
 
     ruvia::task<ruvia::http_response> logout(ruvia::buffered_context& c) {
-        co_await AuthService::logout(c);
-        co_return c.json(service::common::operation("退出成功"));
+        const auto authorization = service::middleware::authorizationHeader(c);
+        if (!authorization) {
+            co_return service::common::errorResponse(c, authorization.error());
+        }
+        service::middleware::RequestContext request(c, {});
+        co_return service::common::respondOperation(c, co_await AuthService::logout(request, *authorization), "退出成功");
     }
 
     ruvia::task<ruvia::http_response> me(ruvia::buffered_context& c) {
-        const auto principal = service::middleware::requireAuth(c);
-        co_return c.json(service::common::ok<CurrentUserResponse>(co_await AuthService::current(c, principal.userId)));
+        const auto& principal = service::middleware::requireAuth(c);
+        co_return service::common::respondOk<CurrentUserResponse>(c, co_await AuthService::current(ruvia::db(c), principal.userId));
     }
 
     ruvia::task<ruvia::http_response> listGrants(ruvia::buffered_context& c, const ResourceGrantQuery& query) {
-        const auto principal = service::middleware::requireAuth(c);
-        co_return c.json(service::common::ok<ResourceGrantListResponse>(co_await ResourceAcl::listGrants(c, principal.userId, query.get<"resourceType">().view(), query.get<"resourceId">().view())));
+        const auto& principal = service::middleware::requireAuth(c);
+        co_return service::common::respondOk<ResourceGrantListResponse>(
+            c,
+            co_await ResourceAcl::listGrants(ruvia::db(c), principal.userId, query.get<"resourceType">().view(), query.get<"resourceId">().view())
+        );
     }
 
     ruvia::task<ruvia::http_response> upsertGrant(ruvia::buffered_context& c, const UpsertResourceGrantBody& body) {
-        const auto principal = service::middleware::requireAuth(c);
-        co_await ResourceAcl::upsertGrant(c, principal.userId, body);
-        co_return c.json(service::common::operation("授权更新成功"));
+        service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
+        co_return service::common::respondOperation(c, co_await ResourceAcl::upsertGrant(request, body), "授权更新成功");
     }
 
     ruvia::task<ruvia::http_response> revokeGrant(ruvia::buffered_context& c, const RevokeResourceGrantBody& body) {
-        const auto principal = service::middleware::requireAuth(c);
-        co_await ResourceAcl::revokeGrant(c, principal.userId, body);
-        co_return c.json(service::common::operation("授权已撤销"));
+        service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
+        co_return service::common::respondOperation(c, co_await ResourceAcl::revokeGrant(request, body), "授权已撤销");
     }
 };
 

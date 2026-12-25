@@ -56,21 +56,16 @@ void verifyDeviceCapabilities() {
 }
 
 bool packetRejected(std::string_view json) {
-    try {
-        auto parsed = ruvia::parse_json<service::device::DevicePacketBody>(json);
-        if (!parsed.has_value()) {
-            return true;
-        }
-        auto packet = std::move(parsed).value();
-        service::device::validatePacket(std::optional<service::device::DevicePacketBody>(std::move(packet)));
-    } catch (...) {
+    auto parsed = ruvia::parse_json<service::device::DevicePacketBody>(json);
+    if (!parsed.has_value()) {
         return true;
     }
-    return false;
+    auto packet = std::move(parsed).value();
+    return !service::device::validatePacket(std::optional<service::device::DevicePacketBody>(std::move(packet))).has_value();
 }
 
 void verifyPacketValidation() {
-    service::device::validatePacket(std::nullopt);
+    require(service::device::validatePacket(std::nullopt).has_value(), "empty packet rejected");
     require(!packetRejected(R"({"mode":"OFF"})"), "OFF packet rejected");
     require(!packetRejected(R"({})"), "default packet mode must be OFF");
     require(!packetRejected(R"({"mode":"ASCII","content":"hello"})"), "ASCII packet rejected");

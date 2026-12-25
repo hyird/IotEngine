@@ -15,16 +15,16 @@
 
 #include "service/common/live/change.port.h"
 #include "service/common/types/timestamp.h"
+#include "service/entities/gb28181.entity.h"
 #include "service/features/gb28181/directory.h"
-#include "service/features/gb28181/gb28181.entity.h"
 
 namespace service::gb28181 {
 
 namespace {
 
-using Device = persistence::Gb28181DeviceEntity;
-using Channel = persistence::Gb28181ChannelEntity;
-using Stream = persistence::Gb28181StreamEntity;
+using Device = service::entities::Gb28181DeviceEntity;
+using Channel = service::entities::Gb28181ChannelEntity;
+using Stream = service::entities::Gb28181StreamEntity;
 
 ruvia::task<void> syncChannels(ruvia::db_transaction& transaction, const device::Device& device) {
     if (device.channels.empty()) {

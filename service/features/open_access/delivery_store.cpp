@@ -8,7 +8,7 @@
 
 #include <ruvia/db_installer.h>
 #include <ruvia/db_result.h>
-#include <ruvia/model_json.h>
+#include <ruvia/json_builder.h>
 #include <ruvia/utf8.h>
 
 #include "service/common/security/secret_key.h"
@@ -22,11 +22,6 @@
 namespace service::access::delivery {
 namespace {
 
-RUVIA_MODEL(LogResponse, RUVIA_OPTIONAL_FIELD(qos, std::int64_t), RUVIA_OPTIONAL_FIELD(acknowledged, bool), RUVIA_OPTIONAL_FIELD(httpStatus, std::int64_t), RUVIA_REQUIRED_FIELD(body, ruvia::model_string), RUVIA_OPTIONAL_FIELD(error, ruvia::model_string));
-RUVIA_MODEL(Result, RUVIA_REQUIRED_FIELD(log_id, ruvia::model_string), RUVIA_REQUIRED_FIELD(event_id, ruvia::model_string), RUVIA_REQUIRED_FIELD(target_id, ruvia::model_string), RUVIA_REQUIRED_FIELD(access_key_id, ruvia::model_string), RUVIA_REQUIRED_FIELD(kind, ruvia::model_string), RUVIA_REQUIRED_FIELD(attempts, std::int64_t), RUVIA_REQUIRED_FIELD(failed, bool), RUVIA_REQUIRED_FIELD(finish, bool), RUVIA_REQUIRED_FIELD(completed_ms, std::int64_t), RUVIA_REQUIRED_FIELD(delay_ms, std::int64_t), RUVIA_REQUIRED_FIELD(target, ruvia::model_string), RUVIA_REQUIRED_FIELD(http_status, std::int64_t), RUVIA_REQUIRED_FIELD(message, ruvia::model_string), RUVIA_REQUIRED_FIELD(body, ruvia::model_string), RUVIA_REQUIRED_FIELD(response, LogResponse));
-
-RUVIA_MODEL(Retirement, RUVIA_REQUIRED_FIELD(event_id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(target_id, ruvia::model_string), RUVIA_REQUIRED_FIELD(attempts, std::int64_t));
-
 std::string logText(std::string_view text, std::size_t maxBytes) {
     // HTTP 对端可能返回二进制内容；Postgres 文本及 JSONB 不能包含 NUL。
     auto cleaned = utils::sanitize(ruvia::utf8_prefix(text, maxBytes), maxBytes);
@@ -34,27 +29,42 @@ std::string logText(std::string_view text, std::size_t maxBytes) {
     return cleaned;
 }
 
-void appendResult(Result& row, const Attempt& item) {
+ruvia::mutable_json makeResultRow(const Attempt& item) {
     const auto& target = item.target;
     const auto& event = *item.event;
     const auto& response = item.response;
     const auto attempts = item.previousAttempts + 1;
     const bool failed = !response.error.empty();
-    row.set<"finish">(item.lastTarget && !failed);
     auto error = logText(response.error, 1000);
-    LogResponse payload;
+    auto payload = ruvia::mutable_json::object();
+    std::string targetUrl;
     if (target.mqtt) {
-        payload.set<"qos">(1).set<"acknowledged">(!failed);
-        row.set<"target">(target.url + "/" + MqttPublisher::topic(event.deviceId));
+        payload.set("qos", std::int64_t{ 1 }).set("acknowledged", !failed);
+        targetUrl = target.url + "/" + MqttPublisher::topic(event.deviceId);
     } else {
-        payload.set<"httpStatus">(response.status);
-        row.set<"target">(target.url);
+        payload.set("httpStatus", static_cast<std::int64_t>(response.status));
+        targetUrl = target.url;
     }
-    payload.set<"body">(logText(response.body, 2000));
+    payload.set("body", logText(response.body, 2000));
     if (!error.empty()) {
-        payload.set<"error">(error);
+        payload.set("error", error);
     }
-    row.set<"log_id">(item.logId).set<"event_id">(event.id).set<"target_id">(target.id).set<"access_key_id">(target.accessKeyId).set<"kind">(target.kind()).set<"attempts">(attempts).set<"failed">(failed).set<"completed_ms">(item.completedAtMs).set<"delay_ms">(failed ? retryDelay(attempts).count() : 0).set<"http_status">(response.status).set<"message">(std::move(error)).set<"body">(event.body).set<"response">(std::move(payload));
+    return ruvia::mutable_json::object()
+        .set("log_id", item.logId)
+        .set("event_id", event.id)
+        .set("target_id", target.id)
+        .set("access_key_id", target.accessKeyId)
+        .set("kind", target.kind())
+        .set("attempts", static_cast<std::int64_t>(attempts))
+        .set("failed", failed)
+        .set("finish", item.lastTarget && !failed)
+        .set("completed_ms", item.completedAtMs)
+        .set("delay_ms", failed ? static_cast<std::int64_t>(retryDelay(attempts).count()) : std::int64_t{ 0 })
+        .set("target", std::move(targetUrl))
+        .set("http_status", static_cast<std::int64_t>(response.status))
+        .set("message", std::move(error))
+        .set("body", event.body)
+        .set("response", std::move(payload));
 }
 
 void readTarget(Attempt& attempt, const ruvia::db_row& row, std::string_view masterKey) {
@@ -98,26 +108,25 @@ std::shared_ptr<const Delivery> readEvent(const ruvia::db_row& row, bool retry, 
 } // namespace
 
 ruvia::task<std::uint64_t> persist(ruvia::web_worker_context& context, const std::list<Attempt>& completed) {
-    ruvia::model_array<Result> rows;
-    ruvia::model_array<Retirement> retired;
+    auto rows = ruvia::mutable_json::array();
+    auto retired = ruvia::mutable_json::array();
     for (const auto& item : completed) {
         if (item.retire) {
-            auto& row = retired.emplace_back();
-            row.set<"event_id">(item.event->id).set<"attempts">(item.previousAttempts);
+            auto row = ruvia::mutable_json::object()
+                           .set("event_id", item.event->id)
+                           .set("attempts", static_cast<std::int64_t>(item.previousAttempts));
             if (item.previousAttempts) {
-                row.set<"target_id">(item.target.id);
+                row.set("target_id", item.target.id);
             }
+            retired.push_back(std::move(row));
         } else if (item.completedAtMs > 0) {
-            if (rows.empty()) {
-                rows.reserve(completed.size() - retired.size());
-            }
-            appendResult(rows.emplace_back(), item);
+            rows.push_back(makeResultRow(item));
         }
     }
-    if (rows.empty() && retired.empty()) {
+    if (rows.as_array().empty() && retired.as_array().empty()) {
         co_return 0;
     }
-    const auto result = co_await ruvia::db(context).query(persistence::kPersistDeliveries, ruvia::to_json(rows), ruvia::to_json(retired));
+    const auto result = co_await ruvia::db(context).query(persistence::kPersistDeliveries, rows.to_json_string(), retired.to_json_string());
     co_return static_cast<std::uint64_t>(result.front().at("published").as<std::int64_t>().value());
 }
 

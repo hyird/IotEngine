@@ -17,6 +17,7 @@
 #include "service/common/collector/collector.port.h"
 #include "service/common/command/command.port.h"
 #include "service/common/edge/operations.port.h"
+#include "service/common/http/http.h"
 #include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
@@ -59,11 +60,11 @@ class CommandSubmitter final {
     // 输入是本次提交中按 UUID 排序、去重的设备，结果与输入一一对应。
     ruvia::task<std::vector<PrefetchedTarget>> prefetchTargets(std::span<const std::string_view> deviceIds) const;
     // 同步的转换与编译必须使用同一份事务内模型；HTTP 重放则在查到旧 ID 时跳过加载。
-    ruvia::task<configuration::DeviceModel> lockTarget(ruvia::db_transaction& transaction, std::string_view deviceId) const;
-    ruvia::task<Accepted> submitInTransaction(ruvia::db_transaction& transaction, const CommandSubmission& submission, const PrefetchedTarget& prefetched, const configuration::DeviceModel* locked = nullptr) const;
+    ruvia::task<common::Result<configuration::DeviceModel>> lockTarget(ruvia::db_transaction& transaction, std::string_view deviceId) const;
+    ruvia::task<common::Result<Accepted>> submitInTransaction(ruvia::db_transaction& transaction, const CommandSubmission& submission, const PrefetchedTarget& prefetched, const configuration::DeviceModel* locked = nullptr) const;
     void announce(std::string_view ids, std::string_view deviceId) const;
     void uncertain(std::string ids, std::string idempotencyLock) const;
-    ruvia::task<Accepted> submit(const CommandSubmission& submission);
+    ruvia::task<common::Result<Accepted>> submit(const CommandSubmission& submission);
 
   private:
     ruvia::db_executor database_;

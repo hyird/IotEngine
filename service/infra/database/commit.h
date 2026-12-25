@@ -17,6 +17,8 @@
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
+#include "service/common/http/http.h"
+
 namespace service::infra::database {
 
 // 仅限允许断电丢失的采集和心跳。true 将设置限制在当前事务，不改变池连接的后续提交。
@@ -60,6 +62,27 @@ class CommitId final {
     std::string id_;
 };
 
+// 封装 db.in_transaction：当回调返回 Result<T> 且为错误时自动执行 tx.rollback()，防止遗漏回滚。
+template <typename Executor, typename Write>
+auto inTransaction(Executor& executor, Write write, ruvia::db_transaction_options options = {})
+    -> ruvia::task<ruvia::db_transaction_result_t<Write>> {
+    using RawResult = ruvia::db_transaction_result_t<Write>;
+    if constexpr (service::common::kIsResult<RawResult>) {
+        co_return co_await executor.in_transaction(
+            [write = std::move(write)](ruvia::db_transaction& tx) mutable -> ruvia::task<RawResult> {
+                auto outcome = co_await write(tx);
+                if (!outcome) {
+                    co_await tx.rollback();
+                }
+                co_return outcome;
+            },
+            options
+        );
+    } else {
+        co_return co_await executor.in_transaction(std::move(write), options);
+    }
+}
+
 namespace detail {
 struct LockedRow final {
     std::string_view table;
@@ -101,47 +124,102 @@ ruvia::task<bool> awaitSettlement(detail::Boundary<Context> target) {
 
 namespace detail {
 // notify 只能激活基于库内事实的重读，不能直接执行外部动作或发出成功回执。
+// 支持返回普通值、void 或 service::common::Result<T>；当返回 Result 错误时自动回滚事务并跳过通知与结算。
 template <bool OnSuccess, typename Context, typename Write, typename Notify>
 ruvia::task<ruvia::db_transaction_result_t<Write>> commit(Boundary<Context> target, Write write, Notify notify, ruvia::db_transaction_options options) {
     using ruvia::db;
-    using Result = ruvia::db_transaction_result_t<Write>;
-    std::optional<std::conditional_t<std::is_void_v<Result>, bool, Result>> prepared;
-    const auto signal = [&] {
-        if constexpr (std::is_void_v<Result>) {
-            notify();
-        } else {
-            notify(std::as_const(*prepared));
-        }
-    };
-    std::exception_ptr failure;
-    try {
-        co_await db(target.context).in_transaction([&](ruvia::db_transaction& tx) -> ruvia::task<void> {
-            prepared.reset();
-            if (const auto* id = std::get_if<CommitId*>(&target.witness)) {
-                **id = {};
-            }
-            if constexpr (std::is_void_v<Result>) {
-                co_await write(tx);
-                prepared.emplace(true);
+    using RawResult = ruvia::db_transaction_result_t<Write>;
+    if constexpr (service::common::kIsResult<RawResult>) {
+        using ValueType = typename RawResult::value_type;
+        std::optional<std::conditional_t<std::is_void_v<ValueType>, bool, ValueType>> prepared;
+        std::optional<service::common::DomainError> businessFailure;
+        const auto signal = [&] {
+            if constexpr (std::is_void_v<ValueType>) {
+                notify();
             } else {
-                prepared.emplace(co_await write(tx));
+                notify(std::as_const(*prepared));
             }
-        },
-                                                   options);
-    } catch (...) {
-        failure = std::current_exception();
-    }
-    if (failure) {
-        if (prepared && commitUncertain(failure) && co_await awaitSettlement(target)) {
+        };
+        std::exception_ptr failure;
+        try {
+            co_await db(target.context).in_transaction([&](ruvia::db_transaction& tx) -> ruvia::task<void> {
+                prepared.reset();
+                businessFailure.reset();
+                if (const auto* id = std::get_if<CommitId*>(&target.witness)) {
+                    **id = {};
+                }
+                auto outcome = co_await write(tx);
+                if (!outcome) {
+                    businessFailure.emplace(std::move(outcome.error()));
+                    co_await tx.rollback();
+                    co_return;
+                }
+                if constexpr (std::is_void_v<ValueType>) {
+                    prepared.emplace(true);
+                } else {
+                    prepared.emplace(std::move(*outcome));
+                }
+            },
+                                                       options);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        if (failure) {
+            if (prepared && commitUncertain(failure) && co_await awaitSettlement(target)) {
+                signal();
+            }
+            std::rethrow_exception(failure);
+        }
+        if (businessFailure) {
+            co_return service::common::err(std::move(*businessFailure));
+        }
+        if constexpr (OnSuccess) {
             signal();
         }
-        std::rethrow_exception(failure);
-    }
-    if constexpr (OnSuccess) {
-        signal();
-    }
-    if constexpr (!std::is_void_v<Result>) {
-        co_return std::move(*prepared);
+        if constexpr (std::is_void_v<ValueType>) {
+            co_return RawResult{};
+        } else {
+            co_return std::move(*prepared);
+        }
+    } else {
+        std::optional<std::conditional_t<std::is_void_v<RawResult>, bool, RawResult>> prepared;
+        const auto signal = [&] {
+            if constexpr (std::is_void_v<RawResult>) {
+                notify();
+            } else {
+                notify(std::as_const(*prepared));
+            }
+        };
+        std::exception_ptr failure;
+        try {
+            co_await db(target.context).in_transaction([&](ruvia::db_transaction& tx) -> ruvia::task<void> {
+                prepared.reset();
+                if (const auto* id = std::get_if<CommitId*>(&target.witness)) {
+                    **id = {};
+                }
+                if constexpr (std::is_void_v<RawResult>) {
+                    co_await write(tx);
+                    prepared.emplace(true);
+                } else {
+                    prepared.emplace(co_await write(tx));
+                }
+            },
+                                                       options);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        if (failure) {
+            if (prepared && commitUncertain(failure) && co_await awaitSettlement(target)) {
+                signal();
+            }
+            std::rethrow_exception(failure);
+        }
+        if constexpr (OnSuccess) {
+            signal();
+        }
+        if constexpr (!std::is_void_v<RawResult>) {
+            co_return std::move(*prepared);
+        }
     }
 }
 } // namespace detail

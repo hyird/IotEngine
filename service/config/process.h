@@ -36,6 +36,10 @@ struct ProcessConfig final {
     std::string publicIpEndpoint;
     std::string internalMetricsToken;
     std::string secretKey;
+    std::string jwtAccessSecret;
+    std::string jwtRefreshSecret;
+    std::chrono::seconds jwtExpiresIn{ std::chrono::hours(1) };
+    std::chrono::seconds jwtRefreshExpiresIn{ std::chrono::hours(24 * 30) };
     std::optional<std::string> initialAdminPassword;
 
     static std::string requiredSecret(const ruvia::env& env, std::string_view name, std::size_t minLength = 32) {
@@ -170,17 +174,17 @@ struct ProcessConfig final {
             }
         }
         if (requireRuntimeSecrets) {
-            const auto accessSecret = requiredSecret(env, "JWT_SECRET", 32);
-            const auto refreshSecret = requiredSecret(env, "JWT_REFRESH_SECRET", 32);
-            if (accessSecret == refreshSecret) {
+            config.jwtAccessSecret = requiredSecret(env, "JWT_SECRET", 32);
+            config.jwtRefreshSecret = requiredSecret(env, "JWT_REFRESH_SECRET", 32);
+            if (config.jwtAccessSecret == config.jwtRefreshSecret) {
                 throw std::invalid_argument("JWT_REFRESH_SECRET must differ from JWT_SECRET");
             }
             config.secretKey = requiredSecret(env, "IOT_SECRET_KEY", 32);
             if (const auto expires = env.get("JWT_EXPIRES_IN"); expires && !expires->empty()) {
-                (void)service::utils::parsePositiveDuration(*expires, "JWT_EXPIRES_IN");
+                config.jwtExpiresIn = service::utils::parsePositiveDuration(*expires, "JWT_EXPIRES_IN");
             }
             if (const auto refreshExpires = env.get("JWT_REFRESH_EXPIRES_IN"); refreshExpires && !refreshExpires->empty()) {
-                (void)service::utils::parsePositiveDuration(*refreshExpires, "JWT_REFRESH_EXPIRES_IN");
+                config.jwtRefreshExpiresIn = service::utils::parsePositiveDuration(*refreshExpires, "JWT_REFRESH_EXPIRES_IN");
             }
         } else if (const auto key = env.get("IOT_SECRET_KEY"); key && !key->empty()) {
             if (key->size() < 32) {

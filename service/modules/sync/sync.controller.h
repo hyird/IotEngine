@@ -26,30 +26,27 @@ class SyncController final {
   private:
     ruvia::task<ruvia::http_response> rules(ruvia::buffered_context& c, const SyncListQuery& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json(service::common::ok<SyncRulePageResponse>(co_await SyncRuleService::list(request, query)));
+        co_return service::common::respondOk<SyncRulePageResponse>(c, co_await SyncRuleService::list(request, query));
     }
 
     ruvia::task<ruvia::http_response> points(ruvia::buffered_context& c, const SyncPointQuery& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json(service::common::ok<SyncPointsResponse>(co_await SyncRuleService::points(request, query.get<"deviceId">().view())));
+        co_return service::common::respondOk<SyncPointsResponse>(c, co_await SyncRuleService::points(request, query.get<"deviceId">().view()));
     }
 
     ruvia::task<ruvia::http_response> create(ruvia::buffered_context& c, const SyncRuleInput& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await SyncRuleService::create(request, body);
-        co_return c.json(service::common::operation("操作成功"));
+        co_return service::common::respondOperation(c, co_await SyncRuleService::create(request, body), "操作成功");
     }
 
     ruvia::task<ruvia::http_response> update(ruvia::buffered_context& c, const SyncIdParams& params, const SyncRuleInput& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await SyncRuleService::update(request, params.get<"id">().view(), body);
-        co_return c.json(service::common::operation("操作成功"));
+        co_return service::common::respondOperation(c, co_await SyncRuleService::update(request, params.get<"id">().view(), body), "操作成功");
     }
 
     ruvia::task<ruvia::http_response> remove(ruvia::buffered_context& c, const SyncIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await SyncRuleService::remove(request, params.get<"id">().view());
-        co_return c.json(service::common::operation("操作成功"));
+        co_return service::common::respondOperation(c, co_await SyncRuleService::remove(request, params.get<"id">().view()), "操作成功");
     }
 };
 } // namespace service::sync

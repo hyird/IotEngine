@@ -19,13 +19,12 @@
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
+#include "service/entities/device.entity.h"
+#include "service/entities/link.entity.h"
+#include "service/entities/protocol.entity.h"
 #include "service/features/collector/collector.types.h"
 #include "service/features/configuration/configuration.entity.h"
 #include "service/features/configuration/configuration.types.h"
-#include "service/modules/device/device.tables.entity.h"
-#include "service/modules/edge_node/edge_node.tables.entity.h"
-#include "service/modules/link/link.tables.entity.h"
-#include "service/modules/protocol/protocol.tables.entity.h"
 
 namespace service::configuration {
 
@@ -41,14 +40,14 @@ std::uint16_t port(std::string_view value) noexcept;
 ruvia::db_expr defaultText(const ruvia::db_expr& object, std::string_view key, std::string_view fallback = "");
 
 template <typename Executor>
-void selectDeviceModels(ruvia::db_query_builder<service::device::entities::DeviceEntity, Executor>& deviceQueryBuilder);
+void selectDeviceModels(ruvia::db_query_builder<service::entities::DeviceEntity, Executor>& deviceQueryBuilder);
 
 } // namespace detail
 
 // 设备参数与协议默认值的唯一数据库投影；调用方追加真实执行上下文的筛选。
 template <typename Database>
 auto deviceModelsQuery(Database&& database) {
-    auto deviceQueryBuilder = database.template repository<service::device::entities::DeviceEntity>().query_builder("d");
+    auto deviceQueryBuilder = database.template repository<service::entities::DeviceEntity>().query_builder("d");
     detail::selectDeviceModels(deviceQueryBuilder);
     return deviceQueryBuilder;
 }
@@ -67,9 +66,9 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
     if (devices.empty()) {
         co_return devices;
     }
-    using Source = service::device::entities::ExternalIoSourceEntity;
-    using Binding = service::device::entities::ExternalIoBindingEntity;
-    using Protocol = service::protocol::entities::ProtocolConfigEntity;
+    using Source = service::entities::ExternalIoSourceEntity;
+    using Binding = service::entities::ExternalIoBindingEntity;
+    using Protocol = service::entities::ProtocolConfigEntity;
     std::vector<std::string_view> ids;
     ids.reserve(devices.size());
     std::map<std::string_view, DeviceModel*, std::less<>> byId;
@@ -108,9 +107,9 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
 // Collector 执行边界：停用设备/链路/模型不参与采集；Edge 则必须下发 enabled=false。
 template <typename Database>
 ruvia::task<std::vector<service::collector::DeviceDefinition>> loadDeviceDefinitions(Database& db, std::string_view deviceId = {}) {
-    using Device = service::device::entities::DeviceEntity;
-    using Link = service::link::entities::LinkEntity;
-    using Model = service::device::entities::DeviceModelEntity;
+    using Device = service::entities::DeviceEntity;
+    using Link = service::entities::LinkEntity;
+    using Model = service::entities::DeviceModelEntity;
     auto query = deviceModelsQuery(db);
     query.and_where(Link::column<"execution">("l") == "collector")
         .and_where(Device::column<"status">("d") == "enabled")

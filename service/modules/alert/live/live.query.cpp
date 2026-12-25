@@ -44,16 +44,23 @@ std::vector<LiveChannel> AlertLiveQuery::channels() & {
     return channels;
 }
 
-ruvia::task<std::string> AlertLiveQuery::snapshot(RequestContext& request) {
-    co_await service::middleware::requirePermission(request, "iot:alert:query");
+ruvia::task<service::common::Result<std::string>> AlertLiveQuery::snapshot(RequestContext& request) {
+    if (auto allowed = co_await service::middleware::requirePermission(request, "iot:alert:query"); !allowed) {
+        co_return service::common::err(std::move(allowed.error()));
+    }
     auto page = co_await AlertRecordService::page(request, parameters_);
-    auto payload = records_.assignPage(std::move(page.rows), page.total, LiveCollection::Pagination{ parameters_.get<"page">(), parameters_.get<"pageSize">() });
-    visibleIds_ = std::move(page.visibleIds);
+    if (!page) {
+        co_return service::common::err(std::move(page.error()));
+    }
+    auto payload = records_.assignPage(std::move(page->rows), page->total, LiveCollection::Pagination{ parameters_.get<"page">(), parameters_.get<"pageSize">() });
+    visibleIds_ = std::move(page->visibleIds);
     co_return payload;
 }
 
-ruvia::task<std::optional<std::string>> AlertLiveQuery::update(RequestContext& request, const ChangeSet& changes) {
-    co_await service::middleware::requirePermission(request, "iot:alert:query");
+ruvia::task<service::common::Result<std::optional<std::string>>> AlertLiveQuery::update(RequestContext& request, const ChangeSet& changes) {
+    if (auto allowed = co_await service::middleware::requirePermission(request, "iot:alert:query"); !allowed) {
+        co_return service::common::err(std::move(allowed.error()));
+    }
     AlertRecordChanges affected;
     const ChangeSet::Ids noRecords;
     const auto* requested = &noRecords;
@@ -61,7 +68,11 @@ ruvia::task<std::optional<std::string>> AlertLiveQuery::update(RequestContext& r
         // A membership change may remove visible rows or reveal records
         // outside the old window, even if no alert itself changed.
         if (!ids || name == topic::kDeviceAccess) {
-            co_return co_await snapshot(request);
+            auto full = co_await snapshot(request);
+            if (!full) {
+                co_return service::common::err(std::move(full.error()));
+            }
+            co_return std::optional<std::string>(std::move(*full));
         }
         if (name == topic::kAlert) {
             requested = &*ids;
@@ -73,25 +84,38 @@ ruvia::task<std::optional<std::string>> AlertLiveQuery::update(RequestContext& r
         }
     }
     auto changed = co_await AlertRecordService::rows(request, parameters_, affected, visibleIds_);
+    if (!changed) {
+        co_return service::common::err(std::move(changed.error()));
+    }
     // Related rows are present by construction; only direct record changes can remove an id.
-    auto answer = records_.answer(*requested, std::move(changed));
+    auto answer = records_.answer(*requested, std::move(*changed));
     if (answer.outcome == LiveCollection::Outcome::Snapshot) {
-        co_return co_await snapshot(request);
+        auto full = co_await snapshot(request);
+        if (!full) {
+            co_return service::common::err(std::move(full.error()));
+        }
+        co_return std::optional<std::string>(std::move(*full));
     }
     if (answer.outcome == LiveCollection::Outcome::Unchanged) {
-        co_return std::nullopt;
+        co_return std::optional<std::string>{ std::nullopt };
     }
-    co_return std::move(answer.payload);
+    co_return std::optional<std::string>(std::move(answer.payload));
 }
 
-ruvia::task<std::string> AlertLiveQuery::stats(RequestContext& request) {
+ruvia::task<service::common::Result<std::string>> AlertLiveQuery::stats(RequestContext& request) {
     using namespace std::chrono;
     // Use the same UTC day for the query and its one-shot deadline. A read
     // spanning midnight must immediately catch up, not wait another day.
     const AlertStatsWindow window{ system_clock::now(), steady_clock::now() };
     nextDay_ = window.expires;
-    co_await service::middleware::requirePermission(request, "iot:alert:query");
-    co_return ruvia::to_json(service::common::jsonResponse(co_await AlertRecordService::stats(request, window.day)));
+    if (auto allowed = co_await service::middleware::requirePermission(request, "iot:alert:query"); !allowed) {
+        co_return service::common::err(std::move(allowed.error()));
+    }
+    auto document = co_await AlertRecordService::stats(request, window.day);
+    if (!document) {
+        co_return service::common::err(std::move(document.error()));
+    }
+    co_return ruvia::to_json(service::common::jsonResponse(std::move(*document)));
 }
 
 } // namespace service::alert

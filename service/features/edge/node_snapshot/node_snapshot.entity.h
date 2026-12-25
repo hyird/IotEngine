@@ -8,8 +8,8 @@
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 
+#include "service/entities/edge_node.entity.h"
 #include "service/features/edge/gateway/gateway.types.h"
-#include "service/modules/edge_node/edge_node.tables.entity.h"
 
 namespace service::edge::persistence {
 
@@ -17,7 +17,7 @@ RUVIA_DB_PROJECTION(CapabilityDelta, RUVIA_DB_COLUMN(new_session, bool), RUVIA_D
 
 // Hello 在节点行写入代次。等待行锁后 PostgreSQL 重新核对谓词，不能只在发 SQL 前读一次 Redis。
 inline ruvia::db_predicate helloEpoch(std::uint64_t epoch, std::string_view alias = {}) {
-    using Node = edge_node::entities::EdgeNodeEntity;
+    using Node = service::entities::EdgeNodeEntity;
     return ruvia::pg_expr::json_text_equals(Node::column<"capability">(alias).to_expr(), "helloEpoch", std::to_string(epoch));
 }
 

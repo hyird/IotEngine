@@ -25,6 +25,11 @@
 #include "service/common/messaging/envelope.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
+#include "service/entities/command.entity.h"
+#include "service/entities/device.entity.h"
+#include "service/entities/edge_node.entity.h"
+#include "service/entities/link.entity.h"
+#include "service/entities/vpn.entity.h"
 #include "service/features/edge/control/control.processor.h"
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/gateway/gateway.entity.h"
@@ -35,11 +40,6 @@
 #include "service/features/edge/terminal/terminal.processor.h"
 #include "service/features/packet_log/packet_log.processor.h"
 #include "service/infra/redis/commands.h"
-#include "service/modules/command/command.tables.entity.h"
-#include "service/modules/device/device.tables.entity.h"
-#include "service/modules/edge_node/edge_node.tables.entity.h"
-#include "service/modules/link/link.tables.entity.h"
-#include "service/modules/vpn/vpn.tables.entity.h"
 
 namespace service::edge::gateway {
 namespace {
@@ -58,8 +58,8 @@ ruvia::task<void> storeDebugPacket(ruvia::upgraded_context& c, std::string_view 
     const auto acquisitionId = protocol::debugAcquisitionId(nodeId, packet);
     const auto linkId = service::common::uuidText(packet.endpoint_id());
     const auto deviceId = packet.device_id().size() == 16 ? service::common::uuidText(packet.device_id()) : std::string{};
-    using Link = service::link::entities::LinkEntity;
-    using Node = service::edge_node::entities::EdgeNodeEntity;
+    using Link = service::entities::LinkEntity;
+    using Node = service::entities::EdgeNodeEntity;
     auto linkBuilder = db(c).repository<Link>().query_builder("link");
     linkBuilder.select({ Link::column<"debug_enabled">("link").select(), Node::column<"name">("node").as("node_name") })
         .join<Node>(ruvia::db_join_type::left, "node", Node::column<"id">("node") == Link::column<"edge_node_id">("link"))
@@ -71,7 +71,7 @@ ruvia::task<void> storeDebugPacket(ruvia::upgraded_context& c, std::string_view 
     const bool captureLink = link->get<"debug_enabled">() && !packet.device_only();
     bool captureDevice = false;
     if (!deviceId.empty()) {
-        using Device = service::device::entities::DeviceEntity;
+        using Device = service::entities::DeviceEntity;
         auto deviceBuilder = db(c).repository<Device>().query_builder();
         deviceBuilder.select({ Device::column<"debug_enabled">().select() })
             .where(Device::column<"id">() == deviceId && Device::column<"link_id">() == linkId && Device::column<"deleted_at">().is_null());
@@ -108,7 +108,7 @@ ruvia::task<void> storeDebugPacket(ruvia::upgraded_context& c, std::string_view 
 
 ruvia::task<void> saveLogResult(ruvia::upgraded_context& c, const ConnectionIdentity& identity, const pb::LogResult& result) {
     const auto& nodeId = identity.nodeId;
-    service::edge_node::entities::NodeResultRecord record;
+    service::entities::NodeResultRecord record;
     if (!result.SerializeToString(&record.protobufBytes)) {
         throw std::runtime_error("cannot serialize node log result");
     }
@@ -128,7 +128,7 @@ ruvia::task<void> saveLogResult(ruvia::upgraded_context& c, const ConnectionIden
 
 template <typename Result>
 ruvia::task<void> saveNodeResult(ruvia::upgraded_context& c, const ConnectionIdentity& identity, std::string key, const Result& result) {
-    service::edge_node::entities::NodeResultRecord record;
+    service::entities::NodeResultRecord record;
     if (!result.SerializeToString(&record.protobufBytes)) {
         throw std::runtime_error("cannot serialize node control result");
     }
@@ -142,7 +142,7 @@ ruvia::task<void> saveNodeResult(ruvia::upgraded_context& c, const ConnectionIde
 }
 
 ruvia::db_predicate pendingCommand(std::string_view operationId, std::string_view nodeId) {
-    using Operation = service::command::entities::CommandOperationEntity;
+    using Operation = service::entities::CommandOperationEntity;
     return Operation::column<"id">() == operationId &&
         Operation::column<"node_id">() == nodeId &&
         Operation::column<"sent_at">().is_null() &&
@@ -182,7 +182,7 @@ bool belongsTo(Queue queue, const pb::Envelope& envelope) {
 }
 
 ruvia::task<void> failUnsentIo(ruvia::web_worker_context& c, std::string_view nodeId, std::string_view lease, const pb::CommandRequest& command) {
-    using Task = service::edge_node::entities::EdgeTaskEntity;
+    using Task = service::entities::EdgeTaskEntity;
     using service::common::database::text;
     const auto body = Task::column<"request">().to_expr();
     auto failed = db(c).repository<Task>().update_builder();
@@ -203,7 +203,7 @@ ruvia::task<void> failUnsentIo(ruvia::web_worker_context& c, std::string_view no
 }
 
 ruvia::task<bool> claimIo(ruvia::upgraded_context& c, const ConnectionIdentity& identity, const pb::CommandRequest& command) {
-    using Task = service::edge_node::entities::EdgeTaskEntity;
+    using Task = service::entities::EdgeTaskEntity;
     if (!command.device_id().empty() || !command.external_io() || command.values_size() != 1 ||
         command.values(0).element_id() != command.node_io_channel() || command.values(0).expected().kind() != pb::VALUE_STRING) {
         co_return false;
@@ -242,7 +242,7 @@ ruvia::task<bool> claimIo(ruvia::upgraded_context& c, const ConnectionIdentity& 
 
 // 旧版本的网络和固件任务只把负载存入 Redis；有持久 delivery 的任务由 PG 出队。
 ruvia::task<bool> claimLegacyTask(ruvia::upgraded_context& c, const ConnectionIdentity& identity, const pb::Envelope& envelope) {
-    using Task = service::edge_node::entities::EdgeTaskEntity;
+    using Task = service::entities::EdgeTaskEntity;
     const auto& nodeId = identity.nodeId;
     const bool firmware = envelope.has_firmware_update_request();
     const auto& request = firmware ? envelope.firmware_update_request().request_id() : envelope.network_config_request().request_id();
@@ -273,7 +273,7 @@ ruvia::task<std::optional<std::int64_t>> claimCommand(
     std::string_view operationId,
     std::string_view nodeId
 ) {
-    using Operation = service::command::entities::CommandOperationEntity;
+    using Operation = service::entities::CommandOperationEntity;
     const auto deadline = Operation::column<"deadline">().to_expr();
     auto claimBuilder = db(context).repository<Operation>().update_builder();
     claimBuilder.set(Operation::column<"sent_at">().set_now())
@@ -290,8 +290,8 @@ ruvia::task<std::optional<FirmwareSource>> loadFirmwareSource(
     std::string_view requestId,
     const ConnectionIdentity& identity
 ) {
-    using Firmware = service::edge_node::entities::EdgeFirmwareEntity;
-    using Task = service::edge_node::entities::EdgeTaskEntity;
+    using Firmware = service::entities::EdgeFirmwareEntity;
+    using Task = service::entities::EdgeTaskEntity;
     using ruvia::db_data_type;
     using ruvia::db_expr;
     auto firmwareBuilder = db(context).repository<Task>().query_builder("task");
@@ -481,7 +481,7 @@ ruvia::task<GatewayProcessor::CommandHead> GatewayProcessor::commandHead(
     pb::Envelope envelope;
     if (protocol::decode(*head, envelope) && belongsTo(Queue::Command, envelope) &&
         envelope.command_request().command_id().size() == 16) {
-        using Operation = service::command::entities::CommandOperationEntity;
+        using Operation = service::entities::CommandOperationEntity;
         const auto id = service::common::uuidText(envelope.command_request().command_id());
         auto query = db(c).repository<Operation>().query_builder();
         query.where(pendingCommand(id, identity.nodeId));
@@ -537,11 +537,11 @@ ruvia::task<std::optional<QueuedEnvelope>> GatewayProcessor::takeQueuedEnvelope(
         if (request.request_id().size() != 16) {
             co_return result;
         }
-        using Task = service::edge_node::entities::EdgeTaskEntity;
+        using Task = service::entities::EdgeTaskEntity;
         const auto id = service::common::uuidText(request.request_id());
         const auto epoch = std::to_string(identity.epoch);
         const auto version = std::to_string(request.config_version());
-        using Peer = service::vpn::entities::VpnPeerEntity;
+        using Peer = service::entities::VpnPeerEntity;
         const auto body = Task::column<"request">("task").to_expr();
         ruvia::db_query peer;
         peer.select(Peer::column<"config_revision">("peer").to_expr())
@@ -650,7 +650,7 @@ ruvia::task<pb::FirmwareChunk> GatewayProcessor::firmwareChunk(
 }
 
 ruvia::task<Enrollment> GatewayProcessor::loadEnrollment(ruvia::upgraded_context& c, std::string_view imei, std::uint64_t epoch) {
-    using Node = service::edge_node::entities::EdgeNodeEntity;
+    using Node = service::entities::EdgeNodeEntity;
     auto query = db(c).repository<Node>().query_builder();
     query.select({ Node::column<"id">().select(), Node::column<"enrollment_status">().select() })
         .where(Node::column<"platform_id">() == std::string_view(c.worker_state<service::edge::config::PlatformIdentity>().id))
@@ -665,7 +665,7 @@ ruvia::task<Enrollment> GatewayProcessor::loadEnrollment(ruvia::upgraded_context
 }
 
 ruvia::task<std::int64_t> GatewayProcessor::databaseTimeMilliseconds(ruvia::upgraded_context& context) {
-    auto clock = db(context).repository<service::edge_node::entities::EdgeNodeEntity>().query_builder();
+    auto clock = db(context).repository<service::entities::EdgeNodeEntity>().query_builder();
     clock.from_nothing().select(epochMilliseconds(ruvia::pg_expr::clock_timestamp()), "now_ms");
     const auto milliseconds = co_await clock.get_scalar<std::int64_t>();
     if (!milliseconds) {
@@ -790,8 +790,8 @@ ruvia::task<std::optional<std::chrono::milliseconds>> GatewayProcessor::cleanupF
     co_await db(context).in_transaction([&cleanup](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         // 上传和复用也在这把事务锁下登记任务，取锁后再读引用，不能使用锁前的快照。
         co_await ruvia::pg_transaction(transaction).advisory_lock(message::lock::kFirmwareStorageClass, message::lock::kFirmwareStorageObject);
-        using Firmware = edge_node::entities::EdgeFirmwareEntity;
-        using Task = edge_node::entities::EdgeTaskEntity;
+        using Firmware = service::entities::EdgeFirmwareEntity;
+        using Task = service::entities::EdgeTaskEntity;
         using Expr = ruvia::db_expr;
         const auto id = Firmware::column<"id">("firmware").to_expr().cast(ruvia::db_data_type::text);
         const auto active = ruvia::pg_expr::filter(Expr::count(Task::column<"id">("task").to_expr()), Task::column<"status">("task").not_in({ "succeeded", "failed" }));

@@ -226,7 +226,7 @@ ruvia::task<ruvia::http_response> handleError(
 ) {
     const auto resolved = service::common::resolveError(c, info);
     const auto message = resolved.message().empty() ? std::string_view("请求失败") : resolved.message();
-    co_return c.json(service::common::error(service::middleware::requestErrorCode(c, resolved), message), { .status_ = resolved.status() });
+    co_return c.json(service::common::errorView(service::middleware::requestErrorCode(c, resolved), message), { .status_ = resolved.status() });
 }
 
 void startApplication(ruvia::application& app, ApplicationComponents& components) {
@@ -273,6 +273,7 @@ void configureServer(
     ruvia::application& app,
     service::config::ProcessConfig& process,
     const service::edge::config::Config& edge,
+    const service::vpn::config::Config& vpn,
     const std::shared_ptr<ApplicationComponents>& components
 ) {
     // 只扩大业务池，启动迁移和初始化仍使用单连接。
@@ -281,7 +282,7 @@ void configureServer(
         app.set_callbacks(ruvia::http_server_callbacks{ .access_ = &logAccess });
     }
     app.use<service::middleware::ValidationErrorCodeMiddleware<service::common::kValidationErrorCode>>();
-    service::assembly::installWorkerState(app, process, edge, components->links);
+    service::assembly::installWorkerState(app, process, edge, vpn, components->links);
     app.use_worker_state<service::middleware::AuthPort>(&service::auth::AuthController::port)
         .install(ruvia::use_db(std::move(process.database)))
         .install(ruvia::use_redis(std::move(process.redis)));
@@ -390,7 +391,7 @@ int main(int argc, char* argv[]) {
             components->links,
             policy
         );
-        configureServer(app, process, edge, components);
+        configureServer(app, process, edge, vpn, components);
         return 0;
     } catch (...) {
         std::cerr << "server failed: " << ruvia::exception_text(std::current_exception()) << '\n';

@@ -28,7 +28,8 @@ void requireCommandAuthenticationBeforeBinding() {
     require(missing.status().value() == 401, "command body was parsed before authentication");
     request.append_header("X-Access-Key", "first").append_header("x-access-key", "second");
     const auto result = app.dispatch(request);
-    require(result.status().value() == 401 && result.body() == "X-Access-Key 不能重复", "command accepted an ambiguous access key");
+    const auto body = ruvia::parse_json<service::common::ErrorResponse>(result.body());
+    require(result.status().value() == 401 && body && body->get<"code">() == 19010 && body->get<"message">()->view() == "X-Access-Key 不能重复", "command accepted an ambiguous access key");
 }
 
 void requirePersistedSecretAeadContracts() {

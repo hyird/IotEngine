@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/db_installer.h>
+#include <ruvia/db_executor.h>
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
@@ -20,6 +20,7 @@
 #include "service/common/command/command.message.h"
 #include "service/common/command/command.port.h"
 #include "service/common/http/http.h"
+#include "service/entities/command.entity.h"
 #include "service/modules/command/command.entity.h"
 #include "service/modules/command/command.error.h"
 #include "service/modules/device_access/device_access.service.h"
@@ -30,7 +31,7 @@ namespace service::command {
 namespace {
 
 template <typename Body>
-ruvia::model_array<ruvia::model_array<ruvia::model_string>> normalize(const Body& body) {
+service::common::Result<ruvia::model_array<ruvia::model_array<ruvia::model_string>>> normalize(const Body& body) {
     const auto* elements = [&]() -> const ruvia::model_array<DeviceCommandElementBody>* {
         if constexpr (std::is_same_v<Body, SubmitCommandBody>) {
             return &body.template get<"elements">();
@@ -40,25 +41,25 @@ ruvia::model_array<ruvia::model_array<ruvia::model_string>> normalize(const Body
         }
     }();
     if (!elements || elements->empty() || elements->size() > 256) {
-        service::common::fail(kInvalidRequestErrorCode, "下发要素数量必须在 1 - 256 之间", 400);
+        return service::common::err(kInvalidRequestErrorCode, "下发要素数量必须在 1 - 256 之间", 400);
     }
     ruvia::model_array<ruvia::model_array<ruvia::model_string>> result;
     std::set<std::string_view> seenElementIds;
     result.reserve(elements->size());
     for (const auto& element : *elements) {
         if (!element.template get<"elementId">() || !element.template get<"value">()) {
-            service::common::fail(kInvalidRequestErrorCode, "下发要素参数不完整", 400);
+            return service::common::err(kInvalidRequestErrorCode, "下发要素参数不完整", 400);
         }
         const auto id = element.template get<"elementId">()->view();
         const auto value = element.template get<"value">()->view();
         if (!ruvia::uuid::try_parse(id)) {
-            service::common::fail(kInvalidRequestErrorCode, "下发要素 ID 必须是 UUID", 400);
+            return service::common::err(kInvalidRequestErrorCode, "下发要素 ID 必须是 UUID", 400);
         }
         if (!seenElementIds.emplace(id).second) {
-            service::common::fail(kInvalidRequestErrorCode, "下发要素不能重复", 400);
+            return service::common::err(kInvalidRequestErrorCode, "下发要素不能重复", 400);
         }
         if (value.empty() || value.size() > 4096) {
-            service::common::fail(kInvalidRequestErrorCode, "下发要素值长度必须在 1 - 4096 之间", 400);
+            return service::common::err(kInvalidRequestErrorCode, "下发要素值长度必须在 1 - 4096 之间", 400);
         }
         auto& pair = result.emplace_back();
         pair.reserve(2);
@@ -69,16 +70,20 @@ ruvia::model_array<ruvia::model_array<ruvia::model_string>> normalize(const Body
 }
 
 // HTTP 层只校验与归一化请求；幂等、持久化与编译由 command.submit 唯一实现完成。
-template <typename Context, typename Body>
-ruvia::task<DeviceCommandCreateDto>
-enqueueDevice(Context& context, std::string_view deviceId, const Body& body, std::string submittedBy) {
+template <typename Body>
+ruvia::task<service::common::Result<DeviceCommandCreateDto>>
+enqueueDevice(service::middleware::RequestContext& context, std::string_view deviceId, const Body& body, std::string submittedBy) {
     const auto& keyField = body.template get<"idempotencyKey">();
     if (!keyField || !ruvia::uuid::try_parse(keyField->view())) {
-        service::common::fail(kInvalidRequestErrorCode, "idempotency_key 必须是 UUID", 400);
+        co_return service::common::err(kInvalidRequestErrorCode, "idempotency_key 必须是 UUID", 400);
     }
     const auto& mqttMessage = body.template get<"mqttMessageId">();
     if (mqttMessage && !ruvia::uuid::try_parse(mqttMessage->view())) {
-        service::common::fail(kInvalidRequestErrorCode, "控制消息 ID 必须是 UUID", 400);
+        co_return service::common::err(kInvalidRequestErrorCode, "控制消息 ID 必须是 UUID", 400);
+    }
+    auto normalized = normalize(body);
+    if (!normalized) {
+        co_return service::common::err(std::move(normalized.error()));
     }
     service::message::command::SubmitRequest request;
     request.set<"actor">(submittedBy);
@@ -88,14 +93,20 @@ enqueueDevice(Context& context, std::string_view deviceId, const Body& body, std
     if (mqttMessage) {
         request.set<"mqttMessageId">(mqttMessage->view());
     }
-    request.set<"elements">(normalize(body));
-    const service::message::command::SubmitResult submitted = co_await service::common::requirePort<service::common::CommandDispatchPort>(context, "Command dispatch port is not registered")
-                                                                  .submit(service::common::connectionContext(context), request);
-    if (submitted.get<"commandIds">().empty()) {
-        service::common::fail(service::common::kBadGatewayErrorCode, "Invalid command submission result", 502);
+    request.set<"elements">(std::move(*normalized));
+    const auto& dispatchPort = context.worker_state<service::common::CommandDispatchPort>();
+    if (!dispatchPort) {
+        co_return service::common::err(service::common::kServiceUnavailableErrorCode, "Command dispatch port is not registered", 503);
+    }
+    auto submitted = co_await dispatchPort.submit(service::common::connectionContext(context), request);
+    if (!submitted) {
+        co_return service::common::err(std::move(submitted.error()));
+    }
+    if (submitted->template get<"commandIds">().empty()) {
+        co_return service::common::err(service::common::kBadGatewayErrorCode, "Invalid command submission result", 502);
     }
     ruvia::model_boxed_array<ruvia::model_string> ids;
-    for (const auto& id : submitted.get<"commandIds">()) {
+    for (const auto& id : submitted->template get<"commandIds">()) {
         ids.emplace_back(id.view());
     }
     DeviceCommandCreateDto result;
@@ -105,38 +116,44 @@ enqueueDevice(Context& context, std::string_view deviceId, const Body& body, std
 
 } // namespace
 
-ruvia::task<DeviceCommandCreateDto> CommandService::create(
+ruvia::task<service::common::Result<DeviceCommandCreateDto>> CommandService::create(
     service::middleware::RequestContext& context,
     std::string_view deviceId,
     const SubmitCommandBody& body
 ) {
-    co_await service::device::DeviceAccessService::requireCommand(context, deviceId);
+    if (auto allowed = co_await service::device::DeviceAccessService::requireCommand(context, deviceId); !allowed) {
+        co_return service::common::err(std::move(allowed.error()));
+    }
     co_return co_await enqueueDevice(context, deviceId, body, context.userId);
 }
 
-ruvia::task<DeviceCommandCreateDto> CommandService::createExternal(
-    ruvia::context& context,
+ruvia::task<service::common::Result<DeviceCommandCreateDto>> CommandService::createExternal(
+    service::middleware::RequestContext& context,
     std::string_view deviceId,
     const DeviceCommandBody& body,
     std::string_view accessKeyId
 ) {
-    co_await service::device::DeviceAccessService::requireRemoteControl(ruvia::db(context), deviceId);
+    if (auto allowed = co_await service::device::DeviceAccessService::requireRemoteControl(db(context), deviceId); !allowed) {
+        co_return service::common::err(std::move(allowed.error()));
+    }
     co_return co_await enqueueDevice(context, deviceId, body, "access-key:" + std::string(accessKeyId));
 }
 
-ruvia::task<DeviceCommandStatusesDto> CommandService::statuses(
+ruvia::task<service::common::Result<DeviceCommandStatusesDto>> CommandService::statuses(
     service::middleware::RequestContext& context,
     std::string_view ids
 ) {
-    using Operation = service::command::entities::CommandOperationEntity;
-    co_await service::auth::AuthService::requirePermission(context, context.userId, "iot:device:command");
+    using Operation = service::entities::CommandOperationEntity;
+    if (auto allowed = co_await service::auth::AuthService::requirePermission(context, context.userId, "iot:device:command"); !allowed) {
+        co_return service::common::err(std::move(allowed.error()));
+    }
     std::vector<std::string_view> parsedIds;
     std::size_t offset = 0;
     for (;;) {
         const auto end = ids.find(',', offset);
         const auto id = ids.substr(offset, end == std::string_view::npos ? end : end - offset);
         if (!ruvia::uuid::try_parse(id) || parsedIds.size() >= 256) {
-            service::common::fail(kInvalidRequestErrorCode, "Invalid command ID list", 400);
+            co_return service::common::err(kInvalidRequestErrorCode, "Invalid command ID list", 400);
         }
         parsedIds.push_back(id);
         if (end == std::string_view::npos) {
@@ -174,7 +191,7 @@ ruvia::task<DeviceCommandStatusesDto> CommandService::statuses(
         const auto& commandId = row.get<"id">();
         const auto& deviceId = row.get<"device_id">();
         if (deviceId.empty()) {
-            service::common::fail(kInternalErrorCode, "下发状态数据无效", 500);
+            co_return service::common::err(kInternalErrorCode, "下发状态数据无效", 500);
         }
         if (std::find(deviceIds.begin(), deviceIds.end(), deviceId) == deviceIds.end()) {
             deviceIds.emplace_back(deviceId);
@@ -184,10 +201,12 @@ ruvia::task<DeviceCommandStatusesDto> CommandService::statuses(
     }
     for (const auto id : parsedIds) {
         if (!byId.contains(id)) {
-            service::common::fail(kNotFoundErrorCode, "下发记录不存在", 404);
+            co_return service::common::err(kNotFoundErrorCode, "下发记录不存在", 404);
         }
     }
-    co_await service::device::DeviceAccessService::requireAll(context, deviceIds, service::device::DeviceAccessLevel::operate);
+    if (auto allowed = co_await service::device::DeviceAccessService::requireAll(context, deviceIds, service::device::DeviceAccessLevel::operate); !allowed) {
+        co_return service::common::err(std::move(allowed.error()));
+    }
 
     ruvia::model_boxed_array<DeviceCommandStatusDto> statuses;
     statuses.reserve(parsedIds.size());
@@ -218,7 +237,7 @@ ruvia::task<DeviceCommandStatusesDto> CommandService::statuses(
         }
         auto stored = ruvia::parse_json<ruvia::model_array<message::command::StoredActualValue>>(row.get<"actual_values">());
         if (!stored) {
-            service::common::fail(kInternalErrorCode, "下发状态数据无效", 500);
+            co_return service::common::err(kInternalErrorCode, "下发状态数据无效", 500);
         }
         if (!stored->empty()) {
             const auto count = std::min(stored->size(), message::command::kMaxActualValues);

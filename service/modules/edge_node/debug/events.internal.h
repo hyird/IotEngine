@@ -15,6 +15,7 @@
 #include <ruvia/task.h>
 #include <ruvia/worker_ref.h>
 
+#include "service/common/http/http.h"
 #include "service/infra/worker/wake.h"
 
 // Edge debug WebSocket protocol: request envelope, per-connection state and
@@ -75,7 +76,7 @@ class ConnectionResource {
         : owner(std::move(owner)), permission(std::move(permission)), node(std::move(node)) {}
 
     virtual ~ConnectionResource() = default;
-    virtual ruvia::task<void> close(EventContext& context) = 0;
+    virtual ruvia::task<service::common::Result<void>> close(EventContext& context) = 0;
     const std::string owner;
     const std::string permission;
     const std::string node;
@@ -119,7 +120,7 @@ struct Operation final {
 template <typename Context>
 class EventRegistry final {
   public:
-    using Invoker = ruvia::task<EventResult> (*)(void*, Context&);
+    using Invoker = ruvia::task<service::common::Result<EventResult>> (*)(void*, Context&);
 
     void add(std::string_view name, void* handlers, Invoker invoke, EventPolicy policy = {}) {
         if (sealed_) {
@@ -147,15 +148,15 @@ class EventRegistry final {
         return found->second.policy;
     }
 
-    [[nodiscard]] ruvia::task<EventResult> invoke(Context& context) const {
+    [[nodiscard]] ruvia::task<service::common::Result<EventResult>> invoke(Context& context) const {
         if (!sealed_) {
             throw std::logic_error("event registration is not sealed");
         }
         const auto found = handlers_.find(context.request.event);
         if (found == handlers_.end()) {
-            throw EventError(10003, "事件不存在");
+            co_return service::common::err(10003, "事件不存在", 404);
         }
-        return found->second.invoke(found->second.handlers, context);
+        co_return co_await found->second.invoke(found->second.handlers, context);
     }
 
   private:

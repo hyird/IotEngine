@@ -4,6 +4,8 @@
 #include <chrono>
 #include <exception>
 #include <memory>
+#include <stdexcept>
+#include <system_error>
 #include <utility>
 
 #include <ruvia/blocking_pool.h>
@@ -58,8 +60,13 @@ ruvia::task<void> VpnHubProcessor::maintain(ruvia::web_worker_context& context, 
     while (co_await changes.next(stop, deadline)) {
         try {
             const auto status = co_await reconcile(context, stop, {}, true);
-            if (status.supported && !status.configured && status.code != "hub_config_missing") {
-                LOG_WARN << "VPN reconciliation is incomplete: " << status.code << ' ' << status.message;
+            if (!status) {
+                if (stop.stop_requested()) {
+                    break;
+                }
+                LOG_WARN << "VPN reconciliation failed: " << status.error().message;
+            } else if (status->supported && !status->configured && status->code != "hub_config_missing") {
+                LOG_WARN << "VPN reconciliation is incomplete: " << status->code << ' ' << status->message;
             }
         } catch (const std::exception& error) {
             if (stop.stop_requested()) {
@@ -73,7 +80,7 @@ ruvia::task<void> VpnHubProcessor::maintain(ruvia::web_worker_context& context, 
     }
 }
 
-ruvia::task<bool> VpnHubProcessor::claim(const ruvia::worker_ref& worker, Claim& turn, bool background, ruvia::stop_token stop) {
+ruvia::task<common::Result<bool>> VpnHubProcessor::claim(const ruvia::worker_ref& worker, Claim& turn, bool background, ruvia::stop_token stop) {
     const auto until = Clock::now() + std::chrono::seconds(10);
     while (!stop.stop_requested()) {
         ruvia::stop_token released;
@@ -103,46 +110,49 @@ ruvia::task<bool> VpnHubProcessor::claim(const ruvia::worker_ref& worker, Claim&
         co_return false;
     }
     request();
-    service::common::fail(21005, "VPN Hub reconciliation unavailable", 503);
+    co_return service::common::err(21005, "VPN Hub reconciliation unavailable", 503);
 }
 
-ruvia::task<void> VpnHubProcessor::syncEdgeRoutes(ruvia::context& context, const service::message::vpn::EdgeRouteSync& request, ruvia::stop_token stop) {
+ruvia::task<common::Result<void>> VpnHubProcessor::syncEdgeRoutes(ruvia::context& context, const service::message::vpn::EdgeRouteSync& request, ruvia::stop_token stop) {
     if (stop.stop_requested()) {
-        service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN background operation cancelled", 503);
+        co_return service::common::err(service::common::kServiceUnavailableErrorCode, "VPN background operation cancelled", 503);
     }
     if (!ruvia::uuid::try_parse(request.peerId) ||
         !ruvia::uuid::try_parse(request.networkId) ||
         !ruvia::uuid::try_parse(request.edgeNodeId) ||
         !ruvia::uuid::try_parse(request.actorId)) {
-        service::common::fail(10002, "VPN 路由同步请求无效", 400);
+        co_return service::common::err(10002, "VPN 路由同步请求无效", 400);
     }
-    co_await routes::syncEdgeRoutes(context, request);
+    co_return co_await routes::syncEdgeRoutes(context, request);
 }
 
 template <typename Context>
-ruvia::task<service::message::vpn::RuntimeStatus> VpnHubProcessor::reconcileStatus(Context& context, ruvia::stop_token stop) {
+ruvia::task<common::Result<service::message::vpn::RuntimeStatus>> VpnHubProcessor::reconcileStatus(Context& context, ruvia::stop_token stop) {
     // Even if the request was cancelled just after commit, claim() hands
     // the outstanding change to the local waiter instead of dropping it.
     const auto result = co_await reconcile(context, stop);
-    if (result.supported && !result.configured && result.code != "hub_config_missing") {
-        service::common::fail(21005, "VPN Hub reconciliation failed: " + result.message, 503);
+    if (!result) {
+        co_return service::common::err(result.error());
+    }
+    if (result->supported && !result->configured && result->code != "hub_config_missing") {
+        co_return service::common::err(21005, "VPN Hub reconciliation failed: " + result->message, 503);
     }
     service::message::vpn::RuntimeStatus status;
-    status.set<"platformSupported">(result.supported);
-    status.set<"configured">(result.configured);
-    status.set<"code">(result.code);
-    status.set<"message">(result.message);
-    status.set<"runtimePeerCount">(static_cast<std::int64_t>(result.peerCount));
+    status.set<"platformSupported">(result->supported);
+    status.set<"configured">(result->configured);
+    status.set<"code">(result->code);
+    status.set<"message">(result->message);
+    status.set<"runtimePeerCount">(static_cast<std::int64_t>(result->peerCount));
     co_return status;
 }
 
 ruvia::task<void> VpnHubProcessor::notifyEdgeCapability(ruvia::web_worker_context& context, const service::message::vpn::EdgeCapability& request, ruvia::stop_token stop) {
     if (stop.stop_requested()) {
-        service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN background operation cancelled", 503);
+        throw std::system_error(std::make_error_code(std::errc::operation_canceled), "VPN background operation cancelled");
     }
     if (!ruvia::uuid::try_parse(request.get<"nodeId">().view()) ||
         !service::common::wireguard::validManagedKey(request.get<"publicKey">().view())) {
-        service::common::fail(10002, "VPN Edge 能力通知无效", 400);
+        throw std::invalid_argument("VPN Edge 能力通知无效");
     }
     const std::string nodeId(request.get<"nodeId">().view());
     try {
@@ -155,10 +165,10 @@ ruvia::task<void> VpnHubProcessor::notifyEdgeCapability(ruvia::web_worker_contex
 
 ruvia::task<void> VpnHubProcessor::notifyEdgeConfigResult(ruvia::web_worker_context& context, const service::message::vpn::EdgeConfigResult& request, ruvia::stop_token stop) {
     if (stop.stop_requested()) {
-        service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN background operation cancelled", 503);
+        throw std::system_error(std::make_error_code(std::errc::operation_canceled), "VPN background operation cancelled");
     }
     if (!ruvia::uuid::try_parse(request.get<"peerId">().view())) {
-        service::common::fail(10002, "VPN Edge 配置结果无效", 400);
+        throw std::invalid_argument("VPN Edge 配置结果无效");
     }
     try {
         co_await edge_config::applyConfigResult(context, request);
@@ -179,24 +189,41 @@ ruvia::task<void> VpnHubProcessor::activateEdge(ruvia::web_worker_context& conte
     const auto peers = co_await routes::activateEdgePeers(context, nodeId, publicKey, sessionEpoch);
     if (!peers.empty()) {
         const auto status = co_await reconcile(context, context.stop_token(), { .activated = peers, .sessionEpoch = sessionEpoch });
-        if (status.supported && !status.configured && status.code != "hub_config_missing") {
+        if (!status) {
+            throw std::runtime_error(status.error().message);
+        }
+        if (status->supported && !status->configured && status->code != "hub_config_missing") {
             LOG_WARN << "VPN Hub reconciliation after edge capability of node " << nodeId
-                     << " is incomplete: " << status.code << ' ' << status.message;
+                     << " is incomplete: " << status->code << ' ' << status->message;
         }
     }
 }
 
 template <typename Context>
-ruvia::task<wireguard::RuntimeStatus> VpnHubProcessor::reconcile(Context& context, ruvia::stop_token stop, edge_config::Delivery delivery, bool background) {
+ruvia::task<common::Result<wireguard::RuntimeStatus>> VpnHubProcessor::reconcile(Context& context, ruvia::stop_token stop, edge_config::Delivery delivery, bool background) {
     Claim turn;
-    if (!co_await claim(context.worker(), turn, background, stop)) {
+    const auto claimed = co_await claim(context.worker(), turn, background, stop);
+    if (!claimed) {
+        co_return common::err(claimed.error());
+    }
+    if (!*claimed) {
         co_return wireguard::RuntimeStatus{};
     }
 
     wireguard::RuntimeStatus result;
+    std::optional<common::DomainError> domainFailure;
     std::exception_ptr failure;
     try {
-        if (turn.refresh || co_await peers::needsReconciliation(context, turn.deadlines)) {
+        bool shouldRun = turn.refresh;
+        if (!shouldRun) {
+            const auto needed = co_await peers::needsReconciliation(context, turn.deadlines);
+            if (!needed) {
+                domainFailure = needed.error();
+            } else {
+                shouldRun = *needed;
+            }
+        }
+        if (!domainFailure && shouldRun) {
             // 读取快照前先占用网络命名空间，避免旧快照覆盖新状态；不占用数据库连接。
             const wireguard::KernelReservation reservation;
             std::optional<wireguard::HubConfig> config;
@@ -217,17 +244,22 @@ ruvia::task<wireguard::RuntimeStatus> VpnHubProcessor::reconcile(Context& contex
                 }
             }
             auto demand = co_await peers::reclaimUnusedPeers(context);
-            turn.deadlines = std::move(demand.deadlines);
-            result = co_await peers::applyHub(context, config, fallback_, hubEnabled_, stop);
-            co_await edge_config::synchronizeEdgeDemand(context, demand, delivery);
+            if (!demand) {
+                domainFailure = std::move(demand.error());
+            } else {
+                turn.deadlines = std::move(demand->deadlines);
+                result = co_await peers::applyHub(context, config, fallback_, hubEnabled_, stop);
+                co_await edge_config::synchronizeEdgeDemand(context, *demand, delivery);
+            }
         }
     } catch (...) {
         failure = std::current_exception();
     }
 
-    if (failure || (result.supported && !result.configured && result.code != "hub_config_missing")) {
+    const bool failed = static_cast<bool>(failure) || domainFailure.has_value();
+    if (failed || (result.supported && !result.configured && result.code != "hub_config_missing")) {
         const auto now = Clock::now();
-        if (turn.deadlines.next() <= now || failure) {
+        if (turn.deadlines.next() <= now || failed) {
             // 复核失败可能已取走部分租约。退避后从持久状态恢复，不循环消费过期截止。
             turn.deadlines = {};
         }
@@ -247,21 +279,20 @@ ruvia::task<wireguard::RuntimeStatus> VpnHubProcessor::reconcile(Context& contex
     if (failure) {
         std::rethrow_exception(failure);
     }
+    if (domainFailure) {
+        co_return common::err(std::move(*domainFailure));
+    }
     co_return result;
 }
 
-template ruvia::task<service::message::vpn::RuntimeStatus> VpnHubProcessor::reconcileStatus(ruvia::context&, ruvia::stop_token);
-template ruvia::task<service::message::vpn::RuntimeStatus> VpnHubProcessor::reconcileStatus(ruvia::web_worker_context&, ruvia::stop_token);
+template ruvia::task<common::Result<service::message::vpn::RuntimeStatus>> VpnHubProcessor::reconcileStatus(ruvia::context&, ruvia::stop_token);
+template ruvia::task<common::Result<service::message::vpn::RuntimeStatus>> VpnHubProcessor::reconcileStatus(ruvia::web_worker_context&, ruvia::stop_token);
 
 namespace {
 
-template <typename Context>
-VpnHubProcessor& requireVpnHub(Context& context) {
-    const auto& hub = context.template worker_state<std::shared_ptr<VpnHubProcessor>>();
-    if (!hub) {
-        common::fail(common::kServiceUnavailableErrorCode, "VPN hub service is not initialized", 503);
-    }
-    return *hub;
+template <typename T>
+ruvia::task<common::Result<T>> unavailableVpnHub() {
+    co_return common::err(common::kServiceUnavailableErrorCode, "VPN hub service is not initialized", 503);
 }
 
 } // namespace
@@ -269,22 +300,46 @@ VpnHubProcessor& requireVpnHub(Context& context) {
 common::VpnControlPort controlPort() {
     return common::VpnControlPort{
         .trackReservation = [](ruvia::context& c, auto expiry) {
-            requireVpnHub(c).trackReservation(expiry);
+            if (const auto& hub = c.worker_state<std::shared_ptr<VpnHubProcessor>>(); hub) {
+                hub->trackReservation(expiry);
+            } else {
+                LOG_WARN << "VPN hub service is not initialized";
+            }
         },
         .syncEdgeRoutes = [](ruvia::context& c, const message::vpn::EdgeRouteSync& req) {
-            return requireVpnHub(c).syncEdgeRoutes(c, req, c.stop_token());
+            const auto& hub = c.worker_state<std::shared_ptr<VpnHubProcessor>>();
+            if (!hub) {
+                return unavailableVpnHub<void>();
+            }
+            return hub->syncEdgeRoutes(c, req, c.stop_token());
         },
         .reconcile = [](ruvia::context& c) {
-            return requireVpnHub(c).reconcileStatus(c, c.stop_token());
+            const auto& hub = c.worker_state<std::shared_ptr<VpnHubProcessor>>();
+            if (!hub) {
+                return unavailableVpnHub<service::message::vpn::RuntimeStatus>();
+            }
+            return hub->reconcileStatus(c, c.stop_token());
         },
         .reconcileFromWorker = [](ruvia::web_worker_context& c) {
-            return requireVpnHub(c).reconcileStatus(c, c.stop_token());
+            const auto& hub = c.worker_state<std::shared_ptr<VpnHubProcessor>>();
+            if (!hub) {
+                return unavailableVpnHub<service::message::vpn::RuntimeStatus>();
+            }
+            return hub->reconcileStatus(c, c.stop_token());
         },
         .notifyEdgeCapability = [](ruvia::web_worker_context& c, const message::vpn::EdgeCapability& req) {
-            return requireVpnHub(c).notifyEdgeCapability(c, req, c.stop_token());
+            const auto& hub = c.worker_state<std::shared_ptr<VpnHubProcessor>>();
+            if (!hub) {
+                throw std::runtime_error("VPN hub service is not initialized");
+            }
+            return hub->notifyEdgeCapability(c, req, c.stop_token());
         },
         .notifyEdgeConfigResult = [](ruvia::web_worker_context& c, const message::vpn::EdgeConfigResult& req) {
-            return requireVpnHub(c).notifyEdgeConfigResult(c, req, c.stop_token());
+            const auto& hub = c.worker_state<std::shared_ptr<VpnHubProcessor>>();
+            if (!hub) {
+                throw std::runtime_error("VPN hub service is not initialized");
+            }
+            return hub->notifyEdgeConfigResult(c, req, c.stop_token());
         },
     };
 }

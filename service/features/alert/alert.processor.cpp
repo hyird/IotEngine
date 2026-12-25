@@ -7,21 +7,23 @@
 
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/decimal_text.h>
+#include <ruvia/json_builder.h>
 
 #include "service/common/database/expression.h"
+#include "service/entities/alert.entity.h"
+#include "service/entities/device.entity.h"
+#include "service/entities/outbox.entity.h"
 #include "service/features/alert/alert.entity.h"
 #include "service/infra/worker/uuid_v7.h"
-#include "service/modules/alert/alert.tables.entity.h"
 #include "service/modules/alert/rule/rule.service.h"
-#include "service/modules/device/device.tables.entity.h"
 
 namespace service::alert {
 namespace {
 
-using RuleRow = entities::AlertRuleEntity;
-using Record = entities::AlertRecordEntity;
-using Device = device::entities::DeviceEntity;
-using Outbox = system::entities::OutboxEventEntity;
+using RuleRow = service::entities::AlertRuleEntity;
+using Record = service::entities::AlertRecordEntity;
+using Device = service::entities::DeviceEntity;
+using Outbox = service::entities::OutboxEventEntity;
 using Type = ruvia::db_data_type;
 using Expr = ruvia::db_expr;
 using Query = ruvia::db_query;
@@ -253,9 +255,6 @@ Conditions::Result Conditions::evaluate(const PointValues& sample, const PointVa
 namespace {
 
 RUVIA_MODEL(Detail, RUVIA_REQUIRED_FIELD(values, ruvia::model_map<message::telemetry::FramePoint>));
-RUVIA_MODEL(AlertSummary, RUVIA_REQUIRED_FIELD(id, ruvia::uuid), RUVIA_REQUIRED_FIELD(ruleId, ruvia::uuid), RUVIA_REQUIRED_FIELD(ruleName, ruvia::model_string), RUVIA_REQUIRED_FIELD(severity, ruvia::model_string), RUVIA_REQUIRED_FIELD(status, ruvia::model_string));
-RUVIA_MODEL(EventData, RUVIA_REQUIRED_FIELD(alert, AlertSummary), RUVIA_REQUIRED_FIELD(values, ruvia::json_value));
-RUVIA_MODEL(EventPayload, RUVIA_REQUIRED_FIELD(device_code, ruvia::model_string), RUVIA_REQUIRED_FIELD(data, EventData));
 
 ruvia::json_value detailOf(std::span<const telemetry::FramePtr> frames) {
     Detail detail;
@@ -392,18 +391,16 @@ void AlertBatch::add(Transition transition, const Rule& rule, std::string_view d
     const bool triggered = transition == Transition::trigger;
     const ruvia::uuid id{ infra::nextUuidV7(uuids_) };
     const std::string_view status = triggered ? "active" : "resolved";
-    EventPayload payload;
-    payload.set<"device_code">(deviceCode);
-    auto& data = payload.ensure<"data">();
-    data.ensure<"alert">().set<"id">(id).set<"ruleId">(ruvia::uuid{ rule.id }).set<"ruleName">(rule.name).set<"severity">(rule.severity).set<"status">(status);
-    data.set<"values">(detail.clone());
+    const auto payload = ruvia::mutable_json::object()
+                             .set("device_code", deviceCode)
+                             .set("data", ruvia::mutable_json::object().set("alert", ruvia::mutable_json::object().set("id", id.to_string()).set("ruleId", rule.id).set("ruleName", rule.name).set("severity", rule.severity).set("status", status)).set("values", ruvia::mutable_json(detail)));
     const auto position = transitions_[rule.id]++;
     if (position == waves_.size()) {
         waves_.emplace_back();
     }
     auto& wave = waves_[position];
     auto& row = (triggered ? wave.triggered : wave.resolved).emplace_back();
-    row.set<"id">(id).set<"event_id">(ruvia::uuid{ infra::nextUuidV7(uuids_) }).set<"rule_id">(ruvia::uuid{ rule.id }).set<"device_id">(ruvia::uuid{ deviceId }).set<"version">(rule.version).set<"severity">(rule.severity).set<"message">(rule.name + " 触发告警").set<"detail">(detail.clone()).set<"payload">(ruvia::json_value(payload)).set<"at">(nowMs).set<"occurred">(occurredAtMs);
+    row.set<"id">(id).set<"event_id">(ruvia::uuid{ infra::nextUuidV7(uuids_) }).set<"rule_id">(ruvia::uuid{ rule.id }).set<"device_id">(ruvia::uuid{ deviceId }).set<"version">(rule.version).set<"severity">(rule.severity).set<"message">(rule.name + " 触发告警").set<"detail">(detail.clone()).set<"payload">(payload.to_json_value()).set<"at">(nowMs).set<"occurred">(occurredAtMs);
 }
 
 std::int64_t AlertBatch::defer(DeferredRules& rules, std::int64_t retryAt, std::int64_t splitAt) const {

@@ -2,11 +2,11 @@
 
 #include <cstddef>
 #include <exception>
+#include <optional>
 #include <string>
 #include <utility>
 
-#include <ruvia/context.h>
-#include <ruvia/db_installer.h>
+#include <ruvia/db_executor.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
 
@@ -17,16 +17,17 @@ namespace service::system {
 
 class OperationsService final {
   public:
-    static ruvia::task<OperationsReadiness> readiness(ruvia::context& context) {
-        const auto& diagnostics = context.worker_state<common::DiagnosticsPort>();
+    static ruvia::task<OperationsReadiness> readiness(std::optional<ruvia::db_executor> database, std::optional<ruvia::redis_executor> redis, const common::DiagnosticsPort& diagnostics) {
         bool ready = false;
-        try {
-            const auto rows = co_await ruvia::db(context).query("SELECT 1");
-            co_await ruvia::redis(context).ping();
-            ready = !rows.empty();
-        } catch (const std::exception&) {
-            // 依赖不可用仍返回各 Worker 的诊断明细，HTTP 状态为 503。
-            ready = false;
+        if (database && redis) {
+            try {
+                const auto rows = co_await database->query("SELECT 1");
+                co_await redis->ping();
+                ready = !rows.empty();
+            } catch (const std::exception&) {
+                // 依赖不可用仍返回各 Worker 的诊断明细，HTTP 状态为 503。
+                ready = false;
+            }
         }
 
         bool degraded = false;
@@ -50,8 +51,7 @@ class OperationsService final {
         co_return result;
     }
 
-    static std::string metrics(const ruvia::context& context) {
-        const auto& diagnostics = context.worker_state<common::DiagnosticsPort>();
+    static std::string metrics(const common::DiagnosticsPort& diagnostics) {
         return diagnostics.metrics();
     }
 

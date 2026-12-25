@@ -8,6 +8,7 @@
 #include <ruvia/model_scalars.h>
 #include <ruvia/task.h>
 
+#include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
 #include "service/middleware/live/live.channel.h"
 #include "service/middleware/live/live.collection.h"
@@ -33,9 +34,9 @@ class AlertLiveQuery final {
     [[nodiscard]] std::vector<service::middleware::LiveChannel> channels() &;
 
   private:
-    ruvia::task<std::string> snapshot(service::middleware::RequestContext& request);
-    ruvia::task<std::optional<std::string>> update(service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes);
-    ruvia::task<std::string> stats(service::middleware::RequestContext& request);
+    ruvia::task<service::common::Result<std::string>> snapshot(service::middleware::RequestContext& request);
+    ruvia::task<service::common::Result<std::optional<std::string>>> update(service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes);
+    ruvia::task<service::common::Result<std::string>> stats(service::middleware::RequestContext& request);
 
     const AlertListQuery& parameters_;
     service::middleware::LiveCollection records_{ true };

@@ -18,6 +18,10 @@
 #include "service/common/http/http.h"
 #include "service/common/live/change.port.h"
 #include "service/common/messaging/envelope.h"
+#include "service/entities/device.entity.h"
+#include "service/entities/edge_node.entity.h"
+#include "service/entities/link.entity.h"
+#include "service/entities/outbox.entity.h"
 #include "service/features/configuration/configuration.processor.h"
 #include "service/features/edge/config_snapshot/config_snapshot.protocol.h"
 #include "service/features/edge/config_snapshot/revision.processor.h"
@@ -27,16 +31,12 @@
 #include "service/infra/database/commit.h"
 #include "service/infra/redis/commands.h"
 #include "service/infra/worker/uuid_v7.h"
-#include "service/modules/device/device.tables.entity.h"
-#include "service/modules/edge_node/edge_node.tables.entity.h"
-#include "service/modules/link/link.tables.entity.h"
-#include "service/modules/system/outbox/outbox.tables.entity.h"
 
 namespace service::edge {
 
 namespace {
-using Outbox = service::system::entities::OutboxEventEntity;
-using Revision = persistence::EdgeConfigRevisionEntity;
+using Outbox = service::entities::OutboxEventEntity;
+using Revision = service::entities::EdgeConfigRevisionEntity;
 
 // 同一节点的生成者先锁节点行。快照早于上一个已提交生成者时加锁会报序列化冲突并重试，
 // 因此版本号较大的快照内容不会更旧。
@@ -61,7 +61,7 @@ config::detail::Recovery config::detail::planRecovery(const persistence::Desired
 }
 
 ruvia::db_predicate config::detail::capabilityEnabled() {
-    return booleanText(ruvia::pg_expr::json_get_text(service::edge_node::entities::EdgeNodeEntity::column<"capability">().to_expr(), "deviceConfig")).is_true();
+    return booleanText(ruvia::pg_expr::json_get_text(service::entities::EdgeNodeEntity::column<"capability">().to_expr(), "deviceConfig")).is_true();
 }
 
 ruvia::db_expr config::detail::withConfig(const ruvia::db_expr& status, const ruvia::db_expr& fields) {
@@ -69,15 +69,15 @@ ruvia::db_expr config::detail::withConfig(const ruvia::db_expr& status, const ru
     return ruvia::pg_expr::jsonb_set(status, { "config" }, ruvia::pg_expr::json_concat(config, fields));
 }
 
-ruvia::task<std::string> ConfigSnapshotPublisher::stageSnapshot(ruvia::db_statement_runner database, service::common::UuidV7State& ids, std::string_view nodeId, std::string_view actorId, bool manual) {
+ruvia::task<common::Result<std::string>> ConfigSnapshotPublisher::stageSnapshot(ruvia::db_statement_runner database, service::common::UuidV7State& ids, std::string_view nodeId, std::string_view actorId, bool manual) {
     if (nodeId.empty()) {
         co_return std::string{};
     }
     if (!ruvia::uuid::try_parse(nodeId)) {
-        service::common::fail(17001, "边缘节点不存在", 404);
+        co_return service::common::err(17001, "边缘节点不存在", 404);
     }
     if (!ruvia::uuid::try_parse(actorId)) {
-        service::common::fail(10002, "invalid edge snapshot actor", 400);
+        co_return service::common::err(10002, "invalid edge snapshot actor", 400);
     }
     SnapshotRequest request;
     request.set<"actorId">(actorId).set<"manual">(manual);
@@ -85,7 +85,7 @@ ruvia::task<std::string> ConfigSnapshotPublisher::stageSnapshot(ruvia::db_statem
 }
 
 template <typename Context>
-ruvia::task<std::uint64_t> ConfigSnapshotPublisher::queueSnapshot(Context& c, std::string_view eventId) {
+ruvia::task<common::Result<std::uint64_t>> ConfigSnapshotPublisher::queueSnapshot(Context& c, std::string_view eventId) {
     Delivery delivery;
     co_await infra::database::commitAndNotify(
         infra::database::onRow<Outbox>(c, eventId),
@@ -107,13 +107,13 @@ ruvia::task<std::uint64_t> ConfigSnapshotPublisher::queueSnapshot(Context& c, st
         // failures. The outbox owner can acknowledge them; HTTP still sees 409.
         if constexpr (std::is_same_v<Context, ruvia::web_worker_context>) {
             if (delivery.claimed) {
-                co_return 0;
+                co_return std::uint64_t{ 0 };
             }
         }
         if (delivery.errorCode == 17011) {
-            service::common::fail(17011, "边缘节点未批准或不支持设备配置", 409);
+            co_return service::common::err(17011, "边缘节点未批准或不支持设备配置", 409);
         }
-        service::common::fail(17012, "节点配置无法下发，请查看配置状态中的原因", 409);
+        co_return service::common::err(17012, "节点配置无法下发，请查看配置状态中的原因", 409);
     }
     co_return delivery.revision;
 }
@@ -127,7 +127,7 @@ ruvia::task<bool> ConfigSnapshotPublisher::recover(ruvia::upgraded_context& c, s
     Delivery delivery;
     std::string eventId;
     co_await infra::database::commitAndNotify(
-        infra::database::onRow<service::edge_node::entities::EdgeNodeEntity>(c, nodeId),
+        infra::database::onRow<service::entities::EdgeNodeEntity>(c, nodeId),
         [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
             delivery = {};
             delivery.nodeId = nodeId;
@@ -188,10 +188,14 @@ ruvia::task<std::string> ConfigSnapshotPublisher::prepareRecovery(ruvia::upgrade
     }
     SnapshotRequest request;
     bindRevision(request, delivery);
-    co_return co_await insertRequest(ruvia::db_statement_runner(transaction), c.worker_state<service::common::UuidV7State>(), delivery.nodeId, request);
+    auto eventId = co_await insertRequest(ruvia::db_statement_runner(transaction), c.worker_state<service::common::UuidV7State>(), delivery.nodeId, request);
+    if (!eventId) {
+        co_return std::string{};
+    }
+    co_return std::move(*eventId);
 }
 
-ruvia::task<std::string> ConfigSnapshotPublisher::insertRequest(ruvia::db_statement_runner database, service::common::UuidV7State& ids, std::string_view nodeId, const SnapshotRequest& request) {
+ruvia::task<common::Result<std::string>> ConfigSnapshotPublisher::insertRequest(ruvia::db_statement_runner database, service::common::UuidV7State& ids, std::string_view nodeId, const SnapshotRequest& request) {
     using ruvia::db_data_type;
     using ruvia::db_expr;
     auto eventId = service::infra::nextUuidV7(ids);
@@ -213,13 +217,13 @@ ruvia::task<std::string> ConfigSnapshotPublisher::insertRequest(ruvia::db_statem
     source.select({ db_expr::value(eventId).cast(db_data_type::uuid), db_expr::value(service::common::kEdgeSnapshotEvent), db_expr::value("edge_node"), db_expr::value(nodeId), db_expr::value("sync"), db_expr::value(1), db_expr::value(payload).cast(db_data_type::jsonb), ruvia::pg_expr::clock_timestamp() + ruvia::pg_expr::call("make_interval", {}, delay) });
     if (request.get<"manual">().value_or(false)) {
         // 手动请求只有这一条 INSERT。用节点行作为提交回包丢失时的复查屏障。
-        using Node = service::edge_node::entities::EdgeNodeEntity;
+        using Node = service::entities::EdgeNodeEntity;
         source.from(Node::table_name()).where(Node::column<"id">() == nodeId).lock({ .mode_ = ruvia::db_row_lock::share });
     }
     ruvia::db_query insert;
     insert.insert_into(Outbox::table_name(), columns).insert_from(std::move(source));
     if (!(co_await database.execute(insert)).affected_rows()) {
-        service::common::fail(17001, "边缘节点不存在", 404);
+        co_return service::common::err(17001, "边缘节点不存在", 404);
     }
     co_return eventId;
 }
@@ -236,7 +240,7 @@ void ConfigSnapshotPublisher::bindRevision(SnapshotRequest& request, const Deliv
 }
 
 ruvia::task<void> ConfigSnapshotPublisher::lockNode(ruvia::db_transaction& transaction, std::string_view nodeId) {
-    using Node = service::edge_node::entities::EdgeNodeEntity;
+    using Node = service::entities::EdgeNodeEntity;
     auto lock = transaction.repository<Node>().query_builder();
     lock.select({ Node::column<"id">().select() }).where(Node::column<"id">() == nodeId).lock({ .mode_ = ruvia::db_row_lock::update });
     (void)co_await lock.get_scalar<std::string>();
@@ -475,7 +479,7 @@ ruvia::task<DecoderConfiguration> ConfigSnapshotPublisher::currentConfiguration(
 
             // Hello 报告的实际版本优先（可能尚无回执）；仅在找不到时选最后确认过的版本。
             // 不能把排队中的版本或恰好先补传的历史摘要当作当前配置。
-            using Node = service::edge_node::entities::EdgeNodeEntity;
+            using Node = service::entities::EdgeNodeEntity;
             const auto active = config::detail::lastActiveVersion(Node::column<"status">("n").to_expr());
             const auto matches = Revision::column<"revision">("r").to_expr() == active;
             auto query = transaction.repository<Revision>().query_builder("r");
@@ -497,12 +501,12 @@ ruvia::task<DecoderConfiguration> ConfigSnapshotPublisher::currentConfiguration(
 }
 
 ruvia::task<NodeConfiguration> ConfigSnapshotPublisher::loadConfiguration(ruvia::db_transaction& transaction, std::string_view nodeId, std::string_view capability) {
-    using Dtu = service::edge_node::entities::EdgeDtuEntity;
+    using Dtu = service::entities::EdgeDtuEntity;
     auto dtu = transaction.repository<Dtu>().query_builder();
     dtu.select({ Dtu::column<"wire_hex">().select() }).where(Dtu::column<"node_id">() == nodeId).order_by(Dtu::column<"channel_id">().asc());
     const auto channels = co_await dtu.get_scalars<std::string>();
-    using Link = service::link::entities::LinkEntity;
-    using Model = service::device::entities::DeviceModelEntity;
+    using Link = service::entities::LinkEntity;
+    using Model = service::entities::DeviceModelEntity;
     auto selection = service::configuration::deviceModelsQuery(transaction);
     selection.and_where(Link::column<"execution">("l") == "edge")
         .and_where(Link::column<"edge_node_id">("l") == nodeId)
@@ -521,8 +525,8 @@ ruvia::task<NodeConfiguration> ConfigSnapshotPublisher::loadConfiguration(ruvia:
     co_return rejected;
 }
 
-template ruvia::task<std::uint64_t> ConfigSnapshotPublisher::queueSnapshot(ruvia::context&, std::string_view);
-template ruvia::task<std::uint64_t> ConfigSnapshotPublisher::queueSnapshot(ruvia::web_worker_context&, std::string_view);
+template ruvia::task<common::Result<std::uint64_t>> ConfigSnapshotPublisher::queueSnapshot(ruvia::context&, std::string_view);
+template ruvia::task<common::Result<std::uint64_t>> ConfigSnapshotPublisher::queueSnapshot(ruvia::web_worker_context&, std::string_view);
 
 common::EdgeSnapshotPort snapshotPort() {
     return common::EdgeSnapshotPort{

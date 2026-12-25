@@ -41,12 +41,20 @@ std::string decodeHex(std::string_view text) {
 
 } // namespace
 
-MqttPreviewResult MqttPreviewService::previewMqtt(const common::MqttReportPort& mqtt, const common::DerivedPointPort& derived, const MqttPreviewBody& body) {
+service::common::Result<MqttPreviewResult> MqttPreviewService::previewMqtt(const common::MqttReportPort& mqtt, const common::DerivedPointPort& derived, const MqttPreviewBody& body) {
     try {
         const auto& rawConfig = body.get<"config">();
-        internal::validateCommonFields(rawConfig, true);
-        const auto selected = internal::validateMqtt(mqtt, rawConfig, &body);
-        (void)ProtocolDerivedService::validateDerivedPoints(derived, rawConfig);
+        if (auto commonValid = internal::validateCommonFields(rawConfig, true); !commonValid) {
+            return service::common::err(std::move(commonValid.error()));
+        }
+        const auto selectedResult = internal::validateMqtt(mqtt, rawConfig, &body);
+        if (!selectedResult) {
+            return service::common::err(selectedResult.error());
+        }
+        if (auto derivedValid = ProtocolDerivedService::validateDerivedPoints(derived, rawConfig); !derivedValid) {
+            return service::common::err(std::move(derivedValid.error()));
+        }
+        const auto& selected = *selectedResult;
         if (!selected) {
             throw std::invalid_argument("示例 Topic 未匹配上报消息");
         }
@@ -101,7 +109,7 @@ MqttPreviewResult MqttPreviewService::previewMqtt(const common::MqttReportPort& 
         result.set<"records">(std::move(output));
         return result;
     } catch (const std::invalid_argument& error) {
-        common::fail(kInvalidConfigErrorCode, error.what(), 400);
+        return common::err(kInvalidConfigErrorCode, error.what(), 400);
     }
 }
 

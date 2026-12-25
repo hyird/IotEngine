@@ -15,6 +15,8 @@
 #include <ruvia/http_client.h>
 #include <ruvia/redis_executor.h>
 
+#include "service/common/http/http.h"
+
 namespace service::middleware {
 
 // Authorization facts belong to one SSE connection, never to its Worker.
@@ -38,6 +40,11 @@ class AuthorizationCache final {
             Value value = co_await load();
             if (generation != generation_) {
                 continue;
+            }
+            if constexpr (service::common::kIsResult<Value>) {
+                if (!value) {
+                    co_return value;
+                }
             }
             values_.insert_or_assign(std::move(key), value);
             co_return value;
@@ -136,7 +143,7 @@ class RequestContext {
 // Bound by authentication middleware for this request only. The query runs
 // on the connection's Worker and owns no cross-request mutable state.
 struct AuthenticatedUserSnapshot {
-    std::function<ruvia::task<std::string>(RequestContext&)> query;
+    std::function<ruvia::task<service::common::Result<std::string>>(RequestContext&)> query;
 };
 
 } // namespace service::middleware

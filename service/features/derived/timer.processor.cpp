@@ -7,21 +7,22 @@
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_repository.h>
 
+#include "service/entities/device.entity.h"
+#include "service/entities/edge_node.entity.h"
+#include "service/entities/link.entity.h"
+#include "service/entities/protocol.entity.h"
+#include "service/entities/telemetry.entity.h"
 #include "service/features/derived/derived.processor.h"
-#include "service/modules/device/device.tables.entity.h"
-#include "service/modules/edge_node/edge_node.tables.entity.h"
-#include "service/modules/link/link.tables.entity.h"
-#include "service/modules/protocol/protocol.tables.entity.h"
 
 namespace service::derived {
 namespace {
 
-using StateRow = device::entities::TelemetryStateEntity;
-using Device = device::entities::DeviceEntity;
-using Link = link::entities::LinkEntity;
-using Model = protocol::entities::ProtocolConfigEntity;
-using Source = device::entities::ExternalIoSourceEntity;
-using Node = edge_node::entities::EdgeNodeEntity;
+using StateRow = service::entities::TelemetryStateEntity;
+using Device = service::entities::DeviceEntity;
+using Link = service::entities::LinkEntity;
+using Model = service::entities::ProtocolConfigEntity;
+using Source = service::entities::ExternalIoSourceEntity;
+using Node = service::entities::EdgeNodeEntity;
 using Type = ruvia::db_data_type;
 
 std::string currentIdentity(const persistence::CurrentConfiguration& row, std::string_view digest) {

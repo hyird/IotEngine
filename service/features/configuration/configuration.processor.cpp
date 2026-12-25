@@ -9,12 +9,12 @@
 
 #include "service/common/security/secret_key.h"
 #include "service/common/telemetry/defaults.h"
+#include "service/entities/device.entity.h"
+#include "service/entities/link.entity.h"
 #include "service/features/collector/collector.processor.h"
 #include "service/features/configuration/configuration.protocol.h"
 #include "service/features/derived/derived.protocol.h"
 #include "service/infra/logging/log.h"
-#include "service/modules/device/device.tables.entity.h"
-#include "service/modules/link/link.tables.entity.h"
 #include "service/utils/hex.h"
 
 namespace service::configuration {
@@ -90,11 +90,11 @@ std::uint16_t port(std::string_view value) noexcept {
 }
 
 template <typename Executor>
-void selectDeviceModels(ruvia::db_query_builder<service::device::entities::DeviceEntity, Executor>& deviceQueryBuilder) {
+void selectDeviceModels(ruvia::db_query_builder<service::entities::DeviceEntity, Executor>& deviceQueryBuilder) {
     using Type = ruvia::db_data_type;
-    using Device = service::device::entities::DeviceEntity;
-    using Link = service::link::entities::LinkEntity;
-    using Model = service::device::entities::DeviceModelEntity;
+    using Device = service::entities::DeviceEntity;
+    using Link = service::entities::LinkEntity;
+    using Model = service::entities::DeviceModelEntity;
 
     const auto parameters = Device::column<"protocol_params">("d").to_expr();
     const auto config = Model::column<"config">("p").to_expr();
@@ -109,8 +109,8 @@ void selectDeviceModels(ruvia::db_query_builder<service::device::entities::Devic
     deviceQueryBuilder.add_order_by(Device::column<"link_id">("d").asc()).add_order_by(Device::column<"id">("d").asc());
 }
 
-template void selectDeviceModels(ruvia::db_query_builder<service::device::entities::DeviceEntity>&);
-template void selectDeviceModels(ruvia::db_query_builder<service::device::entities::DeviceEntity, ruvia::db_transaction_operations>&);
+template void selectDeviceModels(ruvia::db_query_builder<service::entities::DeviceEntity>&);
+template void selectDeviceModels(ruvia::db_query_builder<service::entities::DeviceEntity, ruvia::db_transaction_operations>&);
 
 void applyExternalIo(DeviceModel& model) {
     auto parsedIo = ruvia::json_value::parse(model.externalIoConfig);
@@ -320,7 +320,7 @@ std::string decryptTargetMqttConfig(
 
 ruvia::task<collector::RuntimeSnapshot> loadRuntimeSnapshot(ruvia::db_transaction& db, std::string_view masterKey) {
     using Type = ruvia::db_data_type;
-    using Link = service::link::entities::LinkEntity;
+    using Link = service::entities::LinkEntity;
     using detail::defaultText;
     collector::RuntimeSnapshot snapshot;
     const auto endpoint = Link::column<"endpoint">("l").to_expr();

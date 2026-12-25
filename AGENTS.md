@@ -10,8 +10,8 @@
 - 模块化单体，按业务边界组织。`service/server.cpp` 是唯一启动入口。`service/assembly/` 创建 Worker、绑定端口，按依赖顺序启动组件，失败逆序回滚；常驻任务异常退出须撤销就绪。
 - `modules/`：管理 API。Controller 只管路由、参数和响应，`.service` 负责业务、授权和事务，`.query` 聚合实时查询。
 - `features/`：设备接入与后台任务。`.runtime` 管启停，`.processor` 管业务，`.transport` 管网络，`.protocol` 管编解码。
-- `common/` 放跨域契约（消息、端口、基础类型），`infra/` 放运行设施，`utils/` 放纯函数，三者不依赖业务。
-- 依赖单向：`features/` 可用 `modules/` 的 `.entity.h` 和 `.service.h`；`modules/` 只经 `common/` 的端口使用后台能力；`features/` 不引 `middleware/`。由[架构检查](tests/unit/architecture/architecture-test.cpp)保证。
+- `common/` 放跨域契约（消息、端口、基础类型），`entities/` 放全部表与 Redis 存储实体定义，`infra/` 放运行设施，`utils/` 放纯函数，四者不依赖业务。
+- 依赖单向：`features/` 可用 `modules/` 的 `.service.h`；`modules/` 与 `features/` 共用 `entities/`；`modules/` 只经 `common/` 的端口使用后台能力；`features/` 不引 `middleware/`；Controller 不直引 `entities/`。由[架构检查](tests/unit/architecture/architecture-test.cpp)保证。
 - 同一能力只留一条主链。至少两处真实复用才抽象，不写透传壳。业务计算接收输入、状态与配置，产出变更和待办；在边界统一执行 I/O，不把计算步骤拆成消息队列。
 - 配置变更时校验、编译、建索引，完整候选成功后替换不可变快照。失败保留旧版并报错。缓存不跨越版本、权限、租户或生命周期。
 
@@ -39,7 +39,7 @@
 ## 数据与接口
 
 - `service/config/migrations/` 从 `0001_initial` 起按版本追加，在 `service/config/schema.cpp` 顺序注册。不改已应用校验和、不清生产数据。运行期存储策略与迁移分离。
-- 每张表一份 `RUVIA_DB_ENTITY`，归所属模块，跨模块复用的放 `*.tables.entity.h`。优先用 Ruvia 查询构造，参数化，表达不了才写原生 SQL。
+- 每张表一份 `RUVIA_DB_ENTITY`（及 Redis `RUVIA_REDIS_ENTITY`），统一集中于 `service/entities/`；各业务域的 `*.entity.h` 仅保留私有查询投影与 SQL/Lua 模板。优先用 Ruvia 查询构造，参数化，表达不了才写原生 SQL。
 - 事务内只等本事务数据库操作。仅需恢复的外部动作写持久待办，提交后按原标识执行。不能幂等的设备命令遇到不确定结果标为 `UNKNOWN`，不自动重发。
 - 命令、权限、配置、告警、审计和可靠投递保留正常事务保障，不加应用层刷盘屏障。同步规则独立提交，成功即更新该规则基线，不等其他规则。
 - 仅需可靠外部动作时写 Outbox。应用提交后按实际变化直接激活后台处理并通知视图，不使用 PostgreSQL `LISTEN/NOTIFY` 或 Redis 作业中转。直接改库不保证实时生效，不用轮询补偿。

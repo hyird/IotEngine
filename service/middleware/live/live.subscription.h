@@ -32,6 +32,7 @@ class LiveSubscription final {
   public:
     LiveSubscription(
         ruvia::context& context,
+        std::shared_ptr<service::common::LivePort> hub,
         std::vector<std::string> topics,
         const std::vector<LiveChannel>& active,
         ruvia::stop_token cancellation

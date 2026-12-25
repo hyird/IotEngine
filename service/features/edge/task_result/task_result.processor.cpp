@@ -17,6 +17,7 @@
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
+#include <ruvia/json_builder.h>
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 
@@ -28,6 +29,11 @@
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
+#include "service/entities/command.entity.h"
+#include "service/entities/edge_node.entity.h"
+#include "service/entities/outbox.entity.h"
+#include "service/entities/protocol.entity.h"
+#include "service/entities/vpn.entity.h"
 #include "service/features/edge/config_snapshot/config_snapshot.entity.h"
 #include "service/features/edge/config_snapshot/config_snapshot.protocol.h"
 #include "service/features/edge/config_snapshot/revision.processor.h"
@@ -38,30 +44,17 @@
 #include "service/features/edge/task_result/task_result.entity.h"
 #include "service/infra/database/commit.h"
 #include "service/infra/worker/uuid_v7.h"
-#include "service/modules/command/command.tables.entity.h"
-#include "service/modules/edge_node/edge_node.tables.entity.h"
-#include "service/modules/protocol/protocol.tables.entity.h"
-#include "service/modules/system/outbox/outbox.tables.entity.h"
-#include "service/modules/vpn/vpn.tables.entity.h"
 
 namespace service::edge::projection {
 namespace {
 
-RUVIA_MODEL(
-    VpnTaskResult,
-    RUVIA_REQUIRED_FIELD(configVersion, std::uint64_t),
-    RUVIA_REQUIRED_FIELD(errorCode, ruvia::model_string),
-    RUVIA_REQUIRED_FIELD(errorMessage, ruvia::model_string)
-);
-
-RUVIA_MODEL(
-    FirmwareTaskResult,
-    RUVIA_REQUIRED_FIELD(state, ruvia::model_string),
-    RUVIA_REQUIRED_FIELD(message, ruvia::model_string),
-    RUVIA_REQUIRED_FIELD(progressPercent, std::uint32_t),
-    RUVIA_REQUIRED_FIELD(downloadedBytes, std::uint64_t),
-    RUVIA_REQUIRED_FIELD(totalBytes, std::uint64_t)
-);
+std::string vpnTaskReceiptJson(std::uint64_t configVersion, std::string_view errorCode, std::string_view errorMessage) {
+    return ruvia::mutable_json::object()
+        .set("configVersion", configVersion)
+        .set("errorCode", errorCode)
+        .set("errorMessage", errorMessage)
+        .to_json_string();
+}
 
 } // namespace
 
@@ -75,8 +68,8 @@ ruvia::task<void> VpnTaskEvents::expireVpn(
     if (!lease || *lease != identity.lease) {
         co_return;
     }
-    using Peer = service::vpn::entities::VpnPeerEntity;
-    using Task = service::edge_node::entities::EdgeTaskEntity;
+    using Peer = service::entities::VpnPeerEntity;
+    using Task = service::entities::EdgeTaskEntity;
     using service::common::database::text;
     const auto id = service::common::uuidText(requestIdBytes);
     const auto version = std::to_string(configVersion);
@@ -92,7 +85,7 @@ ruvia::task<void> VpnTaskEvents::expireVpn(
             ruvia::pg_expr::json_text_equals(request, "configVersion", version);
         ruvia::db_query target;
         target.select(ruvia::pg_expr::json_get_text(request, "peerId")).from(Task::table_name()).where(match);
-        using Node = service::edge_node::entities::EdgeNodeEntity;
+        using Node = service::entities::EdgeNodeEntity;
         auto current = transaction.repository<Peer>().query_builder("peer");
         current.select({ Peer::column<"id">("peer").select() })
             .join<Node>(ruvia::db_join_type::inner, "node", Node::column<"id">("node") == Peer::column<"edge_node_id">("peer"))
@@ -105,11 +98,7 @@ ruvia::task<void> VpnTaskEvents::expireVpn(
         if (!peer) {
             co_return false;
         }
-        VpnTaskResult receipt;
-        receipt.set<"configVersion">(configVersion)
-            .set<"errorCode">("timeout")
-            .set<"errorMessage">("VPN configuration receipt timed out");
-        const auto json = ruvia::to_json(receipt);
+        const auto json = vpnTaskReceiptJson(configVersion, "timeout", "VPN configuration receipt timed out");
         auto fail = transaction.repository<Task>().update_builder();
         fail.set(Task::column<"status">().set("failed"))
             .set(Task::column<"result">().set(ruvia::db_expr::value(json).cast(ruvia::db_data_type::jsonb)))
@@ -142,9 +131,9 @@ ruvia::task<void> VpnTaskEvents::expireVpn(
 }
 
 ruvia::task<bool> VpnTaskEvents::vpnNeedsRetry(ruvia::db_transaction& transaction, std::string_view nodeId, std::string_view epoch, std::string_view publicKey) {
-    using Peer = service::vpn::entities::VpnPeerEntity;
-    using Task = service::edge_node::entities::EdgeTaskEntity;
-    using Event = service::system::entities::OutboxEventEntity;
+    using Peer = service::entities::VpnPeerEntity;
+    using Task = service::entities::EdgeTaskEntity;
+    using Event = service::entities::OutboxEventEntity;
     using service::common::database::text;
     // An old failure is not a reason to replay the peer's newer configuration.
     const auto request = Task::column<"request">("task").to_expr();
@@ -176,7 +165,7 @@ ruvia::task<bool> VpnTaskEvents::vpnNeedsRetry(ruvia::db_transaction& transactio
 }
 
 ruvia::task<void> VpnTaskEvents::enqueueVpn(ruvia::upgraded_context& context, ruvia::db_transaction& transaction, std::string_view nodeId, std::string_view operation, std::string payload) {
-    using Event = service::system::entities::OutboxEventEntity;
+    using Event = service::entities::OutboxEventEntity;
     using service::common::database::text;
     const auto id = service::infra::nextUuidV7(context.worker_state<service::common::UuidV7State>());
     const std::array<std::string_view, 7> columns{ Event::column<"id">().name(), Event::column<"event_type">().name(), Event::column<"aggregate_type">().name(), Event::column<"aggregate_id">().name(), Event::column<"action">().name(), Event::column<"schema_version">().name(), Event::column<"payload">().name() };
@@ -191,32 +180,32 @@ ruvia::task<void> TaskResultProjection::confirmFirmwareReboot(ruvia::upgraded_co
     using service::common::database::text;
     ruvia::db_query target;
     target
-        .select({ service::edge_node::entities::EdgeTaskEntity::column<"id">("task").as("task_id"), service::edge_node::entities::EdgeFirmwareEntity::column<"id">("firmware").as("firmware_id") })
-        .from(service::edge_node::entities::EdgeTaskEntity::table_name(), "task")
-        .join(ruvia::db_join_type::inner, service::edge_node::entities::EdgeFirmwareEntity::table_name(), "firmware", service::edge_node::entities::EdgeFirmwareEntity::column<"id">("firmware").to_expr().cast(ruvia::db_data_type::text) == ruvia::pg_expr::json_get_text(service::edge_node::entities::EdgeTaskEntity::column<"request">("task").to_expr(), "firmware_id"))
-        .where(service::edge_node::entities::EdgeTaskEntity::column<"node_id">("task").to_expr() == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid))
-        .and_where(service::edge_node::entities::EdgeTaskEntity::column<"task_type">("task").to_expr() == ruvia::db_expr::value(std::string_view{ "firmware" }))
-        .and_where(service::edge_node::entities::EdgeTaskEntity::column<"status">("task").to_expr() == ruvia::db_expr::value(std::string_view{ "running" }))
-        .and_where(ruvia::pg_column<service::edge_node::entities::EdgeTaskEntity, "result">("task").json_text_equals("state", "flashing"))
-        .order_by(service::edge_node::entities::EdgeTaskEntity::column<"created_at">("task").to_expr(), ruvia::order_direction::desc)
+        .select({ service::entities::EdgeTaskEntity::column<"id">("task").as("task_id"), service::entities::EdgeFirmwareEntity::column<"id">("firmware").as("firmware_id") })
+        .from(service::entities::EdgeTaskEntity::table_name(), "task")
+        .join(ruvia::db_join_type::inner, service::entities::EdgeFirmwareEntity::table_name(), "firmware", service::entities::EdgeFirmwareEntity::column<"id">("firmware").to_expr().cast(ruvia::db_data_type::text) == ruvia::pg_expr::json_get_text(service::entities::EdgeTaskEntity::column<"request">("task").to_expr(), "firmware_id"))
+        .where(service::entities::EdgeTaskEntity::column<"node_id">("task").to_expr() == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid))
+        .and_where(service::entities::EdgeTaskEntity::column<"task_type">("task").to_expr() == ruvia::db_expr::value(std::string_view{ "firmware" }))
+        .and_where(service::entities::EdgeTaskEntity::column<"status">("task").to_expr() == ruvia::db_expr::value(std::string_view{ "running" }))
+        .and_where(ruvia::pg_column<service::entities::EdgeTaskEntity, "result">("task").json_text_equals("state", "flashing"))
+        .order_by(service::entities::EdgeTaskEntity::column<"created_at">("task").to_expr(), ruvia::order_direction::desc)
         .limit(1);
 
     ruvia::pg_query completed;
     const auto rebootedResult = ruvia::pg_expr::json_concat(
-        service::edge_node::entities::EdgeTaskEntity::column<"result">("task").to_expr(),
+        service::entities::EdgeTaskEntity::column<"result">("task").to_expr(),
         ruvia::pg_expr::jsonb_build_object({ text("state"), text("rebooted"), text("message"), text("firmware reboot confirmed"), text("softwareVersion"), text(softwareVersion) })
     );
-    completed.update(service::edge_node::entities::EdgeTaskEntity::table_name(), "task")
-        .set(service::edge_node::entities::EdgeTaskEntity::column<"status">().set(std::string_view{ "succeeded" }))
-        .set(service::edge_node::entities::EdgeTaskEntity::column<"result">().set(rebootedResult))
-        .set(service::edge_node::entities::EdgeTaskEntity::column<"updated_at">().set_now())
-        .set(service::edge_node::entities::EdgeTaskEntity::column<"completed_at">().set_now())
+    completed.update(service::entities::EdgeTaskEntity::table_name(), "task")
+        .set(service::entities::EdgeTaskEntity::column<"status">().set(std::string_view{ "succeeded" }))
+        .set(service::entities::EdgeTaskEntity::column<"result">().set(rebootedResult))
+        .set(service::entities::EdgeTaskEntity::column<"updated_at">().set_now())
+        .set(service::entities::EdgeTaskEntity::column<"completed_at">().set_now())
         .update_from("target")
-        .where(service::edge_node::entities::EdgeTaskEntity::column<"id">("task").to_expr() == ruvia::db_expr::table_column("target", "task_id"))
+        .where(service::entities::EdgeTaskEntity::column<"id">("task").to_expr() == ruvia::db_expr::table_column("target", "task_id"))
         .returning({ ruvia::db_expr::table_column("target", "firmware_id") });
 
-    auto recoveryBuilder = ruvia::db(context).template repository<service::edge_node::entities::EdgeFirmwareEntity>().update_builder("firmware");
-    ruvia::pg_write_query_builder(recoveryBuilder.with("target", target).with("completed", completed.query()).set(service::edge_node::entities::EdgeFirmwareEntity::column<"version">().set(ruvia::db_expr::value(std::string_view(softwareVersion)).cast(ruvia::db_data_type::text)))).update_from_cte("completed").builder().where(service::edge_node::entities::EdgeFirmwareEntity::column<"id">("firmware").to_expr() == ruvia::db_expr::table_column("completed", "firmware_id"));
+    auto recoveryBuilder = ruvia::db(context).template repository<service::entities::EdgeFirmwareEntity>().update_builder("firmware");
+    ruvia::pg_write_query_builder(recoveryBuilder.with("target", target).with("completed", completed.query()).set(service::entities::EdgeFirmwareEntity::column<"version">().set(ruvia::db_expr::value(std::string_view(softwareVersion)).cast(ruvia::db_data_type::text)))).update_from_cte("completed").builder().where(service::entities::EdgeFirmwareEntity::column<"id">("firmware").to_expr() == ruvia::db_expr::table_column("completed", "firmware_id"));
     if ((co_await recoveryBuilder.execute()).affected_rows() > 0) {
         context.worker_state<common::EdgeFirmwarePort>().scheduleFirmwareCleanup();
         common::changed(context, message::live::topic::kEdge, nodeId);
@@ -238,7 +227,7 @@ ruvia::task<void> updateControlTask(
     if (requestId.size() != 16) {
         co_return;
     }
-    using Task = service::edge_node::entities::EdgeTaskEntity;
+    using Task = service::entities::EdgeTaskEntity;
     using service::common::database::uuid;
     const auto& nodeId = identity.nodeId;
     const auto id = service::common::uuidText(requestId);
@@ -265,7 +254,7 @@ ruvia::task<void> TaskResultProjection::saveNetworkResult(
     const gateway::ConnectionIdentity& identity,
     const pb::NetworkConfigResult& result
 ) {
-    using Task = service::edge_node::entities::EdgeTaskEntity;
+    using Task = service::entities::EdgeTaskEntity;
     using service::common::database::boolean;
     using service::common::database::text;
     return updateControlTask(
@@ -303,7 +292,7 @@ ruvia::task<void> TaskResultProjection::saveModemResult(
         context,
         identity,
         result.request_id(),
-        service::edge_node::entities::EdgeTaskEntity::column<"task_type">() == "modem",
+        service::entities::EdgeTaskEntity::column<"task_type">() == "modem",
         status,
         ruvia::pg_expr::jsonb_build_object({ text("message"), text(result.message()), text("apn"), text(result.apn()) })
     );
@@ -319,7 +308,7 @@ ruvia::task<void> TaskResultProjection::savePlatformResult(
         context,
         identity,
         result.request_id(),
-        service::edge_node::entities::EdgeTaskEntity::column<"task_type">().in({ "platform_upsert", "platform_delete" }),
+        service::entities::EdgeTaskEntity::column<"task_type">().in({ "platform_upsert", "platform_delete" }),
         result.success() ? "succeeded" : "failed",
         ruvia::pg_expr::jsonb_build_object({ text("message"), text(result.message()) })
     );
@@ -344,9 +333,7 @@ ruvia::task<void> TaskResultProjection::saveVpnResult(
     const auto epoch = std::to_string(identity.epoch);
     const bool applied = result.applied();
     const std::string status = applied ? "succeeded" : "failed";
-    VpnTaskResult receipt;
-    receipt.set<"configVersion">(result.config_version()).set<"errorCode">(result.error_code()).set<"errorMessage">(result.error_message());
-    const auto json = ruvia::to_json(receipt);
+    const auto json = vpnTaskReceiptJson(result.config_version(), result.error_code(), result.error_message());
 
     struct Outcome {
         bool transitioned;
@@ -355,7 +342,7 @@ ruvia::task<void> TaskResultProjection::saveVpnResult(
 
     Outcome outcome{};
     const auto project = [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        using Task = service::edge_node::entities::EdgeTaskEntity;
+        using Task = service::entities::EdgeTaskEntity;
         const auto request = Task::column<"request">().to_expr();
         // Legacy tasks can predate session stamping. Once a claim has an
         // epoch, even a duplicate receipt must belong to that exact session.
@@ -396,7 +383,7 @@ ruvia::task<void> TaskResultProjection::saveVpnResult(
             outcome.enqueued = true;
         }
     };
-    co_await infra::database::commitAndNotify(infra::database::onRow<service::edge_node::entities::EdgeNodeEntity>(context, nodeId), project, [&] {
+    co_await infra::database::commitAndNotify(infra::database::onRow<service::entities::EdgeNodeEntity>(context, nodeId), project, [&] {
         if (outcome.enqueued) {
             common::vpnOutboxReady(context);
         }
@@ -411,7 +398,7 @@ ruvia::task<void> TaskResultProjection::saveFirmwareResult(
     const gateway::ConnectionIdentity& identity,
     const pb::FirmwareUpdateResult& result
 ) {
-    using Task = service::edge_node::entities::EdgeTaskEntity;
+    using Task = service::entities::EdgeTaskEntity;
     const auto& nodeId = identity.nodeId;
     if (result.request_id().size() != 16) {
         co_return;
@@ -437,12 +424,12 @@ ruvia::task<void> TaskResultProjection::saveFirmwareResult(
     } else if (result.state() == pb::FIRMWARE_UPDATE_FAILED) {
         state = "failed";
     }
-    FirmwareTaskResult receipt;
-    receipt.set<"state">(std::move(state))
-        .set<"message">(result.message())
-        .set<"progressPercent">(result.progress_percent())
-        .set<"downloadedBytes">(result.downloaded_bytes())
-        .set<"totalBytes">(result.total_bytes());
+    const auto receipt = ruvia::mutable_json::object()
+                             .set("state", std::move(state))
+                             .set("message", result.message())
+                             .set("progressPercent", static_cast<std::uint64_t>(result.progress_percent()))
+                             .set("downloadedBytes", result.downloaded_bytes())
+                             .set("totalBytes", result.total_bytes());
     const auto json = ruvia::to_json(receipt);
     auto queryBuilder = ruvia::db(context).repository<Task>().update_builder();
     // 升级前的任务没有投递代次；第一份合法进度就是它唯一的归属凭据。
@@ -472,8 +459,8 @@ ruvia::task<void> TaskResultProjection::saveConfigApplied(ruvia::upgraded_contex
         result.sha256().size() != ruvia::sha256_digest_size) {
         co_return;
     }
-    using Node = service::edge_node::entities::EdgeNodeEntity;
-    using Revision = service::edge::persistence::EdgeConfigRevisionEntity;
+    using Node = service::entities::EdgeNodeEntity;
+    using Revision = service::entities::EdgeConfigRevisionEntity;
     using ruvia::db_data_type;
     using ruvia::db_expr;
     using service::common::database::uuid;
@@ -516,8 +503,8 @@ ruvia::task<void> TaskResultProjection::saveConfigRejected(ruvia::upgraded_conte
     if (result.revision() == 0 || result.revision() > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
         co_return;
     }
-    using Revision = service::edge::persistence::EdgeConfigRevisionEntity;
-    using Node = service::edge_node::entities::EdgeNodeEntity;
+    using Revision = service::entities::EdgeConfigRevisionEntity;
+    using Node = service::entities::EdgeNodeEntity;
     const auto revision = static_cast<std::int64_t>(result.revision());
     const std::string reason = result.code() + ": " + result.message();
     auto rejected = ruvia::db(context).repository<Revision>().update_builder();
@@ -543,7 +530,7 @@ ruvia::task<void> TaskResultProjection::saveIoResult(ruvia::upgraded_context& co
     if (result.command_id().size() != 16 || !result.device_id().empty() || !protocol::persistableCommandResult(result.state(), result.write_ack_missing())) {
         throw std::runtime_error("invalid node IO result");
     }
-    using Task = service::edge_node::entities::EdgeTaskEntity;
+    using Task = service::entities::EdgeTaskEntity;
     const auto id = service::common::uuidText(result.command_id());
     std::string json;
     if (!google::protobuf::util::MessageToJsonString(result, &json).ok()) {
@@ -574,9 +561,9 @@ ruvia::task<std::optional<message::ParsedDeviceMessage>> TaskResultProjection::s
     const std::string_view nodeId = identity.nodeId;
     auto commandId = service::common::uuidText(result.command_id());
     auto deviceId = service::common::uuidText(result.device_id());
-    using Operation = service::command::entities::CommandOperationEntity;
+    using Operation = service::entities::CommandOperationEntity;
     auto operationBuilder = ruvia::db(context).template repository<Operation>().query_builder("o");
-    using Model = service::protocol::entities::ProtocolConfigEntity;
+    using Model = service::entities::ProtocolConfigEntity;
     const auto modelConfig = Model::column<"config">("m").to_expr();
     operationBuilder.select({ Operation::column<"protocol">("o").select(), { "elements", (Operation::column<"elements">("o").to_expr()).cast(ruvia::db_data_type::text) }, { "model_id", (Model::column<"id">("m").to_expr()).cast(ruvia::db_data_type::text) }, { "storage_policy", config::detail::textDefault(ruvia::pg_expr::json_get_text(modelConfig, "storagePolicy"), "report") } })
         .template join<Model>(ruvia::db_join_type::left, "m", Model::column<"id">("m") == Operation::column<"model_id">("o"))
@@ -677,7 +664,10 @@ ruvia::task<std::optional<message::ParsedDeviceMessage>> TaskResultProjection::s
         .actualValues = ruvia::to_json(actualValues)
     };
     // 状态与事件提交后才能返回网关继续处理回读样本和 ACK。失败由设备按原标识重投。
-    const auto& port = service::common::requirePort<service::common::CommandDispatchPort>(context, "Command dispatch port is not registered");
+    const auto& port = context.worker_state<service::common::CommandDispatchPort>();
+    if (!port) {
+        throw std::runtime_error("Command dispatch port is not registered");
+    }
     co_await port.project(context, { &receipt, 1 });
     co_return sample;
 }

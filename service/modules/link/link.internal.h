@@ -12,24 +12,27 @@
 
 namespace service::link {
 
-std::string required(const std::optional<ruvia::model_string>& value, std::string_view message);
+service::common::Result<std::string> required(const std::optional<ruvia::model_string>& value, std::string_view message);
 
 template <typename Database>
-ruvia::task<void> requireLinkAccess(Database& database, std::string_view userId, std::string_view linkId, std::string_view ownerId, std::string_view requiredAction, std::string_view edgeNodeId = {}) {
+ruvia::task<service::common::Result<void>> requireLinkAccess(Database& database, std::string_view userId, std::string_view linkId, std::string_view ownerId, std::string_view requiredAction, std::string_view edgeNodeId = {}) {
     if (userId == ownerId) {
-        co_return;
+        co_return service::common::Result<void>{};
     }
     const auto actor = co_await service::auth::ResourceAcl::loadActor(database, userId);
-    if (actor.superadmin) {
-        co_return;
+    if (!actor) {
+        co_return service::common::err(actor.error());
     }
-    if (co_await service::auth::ResourceAcl::hasAccess(database, actor, "link", linkId, requiredAction)) {
-        co_return;
+    if (actor->superadmin) {
+        co_return service::common::Result<void>{};
     }
-    if (!edgeNodeId.empty() && co_await service::auth::ResourceAcl::hasAccess(database, actor, "edge_node", edgeNodeId, requiredAction)) {
-        co_return;
+    if (co_await service::auth::ResourceAcl::hasAccess(database, *actor, "link", linkId, requiredAction)) {
+        co_return service::common::Result<void>{};
     }
-    service::common::fail(kAccessDeniedErrorCode, "没有链路操作权限", 403);
+    if (!edgeNodeId.empty() && co_await service::auth::ResourceAcl::hasAccess(database, *actor, "edge_node", edgeNodeId, requiredAction)) {
+        co_return service::common::Result<void>{};
+    }
+    co_return service::common::err(kAccessDeniedErrorCode, "没有链路操作权限", 403);
 }
 
 } // namespace service::link

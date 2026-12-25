@@ -19,11 +19,12 @@ RUVIA_MODEL(ReportDevice, RUVIA_REQUIRED_FIELD(identityProperty, ruvia::model_st
 
 constexpr std::string_view kMqttFieldTypeInvalid = "MQTT 配置字段类型无效";
 
-void validateSubscriptionQos(const MqttConfig& config) {
+service::common::Result<void> validateSubscriptionQos(const MqttConfig& config) {
     const auto qos = config.get<"qos">().value_or(1);
     if (qos != 1 && qos != 2) {
-        fail(kMqttQosInvalid);
+        return invalidConfig(kMqttQosInvalid);
     }
+    return {};
 }
 
 template <ruvia::fixed_string field>
@@ -59,16 +60,19 @@ bool matchesMqttExample(const MqttConfig& config, const MqttPreviewBody& example
 
 } // namespace
 
-MqttConfig mqttReportDevice(const ruvia::json_value& config) {
+service::common::Result<MqttConfig> mqttReportDevice(const ruvia::json_value& config) {
     auto parsed = parseLastValue<ReportDevice>(config, false);
     if (!parsed) {
+        if (const auto message = validationMessage(parsed.error())) {
+            return invalidConfig(*message);
+        }
         for (const auto& issue : parsed.error().issues()) {
             const auto path = issue.field();
             if (path.starts_with("points[") && (path.ends_with(".id") || path.find('.') == std::string_view::npos)) {
-                fail("设备属性标识无效");
+                return invalidConfig("设备属性标识无效");
             }
         }
-        fail(kMqttFieldTypeInvalid);
+        return invalidConfig(kMqttFieldTypeInvalid);
     }
     auto& source = *parsed;
     MqttConfig typed;
@@ -95,23 +99,41 @@ MqttConfig mqttReportDevice(const ruvia::json_value& config) {
 }
 
 // 只保留预览命中的布局，其余消息也须逐条通过单消息模型和业务校验。
-std::optional<common::MqttReportLayout> validateMqtt(const common::MqttReportPort& mqtt, const ruvia::json_value& config, const MqttPreviewBody* preview) {
+service::common::Result<std::optional<common::MqttReportLayout>> validateMqtt(const common::MqttReportPort& mqtt, const ruvia::json_value& config, const MqttPreviewBody* preview) {
     std::optional<common::MqttReportLayout> selected;
-    const auto validate = [&](const MqttConfig& typed) {
-        validateSubscriptionQos(typed);
-        auto timeField = validateMqttMessage(mqtt, typed);
-        if (preview && !selected && matchesMqttExample(typed, *preview)) {
-            selected.emplace(mqtt.layout({ .recordsPath = typed.get<"recordsPath">(), .deviceCodeField = typed.get<"deviceCodeField">(), .identitySource = typed.get<"identitySource">(), .timeFormat = typed.get<"timeFormat">(), .topicDeviceSegment = typed.get<"topicDeviceSegment">(), .payloadFormat = typed.get<"payloadFormat">(), .delimiter = typed.get<"delimiter">(), .recordDelimiter = typed.get<"recordDelimiter">(), .recordLength = typed.get<"recordLength">() }, *typed.get<"points">(), std::move(timeField)));
+    const auto validate = [&](const MqttConfig& typed) -> service::common::Result<void> {
+        if (auto qosValid = validateSubscriptionQos(typed); !qosValid) {
+            return qosValid;
         }
+        auto timeField = validateMqttMessage(mqtt, typed);
+        if (!timeField) {
+            return service::common::err(std::move(timeField.error()));
+        }
+        if (preview && !selected && matchesMqttExample(typed, *preview)) {
+            selected.emplace(mqtt.layout({ .recordsPath = typed.get<"recordsPath">(), .deviceCodeField = typed.get<"deviceCodeField">(), .identitySource = typed.get<"identitySource">(), .timeFormat = typed.get<"timeFormat">(), .topicDeviceSegment = typed.get<"topicDeviceSegment">(), .payloadFormat = typed.get<"payloadFormat">(), .delimiter = typed.get<"delimiter">(), .recordDelimiter = typed.get<"recordDelimiter">(), .recordLength = typed.get<"recordLength">() }, *typed.get<"points">(), std::move(*timeField)));
+        }
+        return {};
     };
     try {
         auto reports = mqtt.reports(config);
         if (reports.empty()) {
-            validate(parseConfig<MqttConfig>(config, {}, kMqttFieldTypeInvalid, false));
+            const auto parsed = parseConfig<MqttConfig>(config, {}, kMqttFieldTypeInvalid, false);
+            if (!parsed) {
+                return service::common::err(parsed.error());
+            }
+            if (auto valid = validate(*parsed); !valid) {
+                return service::common::err(std::move(valid.error()));
+            }
             return selected;
         }
-        auto typed = mqttReportDevice(config);
-        validateSubscriptionQos(typed);
+        auto typedResult = mqttReportDevice(config);
+        if (!typedResult) {
+            return service::common::err(std::move(typedResult.error()));
+        }
+        auto typed = std::move(*typedResult);
+        if (auto qosValid = validateSubscriptionQos(typed); !qosValid) {
+            return service::common::err(std::move(qosValid.error()));
+        }
         auto& points = typed.ensure<"points">();
         std::set<std::string, std::less<>> pointIds;
         for (const auto& point : points) {
@@ -135,12 +157,14 @@ std::optional<common::MqttReportLayout> validateMqtt(const common::MqttReportPor
             ruvia::validator checks;
             ruvia::validate_model(typed, checks);
             if (!checks.ok()) {
-                fail(checks.issues().front().message());
+                return invalidConfig(checks.issues().front().message());
             }
-            validate(typed);
+            if (auto valid = validate(typed); !valid) {
+                return service::common::err(std::move(valid.error()));
+            }
         }
     } catch (const std::invalid_argument& error) {
-        fail(error.what());
+        return invalidConfig(error.what());
     }
     return selected;
 }

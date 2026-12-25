@@ -18,13 +18,13 @@
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/wireguard.h"
+#include "service/entities/edge_node.entity.h"
+#include "service/entities/vpn.entity.h"
 #include "service/features/vpn/routes/routes.entity.h"
 #include "service/features/vpn/routes/routes.protocol.h"
 #include "service/infra/database/commit.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/worker/uuid_v7.h"
-#include "service/modules/edge_node/edge_node.tables.entity.h"
-#include "service/modules/vpn/vpn.tables.entity.h"
 #include "service/utils/network.h"
 
 namespace service::vpn::routes {
@@ -40,10 +40,10 @@ struct BridgeRecord final {
     std::string_view lanInterface;
     std::optional<service::utils::network::Ipv4Cidr> target;
     std::string_view reason;
-    const service::vpn::entities::VpnRouteEntity* existing{};
+    const service::entities::VpnRouteEntity* existing{};
 };
 
-BridgeRecord bridgeRecord(const service::edge_node::entities::EdgeNodeResourceEntity& row) {
+BridgeRecord bridgeRecord(const service::entities::EdgeNodeResourceEntity& row) {
     const std::string_view name = row.get<"device">().empty() ? row.get<"resource_key">() : row.get<"device">();
     if (!row.get<"is_up">()) {
         return { name, {}, "LAN 链路已断开" };
@@ -68,7 +68,7 @@ BridgeRecord bridgeRecord(const service::edge_node::entities::EdgeNodeResourceEn
 }
 
 struct Allocation final {
-    const service::vpn::entities::VpnRouteEntity* existing;
+    const service::entities::VpnRouteEntity* existing;
     std::optional<service::utils::network::Ipv4Cidr> target;
     std::optional<service::utils::network::Ipv4Cidr> virtualNetwork;
 };
@@ -145,9 +145,9 @@ Mapping planMapping(const BridgeRecord& bridge, const std::vector<BridgeRecord>&
 // enabled is the administrator's intent. Only runtime status and last_error
 // change during suspension, so the virtual reservation survives loss of a
 // lease, a link or an entire interface. All allocations share the same lock.
-ruvia::task<bool> syncEdgeBridgeRoutes(ruvia::db_transaction& db, std::string_view peerId, std::string_view networkId, std::string_view edgeNodeId, std::string_view actorId, service::common::UuidV7State& uuidState, SyncOrigin origin) {
-    using Resource = service::edge_node::entities::EdgeNodeResourceEntity;
-    using Route = service::vpn::entities::VpnRouteEntity;
+ruvia::task<common::Result<bool>> syncEdgeBridgeRoutes(ruvia::db_transaction& db, std::string_view peerId, std::string_view networkId, std::string_view edgeNodeId, std::string_view actorId, service::common::UuidV7State& uuidState, SyncOrigin origin) {
+    using Resource = service::entities::EdgeNodeResourceEntity;
+    using Route = service::entities::VpnRouteEntity;
     auto bridgeQuery = db.template repository<Resource>().query_builder();
     bridgeQuery.select({ Resource::column<"resource_key">().select(), Resource::column<"device">().select(), Resource::column<"address_mode">().select(), Resource::column<"is_up">().select(), Resource::column<"ipv4">().select(), Resource::column<"prefix_length">().select() })
         .where(Resource::column<"node_id">() == edgeNodeId)
@@ -166,7 +166,7 @@ ruvia::task<bool> syncEdgeBridgeRoutes(ruvia::db_transaction& db, std::string_vi
         }
     }
     if (!hasTarget && origin == SyncOrigin::Manual) {
-        service::common::fail(21008, "EdgeNode 尚未上报可映射的私有桥接 LAN 网段", 409);
+        co_return service::common::err(21008, "EdgeNode 尚未上报可映射的私有桥接 LAN 网段", 409);
     }
 
     auto currentQuery = db.template repository<Route>().query_builder();
@@ -212,7 +212,7 @@ ruvia::task<bool> syncEdgeBridgeRoutes(ruvia::db_transaction& db, std::string_vi
         const auto mapping = planMapping(bridge, bridges, allocations);
         if (!mapping.virtualNetwork) {
             if (mapping.errorCode && origin == SyncOrigin::Manual) {
-                service::common::fail(mapping.errorCode, mapping.reason, 409);
+                co_return service::common::err(mapping.errorCode, mapping.reason, 409);
             }
             if (existing && existing->get<"status">() == "disabled" && existing->get<"last_error">() == mapping.reason) {
                 continue;
@@ -270,11 +270,11 @@ ruvia::task<bool> syncEdgeBridgeRoutes(ruvia::db_transaction& db, std::string_vi
 
 } // namespace
 
-ruvia::task<void> syncEdgeRoutes(ruvia::context& context, const service::message::vpn::EdgeRouteSync& request) {
-    using Peer = service::vpn::entities::VpnPeerEntity;
-    using Network = service::vpn::entities::VpnNetworkEntity;
-    using Node = service::edge_node::entities::EdgeNodeEntity;
-    const auto sync = [&context, &request](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+ruvia::task<common::Result<void>> syncEdgeRoutes(ruvia::context& context, const service::message::vpn::EdgeRouteSync& request) {
+    using Peer = service::entities::VpnPeerEntity;
+    using Network = service::entities::VpnNetworkEntity;
+    using Node = service::entities::EdgeNodeEntity;
+    const auto sync = [&context, &request](ruvia::db_transaction& transaction) -> ruvia::task<common::Result<bool>> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnAddressAllocation);
         auto current = transaction.repository<Peer>().query_builder("p");
         current.select({ Peer::column<"id">("p").select() })
@@ -305,9 +305,12 @@ ruvia::task<void> syncEdgeRoutes(ruvia::context& context, const service::message
         }
         auto peer = co_await current.get_first();
         if (!peer) {
-            service::common::fail(21003, "VPN Peer、网络或节点资格已变更", 409);
+            co_return service::common::err(21003, "VPN Peer、网络或节点资格已变更", 409);
         }
-        const bool mapped = co_await syncEdgeBridgeRoutes(transaction, request.peerId, request.networkId, request.edgeNodeId, request.actorId, context.worker_state<service::common::UuidV7State>(), SyncOrigin::Manual);
+        const auto mapped = co_await syncEdgeBridgeRoutes(transaction, request.peerId, request.networkId, request.edgeNodeId, request.actorId, context.worker_state<service::common::UuidV7State>(), SyncOrigin::Manual);
+        if (!mapped) {
+            co_return common::err(mapped.error());
+        }
         auto reserve = transaction.repository<Peer>().update_builder();
         reserve.set(Peer::column<"config_revision">().increment(1))
             .set(Peer::column<"config_pending_by">().set(request.actorId))
@@ -323,7 +326,7 @@ ruvia::task<void> syncEdgeRoutes(ruvia::context& context, const service::message
                 .set(Peer::column<"revoked_at">().set_null());
         }
         (void)co_await reserve.execute();
-        co_return mapped || request.registration.has_value();
+        co_return *mapped || request.registration.has_value();
     };
     const auto notify = [&](bool changed) {
         if (changed) {
@@ -332,17 +335,21 @@ ruvia::task<void> syncEdgeRoutes(ruvia::context& context, const service::message
             common::changed(context, message::live::topic::kEdge, request.edgeNodeId);
         }
     };
-    const bool changed = co_await infra::database::commitOrRecover(infra::database::onRow<Peer>(context, request.peerId), sync, [&](bool mapped) {
+    const auto changed = co_await infra::database::commitOrRecover(infra::database::onRow<Peer>(context, request.peerId), sync, [&](bool mapped) {
         common::changed(context, message::vpn::kHubReleaseTopic);
         notify(mapped);
     });
-    notify(changed);
+    if (!changed) {
+        co_return common::err(changed.error());
+    }
+    notify(*changed);
+    co_return common::Result<void>{};
 }
 
 ruvia::task<std::vector<std::string>> activateEdgePeers(ruvia::web_worker_context& context, std::string_view nodeId, std::string_view publicKey, std::string_view sessionEpoch) {
-    using PeerRow = service::vpn::entities::VpnPeerEntity;
-    using Network = service::vpn::entities::VpnNetworkEntity;
-    using Node = service::edge_node::entities::EdgeNodeEntity;
+    using PeerRow = service::entities::VpnPeerEntity;
+    using Network = service::entities::VpnNetworkEntity;
+    using Node = service::entities::EdgeNodeEntity;
     std::vector<std::string> networks;
     const auto activatePeers = [&context, nodeId, publicKey, sessionEpoch, &networks](ruvia::db_transaction& transaction) -> ruvia::task<std::vector<std::string>> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnAddressAllocation);
@@ -391,8 +398,11 @@ ruvia::task<std::vector<std::string>> activateEdgePeers(ruvia::web_worker_contex
                 (void)co_await activate.execute();
             }
             const auto owner = row.template is_null<"created_by">() ? std::string_view{} : std::string_view(row.template get<"created_by">());
-            const bool routesChanged = co_await syncEdgeBridgeRoutes(transaction, id, row.template get<"network_id">(), nodeId, owner, context.template worker_state<service::common::UuidV7State>(), SyncOrigin::Capability);
-            if (activatePeer || routesChanged) {
+            const auto routesChanged = co_await syncEdgeBridgeRoutes(transaction, id, row.template get<"network_id">(), nodeId, owner, context.template worker_state<service::common::UuidV7State>(), SyncOrigin::Capability);
+            if (!routesChanged) {
+                LOG_WARN << "VPN node " << nodeId << " capability route sync failed: " << routesChanged.error().message;
+            }
+            if (activatePeer || (routesChanged && *routesChanged)) {
                 networks.push_back(std::move(row).template take<"network_id">());
             }
             // Dispatch or Hub application can still be outstanding after a commit.

@@ -30,6 +30,7 @@
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/wireguard.h"
+#include "service/entities/edge_node.entity.h"
 #include "service/features/edge/config_snapshot/config_snapshot.entity.h"
 #include "service/features/edge/config_snapshot/status.internal.h"
 #include "service/features/edge/edge.config.h"
@@ -39,14 +40,13 @@
 #include "service/infra/logging/log.h"
 #include "service/infra/redis/commands.h"
 #include "service/infra/worker/uuid_v7.h"
-#include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/utils/expression.h"
 #include "service/utils/network.h"
 
 namespace service::edge::persistence {
 
 ruvia::db_predicate ownsNode(const gateway::ConnectionIdentity& identity, ruvia::db_row_lock mode) {
-    using Node = edge_node::entities::EdgeNodeEntity;
+    using Node = service::entities::EdgeNodeEntity;
     ruvia::db_query owner;
     owner.select(Node::column<"id">().to_expr())
         .from(Node::table_name())
@@ -86,15 +86,15 @@ auto dtuStatusUpdate(
     std::string_view statusOnly
 ) {
     const auto projected = ruvia::db_expr::case_when(
-        { { ruvia::pg_column<service::edge_node::entities::EdgeDtuEntity, "config">().json_text_equals("debugEnabled", "true"), ruvia::db_expr::value(json).cast(ruvia::db_data_type::jsonb) } },
+        { { ruvia::pg_column<service::entities::EdgeDtuEntity, "config">().json_text_equals("debugEnabled", "true"), ruvia::db_expr::value(json).cast(ruvia::db_data_type::jsonb) } },
         ruvia::db_expr::value(statusOnly).cast(ruvia::db_data_type::jsonb)
     );
-    auto updateBuilder = ruvia::db(context).template repository<service::edge_node::entities::EdgeDtuEntity>().update_builder();
+    auto updateBuilder = ruvia::db(context).template repository<service::entities::EdgeDtuEntity>().update_builder();
     updateBuilder
-        .set(service::edge_node::entities::EdgeDtuEntity::column<"status">().set(projected))
-        .where(ruvia::db_expr::column(service::edge_node::entities::EdgeDtuEntity::column<"node_id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid))
-        .and_where(ruvia::db_expr::column(service::edge_node::entities::EdgeDtuEntity::column<"channel_id">().name()) == ruvia::db_expr::value(channelId).cast(ruvia::db_data_type::uuid))
-        .and_where(ruvia::db_expr::column(service::edge_node::entities::EdgeDtuEntity::column<"status">().name()) != projected);
+        .set(service::entities::EdgeDtuEntity::column<"status">().set(projected))
+        .where(ruvia::db_expr::column(service::entities::EdgeDtuEntity::column<"node_id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid))
+        .and_where(ruvia::db_expr::column(service::entities::EdgeDtuEntity::column<"channel_id">().name()) == ruvia::db_expr::value(channelId).cast(ruvia::db_data_type::uuid))
+        .and_where(ruvia::db_expr::column(service::entities::EdgeDtuEntity::column<"status">().name()) != projected);
     return updateBuilder;
 }
 
@@ -119,7 +119,7 @@ std::string mac(const pb::InterfaceCapability& item) {
     return output;
 }
 
-using Resource = service::edge_node::entities::EdgeNodeResourceEntity;
+using Resource = service::entities::EdgeNodeResourceEntity;
 
 void setNetworkFields(Resource& row, const auto& item) {
     row.set<"resource_key">(item.name());
@@ -300,7 +300,7 @@ ruvia::task<void> NodeSnapshotProjection::saveDtuStatus(ruvia::upgraded_context&
 }
 
 ruvia::task<gateway::Enrollment> NodeSnapshotProjection::saveHello(ruvia::upgraded_context& context, const pb::Hello& hello, std::uint64_t epoch, std::int64_t receivedAtMs) {
-    using Node = service::edge_node::entities::EdgeNodeEntity;
+    using Node = service::entities::EdgeNodeEntity;
     const auto candidate = service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>());
     using service::common::database::boolean;
     using service::common::database::text;
@@ -330,7 +330,7 @@ ruvia::task<gateway::Enrollment> NodeSnapshotProjection::saveHello(ruvia::upgrad
     const auto mobileWithApn = ruvia::pg_expr::jsonb_set(excludedMobile, { "apn" }, ruvia::db_expr::call("to_jsonb", { apn.cast(ruvia::db_data_type::text) }));
     const auto mobileUpdate = ruvia::pg_expr::jsonb_set(mobileWithApn, { "operator" }, ruvia::db_expr::call("to_jsonb", { operatorName.cast(ruvia::db_data_type::text) }));
     const auto reportedCapabilities = ruvia::pg_expr::json_concat(
-        service::edge_node::entities::EdgeNodeEntity::column<"capability">().excluded(),
+        service::entities::EdgeNodeEntity::column<"capability">().excluded(),
         ruvia::pg_expr::jsonb_build_object({ text("terminal"), config::detail::booleanText(ruvia::pg_expr::json_get_text(existingCapability, "terminal")), text("serialDebug"), config::detail::booleanText(ruvia::pg_expr::json_get_text(existingCapability, "serialDebug")), text("vpn"), ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(existingCapability, "vpn"), ruvia::pg_expr::json_get(Node::column<"capability">().excluded(), "vpn") }) })
     );
     const auto currentCapabilities =
@@ -382,7 +382,7 @@ ruvia::task<gateway::Enrollment> NodeSnapshotProjection::saveHello(ruvia::upgrad
 
 ruvia::task<void> NodeSnapshotProjection::saveHeartbeat(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, const pb::Heartbeat& heartbeat, std::int64_t receivedAtMs) {
     const std::string_view nodeId = identity.nodeId;
-    using Node = service::edge_node::entities::EdgeNodeEntity;
+    using Node = service::entities::EdgeNodeEntity;
     using service::common::database::boolean;
     using service::common::database::text;
     using service::common::database::uuid;
@@ -465,7 +465,7 @@ ruvia::task<void> NodeSnapshotProjection::saveHeartbeat(ruvia::upgraded_context&
     queryBuilder.with("previous", previous);
     if (heartbeat.active_config_version() != 0) {
         // 仅在已锁定的节点行确认一次版本跃迁，回执和节点状态必须一同提交。
-        using Revision = service::edge::persistence::EdgeConfigRevisionEntity;
+        using Revision = service::entities::EdgeConfigRevisionEntity;
         auto revision = ruvia::db(context).repository<Revision>().update_builder("revision");
         revision.set(Revision::column<"status">().set(std::string_view{ "applied" }))
             .set(Revision::column<"message">().set(std::string_view{}))
@@ -495,7 +495,7 @@ ruvia::task<void> NodeSnapshotProjection::saveHeartbeat(ruvia::upgraded_context&
 }
 
 ruvia::task<bool> NodeSnapshotProjection::saveCapabilities(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, const pb::CapabilityReport& report, std::int64_t receivedAtMs) {
-    using Node = service::edge_node::entities::EdgeNodeEntity;
+    using Node = service::entities::EdgeNodeEntity;
     const std::string_view nodeId = identity.nodeId;
     const auto vpnPublicKey = report.has_vpn() && service::common::wireguard::validManagedKey(report.vpn().public_key())
         ? std::string_view(report.vpn().public_key())
@@ -680,7 +680,7 @@ ruvia::task<void> NodeSnapshotProjection::saveIoState(ruvia::upgraded_context& c
     snapshot.set<"channels">(std::move(channels));
     const auto json = ruvia::to_json(snapshot);
     const auto key = service::message::edge::ioStateKey(nodeId);
-    service::edge_node::entities::IoStateEntity stored;
+    service::entities::IoStateEntity stored;
     stored.set<"sequence">(std::to_string(sequence)).set<"node_id">(nodeId).set<"session">(identity.lease).set<"observed_at_ms">(status.observed_at_ms()).set<"snapshot">(std::string_view(json.data(), json.size()));
     const auto document = ruvia::to_json(stored);
     const std::string_view keys[]{ key, identity.sessionKey };

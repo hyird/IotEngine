@@ -5,8 +5,6 @@
 
 #include <ruvia/db_entity.h>
 
-#include "service/modules/protocol/protocol.tables.entity.h"
-
 namespace service::protocol::entities {
 
 RUVIA_DB_PROJECTION(ConfigBinding, RUVIA_DB_COLUMN(device, std::string), RUVIA_DB_COLUMN(node, std::string));

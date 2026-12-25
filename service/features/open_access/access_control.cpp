@@ -17,11 +17,11 @@
 
 #include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
+#include "service/entities/open_access.entity.h"
 #include "service/features/open_access/access.entity.h"
 #include "service/features/open_access/access_audit.h"
 #include "service/infra/redis/commands.h"
 #include "service/infra/worker/uuid_v7.h"
-#include "service/modules/open_access/open_access.tables.entity.h"
 
 namespace service::access {
 
@@ -38,17 +38,17 @@ static ruvia::task<void> refresh(Context& context, std::string_view eventId) {
             common::changed(context, message::live::topic::kAccess);
             co_return;
         }
-        const auto expiresAtMs = (ruvia::db_expr::coalesce({ (ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (service::open_access::entities::OpenAccessKeyEntity::column<"expires_at">("key").to_expr())) * ruvia::db_expr::value(std::int64_t{ 1000 })).cast(ruvia::db_data_type::big_int), ruvia::db_expr::value(std::int64_t{ 0 }) })).cast(ruvia::db_data_type::text);
+        const auto expiresAtMs = (ruvia::db_expr::coalesce({ (ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (service::entities::OpenAccessKeyEntity::column<"expires_at">("key").to_expr())) * ruvia::db_expr::value(std::int64_t{ 1000 })).cast(ruvia::db_data_type::big_int), ruvia::db_expr::value(std::int64_t{ 0 }) })).cast(ruvia::db_data_type::text);
         const std::array bindingOrder{
-            service::open_access::entities::OpenAccessKeyDeviceEntity::column<"device_id">("binding").asc()
+            service::entities::OpenAccessKeyDeviceEntity::column<"device_id">("binding").asc()
         };
         const auto bindingIds = ruvia::pg_expr::jsonb_agg(
-            service::open_access::entities::OpenAccessKeyDeviceEntity::column<"device_id">("binding").to_expr().cast(ruvia::db_data_type::text),
+            service::entities::OpenAccessKeyDeviceEntity::column<"device_id">("binding").to_expr().cast(ruvia::db_data_type::text),
             bindingOrder
         );
-        const auto bindingIdsOrEmpty = ruvia::db_expr::coalesce({ ruvia::pg_expr::filter(bindingIds, service::open_access::entities::OpenAccessKeyDeviceEntity::column<"device_id">("binding").is_not_null()), (ruvia::db_expr::value("[]")).cast(ruvia::db_data_type::jsonb) });
-        auto snapshotBuilder = db(context).template repository<service::open_access::entities::OpenAccessKeyEntity>().query_builder("key");
-        snapshotBuilder.select({ service::open_access::entities::OpenAccessKeyEntity::column<"access_key_hash">("key").select(), { "id", (service::open_access::entities::OpenAccessKeyEntity::column<"id">("key").to_expr()).cast(ruvia::db_data_type::text) }, service::open_access::entities::OpenAccessKeyEntity::column<"name">("key").select(), { "status", (service::open_access::entities::OpenAccessKeyEntity::column<"status">("key").to_expr()).cast(ruvia::db_data_type::text) }, { "expires_at_ms", expiresAtMs }, { "scopes", (service::open_access::entities::OpenAccessKeyEntity::column<"scopes">("key").to_expr()).cast(ruvia::db_data_type::text) }, { "device_ids", (bindingIdsOrEmpty).cast(ruvia::db_data_type::text) } }).template join<service::open_access::entities::OpenAccessKeyDeviceEntity>(ruvia::db_join_type::left, "binding", service::open_access::entities::OpenAccessKeyDeviceEntity::column<"access_key_id">("binding") == service::open_access::entities::OpenAccessKeyEntity::column<"id">("key")).where(service::open_access::entities::OpenAccessKeyEntity::column<"deleted_at">("key").is_null()).group_by({ service::open_access::entities::OpenAccessKeyEntity::column<"id">("key").to_expr() }).order_by(service::open_access::entities::OpenAccessKeyEntity::column<"id">("key").asc());
+        const auto bindingIdsOrEmpty = ruvia::db_expr::coalesce({ ruvia::pg_expr::filter(bindingIds, service::entities::OpenAccessKeyDeviceEntity::column<"device_id">("binding").is_not_null()), (ruvia::db_expr::value("[]")).cast(ruvia::db_data_type::jsonb) });
+        auto snapshotBuilder = db(context).template repository<service::entities::OpenAccessKeyEntity>().query_builder("key");
+        snapshotBuilder.select({ service::entities::OpenAccessKeyEntity::column<"access_key_hash">("key").select(), { "id", (service::entities::OpenAccessKeyEntity::column<"id">("key").to_expr()).cast(ruvia::db_data_type::text) }, service::entities::OpenAccessKeyEntity::column<"name">("key").select(), { "status", (service::entities::OpenAccessKeyEntity::column<"status">("key").to_expr()).cast(ruvia::db_data_type::text) }, { "expires_at_ms", expiresAtMs }, { "scopes", (service::entities::OpenAccessKeyEntity::column<"scopes">("key").to_expr()).cast(ruvia::db_data_type::text) }, { "device_ids", (bindingIdsOrEmpty).cast(ruvia::db_data_type::text) } }).template join<service::entities::OpenAccessKeyDeviceEntity>(ruvia::db_join_type::left, "binding", service::entities::OpenAccessKeyDeviceEntity::column<"access_key_id">("binding") == service::entities::OpenAccessKeyEntity::column<"id">("key")).where(service::entities::OpenAccessKeyEntity::column<"deleted_at">("key").is_null()).group_by({ service::entities::OpenAccessKeyEntity::column<"id">("key").to_expr() }).order_by(service::entities::OpenAccessKeyEntity::column<"id">("key").asc());
         const auto rows = co_await snapshotBuilder.template get_many<persistence::SessionSnapshot>();
 
         const auto version = prefix + service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>());

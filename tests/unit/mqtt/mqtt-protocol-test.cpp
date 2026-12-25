@@ -1,5 +1,6 @@
 #include <iostream>
 
+#include "service/common/types/timestamp.h"
 #include "service/features/collector/collector.processor.h"
 #include "service/features/collector/mqtt/mqtt.protocol.h"
 

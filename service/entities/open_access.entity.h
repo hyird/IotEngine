@@ -5,7 +5,7 @@
 
 #include <ruvia/db_entity.h>
 
-namespace service::open_access::entities {
+namespace service::entities {
 
 RUVIA_DB_ENTITY(
     OpenAccessKeyEntity,
@@ -95,4 +95,4 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(body, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .nullable_ = true })
 );
 
-} // namespace service::open_access::entities
+} // namespace service::entities

@@ -1,10 +1,9 @@
 #pragma once
 
+#include <chrono>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-
-#include <ruvia/env.h>
 
 #include "service/utils/crypto.h"
 
@@ -15,18 +14,19 @@ struct MasterSecretKey final {
     std::string value;
 };
 
+// JWT 签发与校验配置，启动校验后通过 Worker 状态只读共享，不在请求路径重复查环境变量。
+struct AuthTokenConfig final {
+    std::string accessSecret;
+    std::string refreshSecret;
+    std::chrono::seconds accessExpiresIn{ std::chrono::hours(1) };
+    std::chrono::seconds refreshExpiresIn{ std::chrono::hours(24 * 30) };
+};
+
 template <typename Context>
 [[nodiscard]] inline std::string_view masterSecretKey(Context& c) {
-    if constexpr (requires { c.template worker_state<MasterSecretKey>(); }) {
-        const auto& state = c.template worker_state<MasterSecretKey>();
-        if (!state.value.empty()) {
-            return state.value;
-        }
-    }
-    if constexpr (requires { c.env(); }) {
-        if (const auto value = c.env().get("IOT_SECRET_KEY"); value && !value->empty()) {
-            return *value;
-        }
+    const auto& state = c.template worker_state<MasterSecretKey>();
+    if (!state.value.empty()) {
+        return state.value;
     }
     throw std::runtime_error("IOT_SECRET_KEY is not configured on worker state");
 }

@@ -16,6 +16,7 @@
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/types/uuid.h"
+#include "service/entities/edge_node.entity.h"
 #include "service/features/edge/gateway/gateway.processor.h"
 #include "service/features/edge/gateway/gateway.protocol.h"
 #include "service/features/edge/session/session.processor.h"
@@ -191,7 +192,9 @@ int main() {
             const service::edge::gateway::ConnectionIdentity session{ "00000000-0000-7000-8000-000000000002", 42, 3, {}, {} };
             service::edge::pb::Envelope envelope;
             std::uint8_t node[16]{};
-            service::common::uuidBytes(session.nodeId, node);
+            if (!service::common::uuidBytes(session.nodeId, node)) {
+                throw std::runtime_error("failed to encode test node uuid");
+            }
             envelope.set_node_id(node, sizeof(node));
             envelope.mutable_serial_debug_request();
             envelope.set_session_epoch(session.epoch);
@@ -510,7 +513,7 @@ int main() {
         {
             constexpr std::string_view nodeId = "00000000-0000-4000-8000-0000000000aa";
             const auto statement = test::compileDatabaseStatement([nodeId](auto& database) {
-                return service::edge_node::pendingEnrollmentRemoval(database.template repository<service::edge_node::entities::EdgeNodeEntity>(), nodeId);
+                return service::edge_node::pendingEnrollmentRemoval(database.template repository<service::entities::EdgeNodeEntity>(), nodeId);
             });
             const auto& sql = statement.sql;
             const auto where = sql.find("WHERE");

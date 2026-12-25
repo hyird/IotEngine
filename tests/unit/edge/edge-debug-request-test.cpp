@@ -98,13 +98,12 @@ class EventProbe final {
             const auto request = service::edge_node::debug::Request::parse(message->text());
             service::edge_node::debug::EventContext context(c, identity, request, c.stop_token(), resources, state);
             std::string response;
-            try {
-                auto result = co_await registry.invoke(context);
+            if (auto result = co_await registry.invoke(context); result) {
                 debug::ReplyEnvelope envelope;
-                envelope.set<"id">(request.id).set<"data">(std::move(result.data));
+                envelope.set<"id">(request.id).set<"data">(std::move(result->data));
                 response = ruvia::to_json(envelope);
-            } catch (const service::edge_node::debug::EventError& error) {
-                response = ruvia::to_json(error.code);
+            } else {
+                response = ruvia::to_json(result.error().code);
             }
             co_await socket.text(std::move(response));
         }

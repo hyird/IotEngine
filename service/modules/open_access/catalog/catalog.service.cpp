@@ -8,10 +8,10 @@
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
 #include "service/common/live/change.port.h"
+#include "service/entities/open_access.entity.h"
 #include "service/infra/database/commit.h"
 #include "service/modules/open_access/catalog/catalog.internal.h"
 #include "service/modules/open_access/open_access.error.h"
-#include "service/modules/open_access/open_access.tables.entity.h"
 #include "service/utils/text.h"
 
 namespace service::open_access {
@@ -41,13 +41,13 @@ std::set<std::string, std::less<>> parseStringArray(std::string_view json) {
 }
 
 ruvia::db_predicate activeTarget(std::string_view kind, std::string_view id) {
-    using Target = entities::OpenDeliveryTargetEntity;
+    using Target = service::entities::OpenDeliveryTargetEntity;
     return (Target::column<"id">().to_expr() == common::database::uuid(id)) &&
         (Target::column<"kind">().to_expr() == kind) && Target::column<"deleted_at">().is_null();
 }
 
-ruvia::task<void> ensureTargetNameAvailable(service::middleware::RequestContext& c, std::string_view kind, std::string_view accessKeyId, std::string_view name, std::optional<std::string_view> except) {
-    using Target = entities::OpenDeliveryTargetEntity;
+ruvia::task<service::common::Result<void>> ensureTargetNameAvailable(service::middleware::RequestContext& c, std::string_view kind, std::string_view accessKeyId, std::string_view name, std::optional<std::string_view> except) {
+    using Target = service::entities::OpenDeliveryTargetEntity;
     auto query = db(c).repository<Target>().query_builder();
     query.where(Target::column<"access_key_id">().to_expr() == common::database::uuid(accessKeyId))
         .and_where(Target::column<"kind">().to_expr() == kind)
@@ -57,19 +57,20 @@ ruvia::task<void> ensureTargetNameAvailable(service::middleware::RequestContext&
         query.and_where(Target::column<"id">().to_expr() != common::database::uuid(*except));
     }
     if (co_await query.get_exists()) {
-        common::fail(kConflictErrorCode, kind == "mqtt" ? "同一调用配置下的 MQTT 名称已存在" : "同一调用配置下的 Webhook 名称已存在", 409);
+        co_return common::err(kConflictErrorCode, kind == "mqtt" ? "同一调用配置下的 MQTT 名称已存在" : "同一调用配置下的 Webhook 名称已存在", 409);
     }
+    co_return service::common::Result<void>{};
 }
 
 ruvia::db_predicate realtimeGrant() {
-    using Key = entities::OpenAccessKeyEntity;
+    using Key = service::entities::OpenAccessKeyEntity;
     const auto expiry = Key::column<"expires_at">();
     return Key::column<"status">() == "enabled" && (expiry.is_null() || expiry.to_expr() > ruvia::db_expr::now()) &&
         ruvia::pg_column<Key, "scopes">().json_contains(R"(["device:realtime"])");
 }
 
 ruvia::task<std::string> boundDeviceIds(ruvia::db_transaction& tx, std::string_view keyId, std::string_view previousKeyId) {
-    using Binding = entities::OpenAccessKeyDeviceEntity;
+    using Binding = service::entities::OpenAccessKeyDeviceEntity;
     namespace sql = common::database;
     const auto key = Binding::column<"access_key_id">();
     const auto device = sql::text(Binding::column<"device_id">().to_expr());
@@ -90,18 +91,18 @@ void invalidateTargets(service::middleware::RequestContext& c, std::string_view 
     common::changed(c, message::live::topic::kDeliveryTarget);
 }
 
-ruvia::task<void> writeTarget(service::middleware::RequestContext& c, TargetChange change, ruvia::function_ref<ruvia::task<void>(ruvia::db_transaction&)> write) {
-    using Key = entities::OpenAccessKeyEntity;
-    using Target = entities::OpenDeliveryTargetEntity;
+ruvia::task<service::common::Result<void>> writeTarget(service::middleware::RequestContext& c, TargetChange change, ruvia::function_ref<ruvia::task<service::common::Result<void>>(ruvia::db_transaction&)> write) {
+    using Key = service::entities::OpenAccessKeyEntity;
+    using Target = service::entities::OpenDeliveryTargetEntity;
     namespace sql = common::database;
     const auto reports = [](bool enabled, const auto& events) {
         return std::pair{ enabled && events.contains("device.data.reported"), enabled && events.contains("device.image.reported") };
     };
     std::string devices;
     bool dispatch = false;
-    co_await infra::database::commitAndNotify(
+    co_return co_await infra::database::commitAndNotify(
         infra::database::onRow<Key>(c, change.keyId),
-        [&](ruvia::db_transaction& tx) -> ruvia::task<void> {
+        [&](ruvia::db_transaction& tx) -> ruvia::task<service::common::Result<void>> {
             // 绑定更新先修改密钥行。按固定顺序保护新旧密钥，等并发修改结束后再读
             // 绑定，避免管理请求鉴权时取得的旧集合漏掉刚加入的设备。
             const bool moved = !change.previousKeyId.empty() && ruvia::uuid(change.keyId) != ruvia::uuid(change.previousKeyId);
@@ -114,7 +115,7 @@ ruvia::task<void> writeTarget(service::middleware::RequestContext& c, TargetChan
                 .lock({ .mode_ = ruvia::db_row_lock::share });
             const auto owners = co_await keys.get_raw_many();
             if (owners.size() != (moved ? 2U : 1U)) {
-                common::fail(kNotFoundErrorCode, "调用配置不存在", 404);
+                co_return common::err(kNotFoundErrorCode, "调用配置不存在", 404);
             }
             bool oldEligible = false;
             bool newEligible = false;
@@ -142,7 +143,7 @@ ruvia::task<void> writeTarget(service::middleware::RequestContext& c, TargetChan
                     .lock({ .mode_ = ruvia::db_row_lock::update });
                 const auto rows = co_await current.get_raw_many();
                 if (rows.empty()) {
-                    common::fail(kNotFoundErrorCode, "投递目标不存在", 404);
+                    co_return common::err(kNotFoundErrorCode, "投递目标不存在", 404);
                 }
                 const auto row = rows.front();
                 const bool enabled = row.at("status").raw_text().value() == "enabled";
@@ -153,12 +154,15 @@ ruvia::task<void> writeTarget(service::middleware::RequestContext& c, TargetChan
                 dispatch = change.removed || moved || enabled != active ||
                     (active && (row.at("transport").as<bool>().value() || (change.events && events != *change.events)));
             }
-            co_await write(tx);
+            if (auto written = co_await write(tx); !written) {
+                co_return written;
+            }
             if (before != after || (moved && (before.first || before.second))) {
                 const bool old = before.first || before.second;
                 const bool next = after.first || after.second;
                 devices = co_await boundDeviceIds(tx, next ? change.keyId : change.previousKeyId, moved && old && next ? change.previousKeyId : std::string_view{});
             }
+            co_return service::common::Result<void>{};
         },
         [&] {
             invalidateTargets(c, devices);
@@ -172,16 +176,17 @@ ruvia::task<void> writeTarget(service::middleware::RequestContext& c, TargetChan
     );
 }
 
-ruvia::task<void> removeTarget(service::middleware::RequestContext& c, std::string_view kind, std::string_view id, std::string_view accessKeyId) {
-    auto remove = [&](ruvia::db_transaction& tx) -> ruvia::task<void> {
-        using Target = entities::OpenDeliveryTargetEntity;
+ruvia::task<service::common::Result<void>> removeTarget(service::middleware::RequestContext& c, std::string_view kind, std::string_view id, std::string_view accessKeyId) {
+    auto remove = [&](ruvia::db_transaction& tx) -> ruvia::task<service::common::Result<void>> {
+        using Target = service::entities::OpenDeliveryTargetEntity;
         auto update = tx.repository<Target>().update_builder();
         update.set(Target::column<"deleted_at">().set_now()).set(Target::column<"updated_at">().set_now()).where(activeTarget(kind, id) && (Target::column<"access_key_id">().to_expr() == common::database::uuid(accessKeyId)));
         if ((co_await update.execute()).affected_rows() == 0) {
-            common::fail(kNotFoundErrorCode, kind == "mqtt" ? "MQTT 配置不存在" : "Webhook 不存在", 404);
+            co_return common::err(kNotFoundErrorCode, kind == "mqtt" ? "MQTT 配置不存在" : "Webhook 不存在", 404);
         }
+        co_return service::common::Result<void>{};
     };
-    co_await writeTarget(c, { .keyId = accessKeyId, .previousKeyId = accessKeyId, .targetId = id, .removed = true }, remove);
+    co_return co_await writeTarget(c, { .keyId = accessKeyId, .previousKeyId = accessKeyId, .targetId = id, .removed = true }, remove);
 }
 
 } // namespace service::open_access

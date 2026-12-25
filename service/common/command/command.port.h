@@ -9,6 +9,7 @@
 
 #include "service/common/collector/protocol_task.h"
 #include "service/common/command/command.message.h"
+#include "service/common/http/http.h"
 #include "service/common/worker/port.h"
 
 namespace service::common {
@@ -16,7 +17,7 @@ namespace service::common {
 inline constexpr std::string_view kDiscardEdgeCommand = "edge.command.discard";
 
 struct CommandDispatchPort final {
-    ruvia::task<service::message::command::SubmitResult> (*submit)(
+    ruvia::task<Result<service::message::command::SubmitResult>> (*submit)(
         ruvia::context&,
         const service::message::command::SubmitRequest&
     ){};

@@ -12,6 +12,7 @@
 #include <ruvia/streaming.h>
 #include <ruvia/task.h>
 
+#include "service/common/http/http.h"
 #include "service/common/live/session.port.h"
 #include "service/middleware/live/live.channel.h"
 #include "service/middleware/live/live.collection.h"
@@ -23,15 +24,21 @@ namespace service::middleware {
 // Recheck credentials at their actual expiry, independently of comment heartbeats.
 struct SnapshotStream final {
     std::chrono::steady_clock::duration lifetime;
-    ruvia::move_only_function<std::chrono::steady_clock::time_point()> credentialDeadline;
+    ruvia::move_only_function<service::common::Result<std::chrono::steady_clock::time_point>()> credentialDeadline;
 };
 
 ruvia::task<void> serveNumberedSnapshots(ruvia::stream_context& context, LiveChannel channel, SnapshotStream policy);
 
 // Negotiate before acquiring connection-bound resources such as a VPN lease.
 struct EventStreamRequest final {
-    explicit EventStreamRequest(ruvia::stream_context& source);
-    ruvia::stream_context& context;
+    [[nodiscard]] static service::common::Result<EventStreamRequest> negotiate(ruvia::stream_context& source);
+
+    [[nodiscard]] ruvia::stream_context& context() const noexcept { return *context_; }
+
+  private:
+    explicit EventStreamRequest(ruvia::stream_context& source) noexcept : context_(&source) {}
+
+    ruvia::stream_context* context_;
 };
 
 namespace live_detail {
@@ -43,17 +50,17 @@ struct StreamOptions final {
     std::optional<std::string> sessionId;
     std::string endpointName;
     ruvia::move_only_function<ruvia::task<std::vector<LiveChannel>>(ruvia::context&, std::string_view)> resolveChannels;
-    ruvia::move_only_function<void()> checkToken;
+    ruvia::move_only_function<service::common::Result<void>()> checkToken;
     std::optional<SnapshotStream> numbered{};
 };
 
 ruvia::task<void> serve(ruvia::stream_context& context, StreamOptions options, std::vector<std::string> extraTopics);
-ruvia::task<void> publishScope(ruvia::context& context, service::common::LiveSessionRef session, std::string scope);
+ruvia::task<service::common::Result<void>> publishScope(ruvia::context& context, service::common::LiveSessionRef session, std::string scope);
 
 } // namespace live_detail
 
 template <typename Model>
-ruvia::task<void> updateLiveScope(ruvia::context& context, service::common::LiveSessionRef session, const Model& scope) {
+ruvia::task<service::common::Result<void>> updateLiveScope(ruvia::context& context, service::common::LiveSessionRef session, const Model& scope) {
     return live_detail::publishScope(context, session, ruvia::to_json(scope));
 }
 
@@ -61,13 +68,13 @@ inline ruvia::task<void> serveLive(
     EventStreamRequest live,
     std::string userId,
     std::vector<LiveChannel> channels,
-    ruvia::move_only_function<void()> checkToken
+    ruvia::move_only_function<service::common::Result<void>()> checkToken = {}
 ) {
     live_detail::StreamOptions options{};
     options.userId = std::move(userId);
     options.channels = std::move(channels);
     options.checkToken = std::move(checkToken);
-    return live_detail::serve(live.context, std::move(options), {});
+    return live_detail::serve(live.context(), std::move(options), {});
 }
 
 inline ruvia::task<void> serveLiveDynamic(
@@ -78,7 +85,7 @@ inline ruvia::task<void> serveLiveDynamic(
     std::vector<std::string> extraTopics,
     std::vector<LiveChannel> initialChannels,
     ruvia::move_only_function<ruvia::task<std::vector<LiveChannel>>(ruvia::context&, std::string_view)> resolveChannels,
-    ruvia::move_only_function<void()> checkToken
+    ruvia::move_only_function<service::common::Result<void>()> checkToken = {}
 ) {
     live_detail::StreamOptions options{
         std::move(userId),
@@ -88,7 +95,7 @@ inline ruvia::task<void> serveLiveDynamic(
         std::move(resolveChannels),
         std::move(checkToken)
     };
-    return live_detail::serve(live.context, std::move(options), std::move(extraTopics));
+    return live_detail::serve(live.context(), std::move(options), std::move(extraTopics));
 }
 
 } // namespace service::middleware

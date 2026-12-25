@@ -19,10 +19,10 @@
 #include <ruvia/model_json.h>
 
 #include "service/common/database/expression.h"
+#include "service/entities/device.entity.h"
+#include "service/entities/protocol.entity.h"
 #include "service/modules/command/command.entity.h"
 #include "service/modules/command/command.service.h"
-#include "service/modules/device/device.tables.entity.h"
-#include "service/modules/protocol/protocol.tables.entity.h"
 #include "service/modules/protocol/protocol.types.h"
 #include "service/utils/json.h"
 #include "service/utils/number.h"
@@ -33,8 +33,8 @@ namespace service::command {
 namespace {
 
 namespace sql = service::common::database;
-using Device = service::device::entities::DeviceEntity;
-using DeviceModel = service::device::entities::DeviceModelEntity;
+using Device = service::entities::DeviceEntity;
+using DeviceModel = service::entities::DeviceModelEntity;
 using Operations = ruvia::model_boxed_array<DeviceCommandOperationDto>;
 using Elements = ruvia::model_boxed_array<DeviceCommandOperationElementDto>;
 using Options = ruvia::model_boxed_array<DeviceCommandOptionDto>;
@@ -303,9 +303,9 @@ ruvia::task<Operations> configuredOperations(ruvia::db_executor database, std::s
 }
 
 ruvia::task<void> appendExternalOutputs(ruvia::db_executor database, std::string_view deviceId, Operations& operations) {
-    using Source = service::device::entities::ExternalIoSourceEntity;
-    using Binding = service::device::entities::ExternalIoBindingEntity;
-    using Model = service::protocol::entities::ProtocolConfigEntity;
+    using Source = service::entities::ExternalIoSourceEntity;
+    using Binding = service::entities::ExternalIoBindingEntity;
+    using Model = service::entities::ProtocolConfigEntity;
     auto ioBuilder = database.repository<Source>().query_builder("s");
     ioBuilder.select({ { "point_id", sql::text(Binding::column<"point_id">("b").to_expr()) }, Model::column<"config">("p").select() })
         .join_using<Binding>(ruvia::db_join_type::inner, "b", { Binding::column_name<"device_id">() })

@@ -20,14 +20,14 @@ namespace service::open_access {
 namespace {
 
 ruvia::task<std::optional<service::message::access::session::Entry>> loadSession(
-    ruvia::context& c,
+    service::middleware::RequestContext& c,
     std::string_view rawKey
 ) {
     static const ruvia::redis_script script{ entities::kLoadSessionScript };
     const auto keyHash = service::utils::sha256Hex(rawKey);
     const std::string_view keys[]{ service::message::access::session::kActiveVersionKey };
     const std::string_view args[]{ keyHash, service::message::access::session::kVersionPrefix };
-    const auto reply = co_await ruvia::redis(c).eval_script(script, keys, args);
+    const auto reply = co_await redis(c).eval_script(script, keys, args);
     if (reply.kind() == ruvia::redis_value::kind_type::null) {
         co_return std::nullopt;
     }
@@ -39,31 +39,34 @@ ruvia::task<std::optional<service::message::access::session::Entry>> loadSession
 
 } // namespace
 
-ruvia::task<AccessSession> AccessAuthorizationService::authenticate(ruvia::context& c, std::string_view requiredScope) {
-    const auto key = c.request().unique_header("X-Access-Key");
+ruvia::task<service::common::Result<AccessSession>> AccessAuthorizationService::authenticate(
+    service::middleware::RequestContext& c,
+    std::string_view requiredScope
+) {
+    const auto key = c.connection().request().unique_header("X-Access-Key");
     if (key.status_ == ruvia::unique_lookup_status::repeated) {
-        service::common::fail(kUnauthorizedErrorCode, "X-Access-Key 不能重复", 401);
+        co_return service::common::err(kUnauthorizedErrorCode, "X-Access-Key 不能重复", 401);
     }
     const auto raw = service::utils::trim(key.value_);
     if (raw.empty()) {
-        service::common::fail(kUnauthorizedErrorCode, "缺少 X-Access-Key", 401);
+        co_return service::common::err(kUnauthorizedErrorCode, "缺少 X-Access-Key", 401);
     }
     auto projected = co_await loadSession(c, raw);
     if (!projected) {
-        service::common::fail(kUnauthorizedErrorCode, "AccessKey 无效", 401);
+        co_return service::common::err(kUnauthorizedErrorCode, "AccessKey 无效", 401);
     }
     if (projected->status != "enabled") {
-        service::common::fail(kForbiddenErrorCode, "AccessKey 已被禁用", 403);
+        co_return service::common::err(kForbiddenErrorCode, "AccessKey 已被禁用", 403);
     }
     if (service::message::access::session::expired(*projected, service::message::utcNowMilliseconds())) {
-        service::common::fail(kUnauthorizedErrorCode, "AccessKey 已过期", 401);
+        co_return service::common::err(kUnauthorizedErrorCode, "AccessKey 已过期", 401);
     }
     AccessSession session;
     session.id = std::move(projected->id);
     session.deviceIds = std::move(projected->deviceIds);
     session.expiresAtMs = projected->expiresAtMs;
     if (!requiredScope.empty() && !projected->scopes.contains(requiredScope)) {
-        service::common::fail(kForbiddenErrorCode, "AccessKey 未开通所需权限", 403);
+        co_return service::common::err(kForbiddenErrorCode, "AccessKey 未开通所需权限", 403);
     }
     co_return session;
 }

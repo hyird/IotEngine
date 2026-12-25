@@ -20,10 +20,10 @@
 #include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
+#include "service/entities/command.entity.h"
 #include "service/features/collector/command/inbox.h"
 #include "service/features/command/command_events.h"
 #include "service/infra/database/commit.h"
-#include "service/modules/command/command.tables.entity.h"
 
 namespace service::command {
 namespace {
@@ -81,7 +81,7 @@ std::optional<ruvia::db_query> projectionInput(std::span<const message::CommandR
     return incoming;
 }
 
-using Operation = entities::CommandOperationEntity;
+using Operation = service::entities::CommandOperationEntity;
 const std::array<ruvia::borrowed_text, 8> incomingCols{ { "id", "device_id", "ordinal", "first_status", "first_reason", "first_actual", "confirmed_reason", "confirmed_actual" } };
 
 auto matchesReceipt() {

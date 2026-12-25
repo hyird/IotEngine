@@ -8,8 +8,8 @@
 #include <ruvia/db_repository.h>
 
 #include "service/common/http/http.h"
+#include "service/entities/alert.entity.h"
 #include "service/modules/alert/alert.error.h"
-#include "service/modules/alert/alert.tables.entity.h"
 #include "service/modules/alert/listing/listing.internal.h"
 
 namespace service::alert::listing {
@@ -23,12 +23,15 @@ void appendTextFilter(const std::optional<ruvia::model_string>& value, ruvia::db
     query.and_where(contains ? ruvia::pg_expr::ilike(column, "%" + std::string(value->view()) + "%") : column == value->view());
 }
 
-void appendUuidFilter(const std::optional<ruvia::model_string>& value, std::string_view parameter, ruvia::db_query& query, const ruvia::db_expr& column) {
+service::common::Result<void> appendUuidFilter(const std::optional<ruvia::model_string>& value, std::string_view parameter, ruvia::db_query& query, const ruvia::db_expr& column) {
     if (!value || value->view().empty()) {
-        return;
+        return {};
     }
-    service::common::requireUuid(kInvalidRequestErrorCode, value->view(), std::string(parameter) + " 无效");
+    if (auto valid = service::common::checkUuid(kInvalidRequestErrorCode, value->view(), std::string(parameter) + " 无效"); !valid) {
+        return service::common::err(std::move(valid.error()));
+    }
     query.and_where(column == ruvia::db_expr::value(value->view()).cast(Type::uuid));
+    return {};
 }
 
 ruvia::db_expr fieldJson(std::span<const std::string_view> fields) {
@@ -51,18 +54,18 @@ ruvia::db_query countRows() {
     return counted;
 }
 
-ruvia::db_query pageRows(const AlertListQuery& parameters, std::string_view timeColumn) {
+service::common::Result<ruvia::db_query> pageRows(const AlertListQuery& parameters, std::string_view timeColumn) {
     const auto number = parameters.get<"page">();
     const auto size = parameters.get<"pageSize">();
     if (number > INT64_MAX / size) {
-        service::common::fail(kInvalidRequestErrorCode, "分页超出范围", 400);
+        return service::common::err(kInvalidRequestErrorCode, "分页超出范围", 400);
     }
     ruvia::db_query query;
     query.select(ruvia::db_selection::star()).from("filtered").order_by(ruvia::db_expr::column(timeColumn), ruvia::order_direction::desc).add_order_by(ruvia::db_expr::column("id"), ruvia::order_direction::desc).limit(static_cast<std::uint64_t>(size)).offset(static_cast<std::uint64_t>((number - 1) * size));
     return query;
 }
 
-ruvia::task<std::string> pageResult(
+ruvia::task<service::common::Result<std::string>> pageResult(
     service::middleware::RequestContext& c,
     const AlertListQuery& parameters,
     const ruvia::db_query& filtered,
@@ -70,17 +73,21 @@ ruvia::task<std::string> pageResult(
     std::span<const std::string_view> fields,
     std::string_view timeColumn
 ) {
+    auto paged = pageRows(parameters, timeColumn);
+    if (!paged) {
+        co_return service::common::err(std::move(paged.error()));
+    }
     ruvia::db_query rows;
     const std::vector<ruvia::db_order_term> order{ { ruvia::db_expr::column(timeColumn), ruvia::order_direction::desc }, { ruvia::db_expr::column("id"), ruvia::order_direction::desc } };
     rows.select(ruvia::pg_expr::jsonb_agg(fieldJson(fields), order)).from("listed");
-    auto resultBuilder = db(c).repository<service::alert::entities::AlertRecordEntity>().query_builder("counted");
+    auto resultBuilder = db(c).repository<service::entities::AlertRecordEntity>().query_builder("counted");
     resultBuilder.from_cte("counted");
     const auto total = ruvia::db_expr::table_column("counted", "total");
     const auto pageSize = ruvia::db_expr::value(parameters.get<"pageSize">()).cast(Type::big_int);
     const auto pages = ruvia::db_expr::call("ceil", { total.cast(Type::numeric) / pageSize }).cast(Type::big_int);
     resultBuilder.with("filtered", filtered)
         .with("counted", countRows())
-        .with("page_rows", pageRows(parameters, timeColumn))
+        .with("page_rows", *paged)
         .with("listed", listed)
         .select({ { "value0", ruvia::pg_expr::jsonb_build_object({ ruvia::db_expr::value("list").cast(Type::text), ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(rows), ruvia::db_expr::value("[]").cast(Type::jsonb) }), ruvia::db_expr::value("total").cast(Type::text), total, ruvia::db_expr::value("page").cast(Type::text), ruvia::db_expr::value(parameters.get<"page">()).cast(Type::big_int), ruvia::db_expr::value("pageSize").cast(Type::text), pageSize, ruvia::db_expr::value("totalPages").cast(Type::text), pages }).cast(Type::text) } });
     co_return (co_await resultBuilder.get_scalar<std::string>()).value_or("{}");

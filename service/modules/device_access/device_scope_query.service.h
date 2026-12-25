@@ -6,7 +6,7 @@
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 
-#include "service/modules/device/device.tables.entity.h"
+#include "service/entities/device.entity.h"
 #include "service/modules/device_access/device_access.types.h"
 
 namespace service::device {
@@ -14,7 +14,7 @@ namespace service::device {
 class DeviceScopeQuery final {
   public:
     // The source is already filtered; callers may set their own WHERE, joins and projection.
-    static ruvia::db_query_builder<entities::DeviceEntity> visibleDevices(ruvia::db_executor database, const DeviceActor& actor, std::string_view alias, DeviceAccessLevel minimum = DeviceAccessLevel::view);
+    static ruvia::db_query_builder<service::entities::DeviceEntity> visibleDevices(ruvia::db_executor database, const DeviceActor& actor, std::string_view alias, DeviceAccessLevel minimum = DeviceAccessLevel::view);
     static ruvia::db_query visibleIds(const DeviceActor& actor);
     // Active groups, including ancestors, with each group's direct visible device_count.
     static ruvia::db_query visibleGroups(const DeviceActor& actor);

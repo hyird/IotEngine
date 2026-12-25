@@ -10,8 +10,8 @@
 
 #include "service/common/access/realtime.types.h"
 #include "service/common/database/expression.h"
+#include "service/entities/outbox.entity.h"
 #include "service/features/telemetry/frame/frame.processor.h"
-#include "service/modules/system/outbox/outbox.tables.entity.h"
 
 namespace service::access::event {
 namespace {
@@ -60,7 +60,7 @@ void ReportBatch::append(ruvia::db_executor database, ruvia::db_pipeline& pipeli
     const ruvia::pg_source_column columns[]{ { "id", { Type::uuid } }, { "device", { Type::text } }, { "event", { Type::text } }, { "at", { Type::big_int } }, { "payload", { Type::jsonb } } };
     ruvia::pg_query source;
     source.select({ Expr::column("id"), Expr::column("event"), sql::text("telemetry"), Expr::column("device"), sql::text("reported"), sql::integer(1), Expr::column("payload"), telemetry::persistence::timestamp(Expr::column("at")) }).from_function(telemetry::persistence::records(rows_), "batch", { .columns_ = columns });
-    auto insert = database.repository<system::entities::OutboxEventEntity>().insert_builder();
+    auto insert = database.repository<service::entities::OutboxEventEntity>().insert_builder();
     insert.insert_from({ "id", "event_type", "aggregate_type", "aggregate_id", "action", "schema_version", "payload", "occurred_at" }, source.query()).on_conflict(ruvia::db_do_nothing{});
     pipeline.execute(insert.query());
 }

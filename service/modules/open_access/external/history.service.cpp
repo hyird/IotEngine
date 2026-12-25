@@ -14,7 +14,7 @@
 #include "service/common/access/realtime.types.h"
 #include "service/common/http/http.h"
 #include "service/common/types/timestamp.h"
-#include "service/modules/device/device.tables.entity.h"
+#include "service/entities/device.entity.h"
 #include "service/modules/device/history/history.service.h"
 #include "service/modules/open_access/external/query.service.h"
 #include "service/modules/open_access/open_access.entity.h"
@@ -25,7 +25,7 @@ namespace service::open_access {
 namespace {
 
 namespace wire = service::message::access;
-using Device = service::device::entities::DeviceEntity;
+using Device = service::entities::DeviceEntity;
 
 RUVIA_MODEL(HistoryPage, RUVIA_REQUIRED_FIELD(list, ruvia::model_array<wire::RealtimeData>), RUVIA_REQUIRED_FIELD(total, std::int64_t), RUVIA_REQUIRED_FIELD(page, std::int64_t), RUVIA_REQUIRED_FIELD(pageSize, std::int64_t), RUVIA_REQUIRED_FIELD(totalPages, std::int64_t));
 
@@ -69,38 +69,56 @@ void append(ruvia::model_array<wire::RealtimePoint>& points, const message::tele
 
 } // namespace
 
-ruvia::task<ruvia::json_value> ExternalHistoryService::history(ruvia::context& c, const AccessSession& session, std::string_view deviceId) {
-    service::common::requireUuid(kInvalidRequestErrorCode, deviceId, "设备 ID 无效");
-    if (!session.allowsDevice(deviceId)) {
-        service::common::fail(kForbiddenErrorCode, "AccessKey 无权访问该设备", 403);
+ruvia::task<service::common::Result<ruvia::json_value>> ExternalHistoryService::history(
+    service::middleware::RequestContext& c,
+    const AccessSession& session,
+    std::string_view deviceId
+) {
+    if (auto valid = service::common::checkUuid(kInvalidRequestErrorCode, deviceId, "设备 ID 无效"); !valid) {
+        co_return service::common::err(std::move(valid.error()));
     }
-    const auto database = ruvia::db(c);
+    if (!session.allowsDevice(deviceId)) {
+        co_return service::common::err(kForbiddenErrorCode, "AccessKey 无权访问该设备", 403);
+    }
+    const auto database = db(c);
     // 设备不存在优先于参数错误。
     const auto device = co_await findDevice(database, deviceId);
     if (!device) {
-        service::common::fail(kNotFoundErrorCode, "设备不存在", 404);
+        co_return service::common::err(kNotFoundErrorCode, "设备不存在", 404);
     }
-    const auto start = service::utils::trim(ExternalQueryService::parameter(c.request(), "startTime"));
-    const auto end = service::utils::trim(ExternalQueryService::parameter(c.request(), "endTime"));
+    const auto& request = c.connection().request();
+    const auto startParam = ExternalQueryService::parameter(request, "startTime");
+    if (!startParam) {
+        co_return service::common::err(startParam.error());
+    }
+    const auto endParam = ExternalQueryService::parameter(request, "endTime");
+    if (!endParam) {
+        co_return service::common::err(endParam.error());
+    }
+    const auto start = service::utils::trim(*startParam);
+    const auto end = service::utils::trim(*endParam);
     if (start.empty() || end.empty()) {
-        service::common::fail(kInvalidRequestErrorCode, "startTime 和 endTime 不能为空", 400);
+        co_return service::common::err(kInvalidRequestErrorCode, "startTime 和 endTime 不能为空", 400);
     }
     if (!service::common::parseUtcTimestamp(start) || !service::common::parseUtcTimestamp(end)) {
-        service::common::fail(kInvalidRequestErrorCode, "时间范围格式错误", 400);
+        co_return service::common::err(kInvalidRequestErrorCode, "时间范围格式错误", 400);
     }
-    const auto pagination = service::common::page(c.request());
+    const auto pagination = service::common::tryPage(request);
+    if (!pagination) {
+        co_return service::common::err(pagination.error());
+    }
     using service::device::DeviceHistoryService;
     const service::device::HistoryRange range{ deviceId, start, end };
     const auto total = co_await DeviceHistoryService::count(database, range);
     HistoryPage page;
     auto& list = page.ensure<"list">();
-    const service::device::HistoryWindow window{ .limit = pagination.pageSize, .offset = pagination.offset, .after = {} };
+    const service::device::HistoryWindow window{ .limit = pagination->pageSize, .offset = pagination->offset, .after = {} };
     for (const auto& record : co_await DeviceHistoryService::records(database, range, window)) {
         auto& item = list.emplace_back();
         item.set<"device">(wire::deviceReference(deviceId, device->get<"code">(), device->get<"name">()));
         append(item.ensure<"points">(), *record.frame);
     }
-    page.set<"total">(total).set<"page">(pagination.page).set<"pageSize">(pagination.pageSize).set<"totalPages">((total + pagination.pageSize - 1) / pagination.pageSize);
+    page.set<"total">(total).set<"page">(pagination->page).set<"pageSize">(pagination->pageSize).set<"totalPages">((total + pagination->pageSize - 1) / pagination->pageSize);
     co_return ruvia::json_value(page);
 }
 

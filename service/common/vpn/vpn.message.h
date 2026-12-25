@@ -55,6 +55,13 @@ inline constexpr std::string_view kOutboxAggregate{ "vpn" };
 inline constexpr std::string_view kDefaultNetworkId{ "00000000-0000-7000-8000-000000000004" };
 inline constexpr std::string_view kDefaultNetworkName{ "iot-server" };
 
+// 默认 VPN Hub 配置，启动时一次解析后注入 Worker 状态。
+struct VpnHubDefaults final {
+    std::string publicKey;
+    std::string endpoint;
+    std::uint16_t listenPort{ 51820 };
+};
+
 // 同 Worker 调用，字段由请求协程持有直到映射事务结束。注册时在同一事务激活。
 struct EdgeRouteSync final {
     struct Registration final {
@@ -84,5 +91,66 @@ RUVIA_MODEL(EdgeCapability, RUVIA_REQUIRED_FIELD(nodeId, ruvia::model_string), R
 // already been transitioned by the Edge projector; the VPN feature projects the
 // result onto vpn_route when configVersion still equals vpn_peer.config_revision.
 RUVIA_MODEL(EdgeConfigResult, RUVIA_REQUIRED_FIELD(peerId, ruvia::model_string), RUVIA_REQUIRED_FIELD(configVersion, std::int64_t), RUVIA_REQUIRED_FIELD(enabled, bool), RUVIA_REQUIRED_FIELD(applied, bool), RUVIA_REQUIRED_FIELD(errorMessage, ruvia::model_string));
+
+enum class VpnPeerStatus : std::uint8_t {
+    Active,
+    PendingRevoke,
+    Revoked,
+};
+
+enum class VpnPeerAction : std::uint8_t {
+    RequestRevoke,
+    CompleteRevoke,
+    Reactivate,
+};
+
+[[nodiscard]] constexpr std::string_view vpnPeerStatusText(VpnPeerStatus status) noexcept {
+    switch (status) {
+        case VpnPeerStatus::Active:
+            return "active";
+        case VpnPeerStatus::PendingRevoke:
+            return "revoking";
+        case VpnPeerStatus::Revoked:
+            return "revoked";
+    }
+    return "revoked";
+}
+
+[[nodiscard]] constexpr std::optional<VpnPeerStatus> parseVpnPeerStatus(std::string_view text) noexcept {
+    if (text == "active") {
+        return VpnPeerStatus::Active;
+    }
+    if (text == "revoking") {
+        return VpnPeerStatus::PendingRevoke;
+    }
+    if (text == "revoked") {
+        return VpnPeerStatus::Revoked;
+    }
+    return std::nullopt;
+}
+
+// 显式纯领域 VPN Peer 生命周期状态机：吊销前保留地址直至旧 Peer 清理完成。
+struct VpnPeerStateMachine final {
+    [[nodiscard]] static constexpr std::optional<VpnPeerStatus> transition(VpnPeerStatus current, VpnPeerAction action) noexcept {
+        switch (action) {
+            case VpnPeerAction::RequestRevoke:
+                if (current == VpnPeerStatus::Active) {
+                    return VpnPeerStatus::PendingRevoke;
+                }
+                return std::nullopt;
+            case VpnPeerAction::CompleteRevoke:
+                if (current == VpnPeerStatus::Active || current == VpnPeerStatus::PendingRevoke) {
+                    return VpnPeerStatus::Revoked;
+                }
+                return std::nullopt;
+            case VpnPeerAction::Reactivate:
+                if (current == VpnPeerStatus::Revoked) {
+                    return VpnPeerStatus::Active;
+                }
+                return std::nullopt;
+        }
+        return std::nullopt;
+    }
+};
 
 } // namespace service::message::vpn

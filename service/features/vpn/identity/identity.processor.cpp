@@ -19,9 +19,9 @@
 #include "service/common/security/secret_key.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/wireguard.h"
+#include "service/entities/vpn.entity.h"
 #include "service/features/vpn/identity/identity.entity.h"
 #include "service/infra/database/commit.h"
-#include "service/modules/vpn/vpn.tables.entity.h"
 #include "service/utils/crypto.h"
 
 namespace service::vpn {
@@ -56,11 +56,11 @@ bool VpnHubKeyStore::generateKeyPair(std::string& privateKey, std::string& publi
 
 template <typename Context>
 ruvia::task<std::optional<wireguard::HubConfig>> VpnHubKeyStore::loadOrInitialize(Context& context, const wireguard::HubConfig& fallback) {
-    using Network = service::vpn::entities::VpnNetworkEntity;
+    using Network = service::entities::VpnNetworkEntity;
     bool persist = false;
     const auto load = [&context, &fallback, &persist](ruvia::db_transaction& transaction) -> ruvia::task<std::optional<wireguard::HubConfig>> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnDefaultNetwork);
-        auto networkBuilder = transaction.template repository<service::vpn::entities::VpnNetworkEntity>().query_builder();
+        auto networkBuilder = transaction.template repository<service::entities::VpnNetworkEntity>().query_builder();
         networkBuilder.select({ Network::column<"hub_private_key">().select(), Network::column<"hub_public_key">().select(), Network::column<"hub_endpoint">().select(), Network::column<"hub_listen_port">().select() }).and_where(ruvia::db_expr::column(Network::column<"id">().name()) == (ruvia::db_expr::value(service::message::vpn::kDefaultNetworkId)).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(Network::column<"name">().name()) == ruvia::db_expr::value(service::message::vpn::kDefaultNetworkName)).and_where(ruvia::db_expr::column(Network::column<"status">().name()) == ruvia::db_expr::value("enabled")).and_where(ruvia::db_expr::column(Network::column<"deleted_at">().name()).is_null()).limit(1).lock({ .mode_ = ruvia::db_row_lock::update });
         const auto network = co_await networkBuilder.get_first<persistence::HubIdentity>();
         if (!network) {
@@ -111,7 +111,7 @@ ruvia::task<std::optional<wireguard::HubConfig>> VpnHubKeyStore::loadOrInitializ
 
         if (persist) {
             const auto encryptedPrivateKey = service::common::encryptPersistedSecret(masterKey, keyAad, config.privateKey);
-            auto updateBuilder = transaction.template repository<service::vpn::entities::VpnNetworkEntity>().update_builder();
+            auto updateBuilder = transaction.template repository<service::entities::VpnNetworkEntity>().update_builder();
             updateBuilder.set(Network::column<"hub_private_key">().set(encryptedPrivateKey)).set(Network::column<"hub_public_key">().set(config.publicKey)).set(Network::column<"hub_endpoint">().set(config.endpoint)).set(Network::column<"hub_listen_port">().set(static_cast<int>(config.listenPort))).set(Network::column<"updated_at">().set_now()).and_where(ruvia::db_expr::column(Network::column<"id">().name()) == (ruvia::db_expr::value(service::message::vpn::kDefaultNetworkId)).cast(ruvia::db_data_type::uuid));
             (void)co_await updateBuilder.execute();
         }

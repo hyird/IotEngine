@@ -13,7 +13,7 @@ namespace service::edge::gateway {
 GatewayProtocol::Session GatewayProtocol::makeSession(std::string nodeId, std::string_view platformId, std::uint64_t epoch) {
     Session result;
     result.nodeId = std::move(nodeId);
-    service::common::uuidBytes(result.nodeId, result.nodeBytes);
+    (void)service::common::uuidBytes(result.nodeId, result.nodeBytes);
     std::memcpy(result.platformBytes.data(), platformId.data(), result.platformBytes.size());
     result.epoch = epoch;
     return result;

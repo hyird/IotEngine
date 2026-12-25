@@ -17,6 +17,7 @@
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/edge/operations.port.h"
+#include "service/common/http/http.h"
 #include "service/features/edge/gateway/gateway.types.h"
 
 namespace service::edge {
@@ -40,7 +41,7 @@ class NodeCommandDispatcher final {
   public:
     static ruvia::task<std::optional<std::chrono::milliseconds>> expirePendingIo(ruvia::web_worker_context& context);
 
-    static ruvia::task<void> executeOperation(ruvia::context& context, message::edge::NodeOperation operation, std::string_view nodeId, std::string_view requestPayload, common::EdgeControlWindow* window);
+    static ruvia::task<common::Result<void>> executeOperation(ruvia::context& context, message::edge::NodeOperation operation, std::string_view nodeId, std::string_view requestPayload, common::EdgeControlWindow* window);
 
     [[nodiscard]] static bool admitControl(ruvia::upgraded_context& context, const ::iot::edge::v1::Envelope& envelope);
 

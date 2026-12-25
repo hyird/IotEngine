@@ -16,7 +16,7 @@
 
 namespace service::protocol {
 
-ExpressionTestResult ProtocolExpressionService::testExpression(const ExpressionTestBody& body) {
+service::common::Result<ExpressionTestResult> ProtocolExpressionService::testExpression(const ExpressionTestBody& body) {
     try {
         std::map<std::string, double, std::less<>> inputs;
         for (const auto& input : body.get<"inputs">()) {
@@ -64,13 +64,13 @@ ExpressionTestResult ProtocolExpressionService::testExpression(const ExpressionT
         result.set<"value">(value).set<"unit">(unit).set<"matchedRule">(matched).set<"requiredFunctionLevel">(static_cast<std::int64_t>(level));
         return result;
     } catch (const std::invalid_argument& error) {
-        common::fail(kInvalidConfigErrorCode, error.what(), 400);
+        return common::err(kInvalidConfigErrorCode, error.what(), 400);
     } catch (const std::domain_error& error) {
-        common::fail(kInvalidConfigErrorCode, error.what(), 400);
+        return common::err(kInvalidConfigErrorCode, error.what(), 400);
     }
 }
 
-ExpressionValidateResult ProtocolExpressionService::validateExpression(const ExpressionValidateBody& body) {
+service::common::Result<ExpressionValidateResult> ProtocolExpressionService::validateExpression(const ExpressionValidateBody& body) {
     try {
         const utils::Expression expression(body.get<"expression">().view());
         const auto& variables = body.get<"variables">();
@@ -85,9 +85,9 @@ ExpressionValidateResult ProtocolExpressionService::validateExpression(const Exp
         result.set<"requiredFunctionLevel">(static_cast<std::int64_t>(expression.requiredFunctionLevel()));
         return result;
     } catch (const std::invalid_argument& error) {
-        common::fail(kInvalidConfigErrorCode, error.what(), 400);
+        return common::err(kInvalidConfigErrorCode, error.what(), 400);
     } catch (const std::domain_error& error) {
-        common::fail(kInvalidConfigErrorCode, error.what(), 400);
+        return common::err(kInvalidConfigErrorCode, error.what(), 400);
     }
 }
 

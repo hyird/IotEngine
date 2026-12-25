@@ -1,8 +1,26 @@
 include_guard(GLOBAL)
 
+option(IOT_ENGINE_OPTIMIZE_LINK
+    "Enable Release section GC, hidden visibility, and LLD ICF on non-MSVC Clang builds" ON)
+
 function(iot_engine_configure_target target)
     if(MSVC)
         target_compile_options("${target}" PRIVATE /utf-8 /Zc:__cplusplus)
+        return()
+    endif()
+    if(IOT_ENGINE_OPTIMIZE_LINK AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options("${target}" PRIVATE
+            $<$<CONFIG:Release>:-ffunction-sections>
+            $<$<CONFIG:Release>:-fdata-sections>
+            $<$<CONFIG:Release>:-fvisibility=hidden>
+            $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:-fvisibility-inlines-hidden>)
+        get_target_property(target_type "${target}" TYPE)
+        if(target_type STREQUAL "EXECUTABLE")
+            target_link_options("${target}" PRIVATE
+                $<$<CONFIG:Release>:-Wl,--gc-sections>
+                $<$<CONFIG:Release>:-Wl,--icf=safe>
+                $<$<CONFIG:Release>:-Wl,-O2>)
+        endif()
     endif()
 endfunction()
 

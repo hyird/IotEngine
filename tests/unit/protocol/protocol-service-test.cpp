@@ -34,15 +34,14 @@ void require(bool condition, const std::string& message) {
 }
 
 // 返回 16004/400 拒绝文案；接受时返回 std::nullopt。
-std::optional<std::string> outcome(const std::function<void()>& action) {
-    try {
-        action();
-    } catch (const service::common::HttpError& error) {
-        const auto info = error.view();
-        require(info.code() == "16004" && info.status().value() == 400, "rejection used the wrong error code: " + std::string(info.code()) + " " + std::string(info.message()));
-        return std::string(info.message());
+template <typename T>
+std::optional<std::string> outcome(const service::common::Result<T>& result) {
+    if (result) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    const auto& error = result.error();
+    require(error.code == 16004 && error.status == 400, "rejection used the wrong error code: " + std::to_string(error.code) + " " + error.message);
+    return error.message;
 }
 
 struct ConfigCase {
@@ -55,9 +54,9 @@ struct ConfigCase {
 void check(const ConfigCase& item) {
     const auto& text = item.config;
     const auto config = ruvia::json_value::parse(text).value();
-    const auto actual = outcome([&] {
-        ProtocolValidationService::validateConfig(service::collector::mqtt::reportPort(), item.protocol, config, item.complete);
-    });
+    const auto actual = outcome(
+        ProtocolValidationService::validateConfig(service::collector::mqtt::reportPort(), item.protocol, config, item.complete)
+    );
     require(actual == item.expected, item.protocol + (item.complete ? " create " : " patch ") + text + " => " + actual.value_or("accepted") + ", expected " + item.expected.value_or("accepted"));
 }
 
@@ -507,9 +506,7 @@ std::string derivedPoint(std::string_view id = kDerived, std::string_view inputI
 
 void checkDerived(const std::string& config, const std::optional<std::string>& expected) {
     const auto value = ruvia::json_value::parse(config).value();
-    const auto actual = outcome([&] {
-        (void)ProtocolDerivedService::validateDerivedPoints(service::derived::pointPort(), value);
-    });
+    const auto actual = outcome(ProtocolDerivedService::validateDerivedPoints(service::derived::pointPort(), value));
     require(actual == expected, "derived " + config + " => " + actual.value_or("accepted") + ", expected " + expected.value_or("accepted"));
 }
 
@@ -532,10 +529,12 @@ void testDerivedPoints() {
         // 独立解析拥有输入，后续校验不依赖原文分配器。
         const auto acceptedText = derivedConfig(point);
         const auto accepted = ruvia::json_value::parse(acceptedText).value();
-        require(ProtocolDerivedService::validateDerivedPoints(service::derived::pointPort(), accepted), "configured derived points must be reported");
+        const auto acceptedResult = ProtocolDerivedService::validateDerivedPoints(service::derived::pointPort(), accepted);
+        require(acceptedResult && *acceptedResult, "configured derived points must be reported");
         const std::string emptyText = R"({"registers":[]})";
         const auto empty = ruvia::json_value::parse(emptyText).value();
-        require(!ProtocolDerivedService::validateDerivedPoints(service::derived::pointPort(), empty), "configuration without derived points must not require edge support");
+        const auto emptyResult = ProtocolDerivedService::validateDerivedPoints(service::derived::pointPort(), empty);
+        require(emptyResult && !*emptyResult, "configuration without derived points must not require edge support");
     }
     {
         const std::string deviceText = R"({"derivedPoints":[)" + derivedPoint(kDerived, kPoint) + "]}";
@@ -543,12 +542,11 @@ void testDerivedPoints() {
         const std::string ioText = R"({"points":[{"id":")" + std::string(kPoint) + R"("}]})";
         const auto device = ruvia::json_value::parse(deviceText).value();
         const std::array sources{ ruvia::json_value::parse(protocolText).value(), ruvia::json_value::parse(ioText).value() };
-        require(ProtocolDerivedService::validateDerivedPoints(service::derived::pointPort(), device, sources), "device-level derived point must resolve an IO point from another source");
+        const auto deviceResult = ProtocolDerivedService::validateDerivedPoints(service::derived::pointPort(), device, sources);
+        require(deviceResult && *deviceResult, "device-level derived point must resolve an IO point from another source");
         const std::string conflictingText = R"({"points":[{"id":")" + std::string(kPhysical) + R"("}]})";
         const std::array conflictingSources{ ruvia::json_value::parse(protocolText).value(), ruvia::json_value::parse(conflictingText).value() };
-        const auto conflict = outcome([&] {
-            (void)ProtocolDerivedService::validateDerivedPoints(service::derived::pointPort(), device, conflictingSources);
-        });
+        const auto conflict = outcome(ProtocolDerivedService::validateDerivedPoints(service::derived::pointPort(), device, conflictingSources));
         require(conflict == "不同采集来源的点位标识不能重复", "duplicate source ids must be rejected by protocol validation");
     }
     const std::vector<std::pair<std::string, std::optional<std::string>>> cases{

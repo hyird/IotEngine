@@ -1,12 +1,14 @@
 #pragma once
 
 #include <exception>
+#include <optional>
 #include <string>
 #include <string_view>
 
 #include <ruvia/task.h>
 #include <ruvia/task_group.h>
 
+#include "service/common/http/http.h"
 #include "service/middleware/request_context.h"
 
 namespace service::vpn {
@@ -16,19 +18,20 @@ namespace service::vpn {
 class VpnDesktopSessionService final {
   public:
     VpnDesktopSessionService(service::middleware::RequestContext& request, std::string_view peerId);
-    ruvia::task<void> open() &;
-    void checkRenewal() const;
+    ruvia::task<service::common::Result<void>> open() &;
+    service::common::Result<void> checkRenewal() const;
     ruvia::task<void> close() &;
 
   private:
     ruvia::task<void> renewUntilStopped();
-    ruvia::task<void> writeLease(service::middleware::RequestContext& c, std::string_view action) const;
+    ruvia::task<service::common::Result<void>> writeLease(service::middleware::RequestContext& c, std::string_view action) const;
 
     service::middleware::RequestContext& request_;
     std::string_view peerId_;
     std::string connectionId_;
     ruvia::task_group renewals_;
     std::exception_ptr renewalFailure_;
+    std::optional<service::common::DomainError> renewalError_;
 };
 
 } // namespace service::vpn

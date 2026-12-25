@@ -2,10 +2,11 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <stdexcept>
+#include <utility>
 
 #include <ruvia/wait_result.h>
 
-#include "service/common/http/http.h"
 #include "service/common/worker/identity.h"
 #include "service/middleware/auth.h"
 
@@ -34,16 +35,17 @@ bool LiveChannel::interested(std::string_view name, std::string_view payload) co
 
 LiveSubscription::LiveSubscription(
     ruvia::context& context,
+    std::shared_ptr<service::common::LivePort> hub,
     std::vector<std::string> topics,
     const std::vector<LiveChannel>& active,
     ruvia::stop_token cancellation
-) : hub_(context.worker_state<std::shared_ptr<service::common::LivePort>>()),
+) : hub_(std::move(hub)),
     topics_(std::move(topics)),
     combinedStop_({ std::move(cancellation), revokedStop_.token() }),
     stopToken_(combinedStop_.token()),
     wake_(context.worker()) {
     if (!hub_) {
-        service::common::fail(service::common::kServiceUnavailableErrorCode, "实时订阅服务未装配", 503);
+        throw std::logic_error("LiveSubscription requires a non-null LivePort");
     }
     std::sort(topics_.begin(), topics_.end());
     topics_.erase(std::unique(topics_.begin(), topics_.end()), topics_.end());

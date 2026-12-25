@@ -21,8 +21,8 @@
 
 #include "service/common/telemetry/frame.message.h"
 #include "service/common/telemetry/parsed.message.h"
+#include "service/entities/telemetry.entity.h"
 #include "service/features/telemetry/frame/frame.entity.h"
-#include "service/modules/device/device.tables.entity.h"
 
 namespace service::telemetry {
 
@@ -115,7 +115,7 @@ class HistoryBatch final {
     void committed();
 
   private:
-    void insertLayouts(ruvia::db_write_query_builder<device::entities::TelemetryLayoutEntity>& insert) const;
+    void insertLayouts(ruvia::db_write_query_builder<service::entities::TelemetryLayoutEntity>& insert) const;
 
     LayoutCache& layouts_;
     std::vector<LayoutPtr> newLayouts_;

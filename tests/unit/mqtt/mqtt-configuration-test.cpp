@@ -20,10 +20,22 @@ constexpr std::string_view kPoint = "00000000-0000-7000-8000-000000000001";
 using service::protocol::MqttCommandMessage;
 using service::protocol::MqttConfig;
 
-service::protocol::MqttPreviewResult preview(ruvia::json_value config, std::string_view topic, std::string_view payload, std::string_view code = "") {
+service::common::Result<service::protocol::MqttPreviewResult> tryPreview(ruvia::json_value config, std::string_view topic, std::string_view payload, std::string_view code = "") {
     service::protocol::MqttPreviewBody body;
     body.set<"config">(std::move(config)).set<"topic">(topic).set<"payload">(payload).set<"deviceCode">(code).set<"timezone">("+08:00");
     return service::protocol::MqttPreviewService::previewMqtt(service::collector::mqtt::reportPort(), service::derived::pointPort(), body);
+}
+
+service::common::Result<service::protocol::MqttPreviewResult> tryPreview(const MqttConfig& config, std::string_view topic, std::string_view payload, std::string_view code = "") {
+    return tryPreview(ruvia::json_value(config), topic, payload, code);
+}
+
+service::protocol::MqttPreviewResult preview(ruvia::json_value config, std::string_view topic, std::string_view payload, std::string_view code = "") {
+    auto result = tryPreview(std::move(config), topic, payload, code);
+    if (!result) {
+        throw std::runtime_error("unexpected preview failure: " + result.error().message);
+    }
+    return std::move(*result);
 }
 
 service::protocol::MqttPreviewResult preview(const MqttConfig& config, std::string_view topic, std::string_view payload, std::string_view code = "") {
@@ -60,12 +72,9 @@ void testFormatsAndTime() {
     const auto mixedHex = preview(binary, "devices", "44\t303031\naB 00");
     require(mixedHex.get<"records">().front().get<"points">().front().get<"value">().view() == "171", "preview lost mixed-case HEX or whitespace support");
     for (const auto bad : { "44 303031 0", "44 303031 0g 00" }) {
-        try {
-            (void)preview(binary, "devices", bad);
-            throw std::runtime_error("invalid HEX sample accepted");
-        } catch (const service::common::HttpError& error) {
-            require(error.view().code() == "16004" && error.view().message().find("HEX") != std::string_view::npos, "HEX sample lost its validation error");
-        }
+        const auto badResult = tryPreview(binary, "devices", bad);
+        require(!badResult, "invalid HEX sample accepted");
+        require(badResult.error().code == 16004 && badResult.error().message.find("HEX") != std::string::npos, "HEX sample lost its validation error");
     }
     auto enums = configuration("temperature", "BOOL");
     auto& mappings = enums.ensure<"points">().front().ensure<"enumValues">();
@@ -91,12 +100,9 @@ void testRecordLimitAndPointers() {
     const auto& rows = result.get<"records">();
     require(rows.size() == 256 && rows.back().get<"points">().front().get<"value">().view() == "line\nbreak", "escaped record or field pointer failed at batch limit");
     records.push_back(ruvia::json_value::parse("{}").value());
-    try {
-        (void)preview(config, "devices", ruvia::to_json(message), "D001");
-        throw std::runtime_error("oversized JSON batch was partially accepted");
-    } catch (const service::common::HttpError& error) {
-        require(error.view().message() == "单条消息最多 256 条设备记录", "oversized JSON batch lost its diagnostic");
-    }
+    const auto oversized = tryPreview(config, "devices", ruvia::to_json(message), "D001");
+    require(!oversized, "oversized JSON batch was partially accepted");
+    require(oversized.error().message == "单条消息最多 256 条设备记录", "oversized JSON batch lost its diagnostic");
 }
 
 void testDataTimeSelection() {
@@ -424,33 +430,22 @@ void testMultipleReports() {
     for (const auto invalid : { "null", R"("legacy")", "{}" }) {
         auto fields = legacy.get<ruvia::model_map<ruvia::json_value>>().value();
         fields.insert_or_assign("reports", ruvia::json_value::parse(invalid).value());
-        try {
-            (void)preview(ruvia::json_value::parse(ruvia::to_json(fields)).value(), "devices", R"({"temperature":2})", "D001");
-            throw std::runtime_error("invalid reports fell back to the legacy topic");
-        } catch (const service::common::HttpError& error) {
-            require(error.view().code() == "16004", "invalid list lost MQTT validation code");
-        }
+        const auto res = tryPreview(ruvia::json_value::parse(ruvia::to_json(fields)).value(), "devices", R"({"temperature":2})", "D001");
+        require(!res, "invalid reports fell back to the legacy topic");
+        require(res.error().code == 16004, "invalid list lost MQTT validation code");
     }
     auto config = withReports(first, second);
     const auto value = preview(std::move(config), "devices/D001/alternate", R"({"value":42})", "D001");
     require(value.get<"records">().size() == 1 && value.get<"records">()[0].get<"points">()[0].get<"value">().view() == "42", "preview did not select second report");
     auto unknown = report("00000000-0000-4000-8000-000000000004", "未知点位", "devices/{param:serial}/other", "/value");
     unknown.ensure<"pointFields">().front().set<"pointId">("00000000-0000-7000-8000-000000000099");
-    try {
-        (void)preview(withReports(first, unknown), "devices/D001/temperature", "{}", "D001");
-        throw std::runtime_error("an unmatched message with an unknown binding was accepted");
-    } catch (const service::common::HttpError& error) {
-        require(error.view().code() == "16004" && error.view().message() == "上报消息引用了未知或重复属性", "binding error must retain the protocol rejection");
-    }
+    const auto unknownResult = tryPreview(withReports(first, unknown), "devices/D001/temperature", "{}", "D001");
+    require(!unknownResult, "an unmatched message with an unknown binding was accepted");
+    require(unknownResult.error().code == 16004 && unknownResult.error().message == "上报消息引用了未知或重复属性", "binding error must retain the protocol rejection");
     const auto invalidSelector = report("00000000-0000-4000-8000-000000000003", "无效路径", "devices/{param:serial}/other", "/~2");
     for (const auto& bad : { withReports(), withReports(first, first), withReports(first, invalidSelector), withReports(first, report("00000000-0000-4000-8000-000000000003", "重叠", "devices/+/temperature", "/value")) }) {
-        bool rejected = false;
-        try {
-            (void)preview(bad.clone(), "devices/D001/temperature", "{}", "D001");
-        } catch (const std::exception&) {
-            rejected = true;
-        }
-        require(rejected, "invalid report list or overlapping topics accepted");
+        const auto badResult = tryPreview(bad.clone(), "devices/D001/temperature", "{}", "D001");
+        require(!badResult, "invalid report list or overlapping topics accepted");
     }
 }
 } // namespace

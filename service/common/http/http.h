@@ -1,25 +1,22 @@
 #pragma once
 
-#include <algorithm>
 #include <cstdint>
-#include <exception>
-#include <limits>
-#include <optional>
 #include <string>
 #include <string_view>
+#include <tl/expected.hpp>
+#include <type_traits>
 #include <utility>
 
-#include <ruvia/connection_info.h>
 #include <ruvia/context.h>
-#include <ruvia/crypto.h>
-#include <ruvia/decimal_text.h>
 #include <ruvia/http_error.h>
+#include <ruvia/http_response.h>
+#include <ruvia/http_status.h>
 #include <ruvia/model_json.h>
 #include <ruvia/model_schema.h>
 
 namespace service::common {
 
-RUVIA_MODEL(OperationResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string));
+RUVIA_MODEL(OperationResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string_view));
 
 inline constexpr std::int64_t kValidationErrorCode{ 10001 };
 inline constexpr std::int64_t kBadRequestErrorCode{ 10002 };
@@ -37,6 +34,7 @@ inline constexpr std::int64_t kTokenInvalidErrorCode{ 11006 };
 inline constexpr std::int64_t kPermissionDeniedErrorCode{ 11007 };
 
 RUVIA_MODEL(ErrorResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string));
+RUVIA_MODEL(ErrorViewResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string_view));
 
 RUVIA_MODEL(JsonPage, RUVIA_REQUIRED_FIELD(list, ruvia::model_array<ruvia::json_value>), RUVIA_REQUIRED_FIELD(total, std::int64_t), RUVIA_OPTIONAL_FIELD(page, std::int64_t), RUVIA_OPTIONAL_FIELD(pageSize, std::int64_t), RUVIA_OPTIONAL_FIELD(totalPages, std::int64_t));
 
@@ -46,119 +44,47 @@ struct Page final {
     std::int64_t offset{ 0 };
 };
 
-class HttpError final : public std::exception {
-  public:
-    HttpError(std::int64_t code, std::string_view message, std::uint16_t status)
-        : value_(
-              ruvia::http_status_code::try_from_value(status).value_or(ruvia::http_status::internal_server_error),
-              std::to_string(code),
-              std::string(message)
-          ) {}
+// 领域业务错误值：用于 Result<T> 显式返回，避免常规业务错误触发异常栈展开。
+struct DomainError final {
+    std::int64_t code{ kServerErrorCode };
+    std::uint16_t status{ 500 };
+    std::string message;
 
-    [[nodiscard]] ruvia::http_error_view view() const& noexcept {
-        return value_.view();
-    }
-
-    [[nodiscard]] ruvia::http_status_code status() const noexcept {
-        return value_.status();
-    }
-
-    [[nodiscard]] std::string_view code() const& noexcept {
-        return value_.code();
-    }
-
-    [[nodiscard]] std::string_view message() const& noexcept {
-        return value_.message();
-    }
-
-    [[nodiscard]] const char* what() const noexcept override {
-        return value_.message().data();
-    }
-
-  private:
-    ruvia::http_error_value value_;
+    [[nodiscard]] static DomainError of(std::int64_t errorCode, std::string_view text, std::uint16_t httpStatus = 400);
+    [[nodiscard]] static DomainError badRequest(std::string_view text, std::int64_t errorCode = kBadRequestErrorCode);
+    [[nodiscard]] static DomainError unauthorized(std::string_view text, std::int64_t errorCode = kUnauthorizedErrorCode);
+    [[nodiscard]] static DomainError forbidden(std::string_view text, std::int64_t errorCode = kPermissionDeniedErrorCode);
+    [[nodiscard]] static DomainError notFound(std::string_view text, std::int64_t errorCode = kNotFoundErrorCode);
+    [[nodiscard]] static DomainError conflict(std::string_view text, std::int64_t errorCode = kBadRequestErrorCode);
+    [[nodiscard]] static DomainError internal(std::string_view text, std::int64_t errorCode = kServerErrorCode);
 };
 
-[[nodiscard]] inline ruvia::http_error_value resolveError(const ruvia::context& context, ruvia::http_error_view fallback) {
-    if (const auto exception = context.exception()) {
-        try {
-            std::rethrow_exception(exception);
-        } catch (const HttpError& error) {
-            // MSVC may rethrow a copy whose lifetime ends at the catch boundary.
-            return error.view().to_owned();
-        } catch (...) {
-        }
-    }
-    return fallback.to_owned();
+template <typename T>
+using Result = tl::expected<T, DomainError>;
+
+template <typename T>
+struct IsResult : std::false_type {};
+
+template <typename T>
+struct IsResult<tl::expected<T, DomainError>> : std::true_type {};
+
+template <typename T>
+inline constexpr bool kIsResult = IsResult<std::remove_cvref_t<T>>::value;
+
+[[nodiscard]] inline tl::unexpected<DomainError> err(DomainError error) {
+    return tl::unexpected<DomainError>(std::move(error));
 }
 
-[[noreturn]] inline void fail(std::int64_t code, std::string_view message, std::uint16_t status) {
-    throw HttpError(code, message, status);
+[[nodiscard]] inline tl::unexpected<DomainError> err(std::int64_t code, std::string_view message, std::uint16_t status = 400) {
+    return tl::unexpected<DomainError>(DomainError::of(code, message, status));
 }
 
-inline Page normalizePage(std::int64_t page, std::int64_t pageSize, std::int64_t maxPageSize = 100) {
-    Page result;
-    result.page = (std::max)(std::int64_t{ 1 }, page);
-    result.pageSize = std::clamp<std::int64_t>(pageSize, 1, maxPageSize);
-    if (result.page - 1 > (std::numeric_limits<std::int64_t>::max)() / result.pageSize) {
-        fail(kBadRequestErrorCode, "分页超出允许范围", 400);
-    }
-    result.offset = (result.page - 1) * result.pageSize;
-    return result;
-}
+[[nodiscard]] ruvia::http_error_value resolveError(const ruvia::context& context, ruvia::http_error_view fallback);
 
-inline Page page(const ruvia::context_request& request) {
-    const auto integer = [&request](std::string_view name, std::int64_t fallback) {
-        const auto field = request.unique_query(name);
-        if (field.status_ == ruvia::unique_lookup_status::absent) {
-            return fallback;
-        }
-        if (field.status_ == ruvia::unique_lookup_status::found) {
-            if (const auto value = ruvia::parse_integer<std::int64_t>(field.value_)) {
-                return *value;
-            }
-        }
-        fail(kBadRequestErrorCode, "分页参数重复或格式无效", 400);
-    };
-    return normalizePage(integer("page", 1), integer("pageSize", 20));
-}
+[[nodiscard]] Result<Page> tryNormalizePage(std::int64_t page, std::int64_t pageSize, std::int64_t maxPageSize = 100);
+[[nodiscard]] Result<Page> tryPage(const ruvia::context_request& request);
 
-inline std::int64_t errorCode(std::string_view code, std::uint16_t status) {
-    if (const auto value = ruvia::parse_integer<std::int64_t>(code)) {
-        return *value;
-    }
-    if (code == "validation_failed") {
-        return kValidationErrorCode;
-    }
-    if (status == 401) {
-        return kUnauthorizedErrorCode;
-    }
-    if (status == 403) {
-        return kPermissionDeniedErrorCode;
-    }
-    if (status == 404) {
-        return kNotFoundErrorCode;
-    }
-    if (status == 406) {
-        return kNotAcceptableErrorCode;
-    }
-    if (status == 413) {
-        return kPayloadTooLargeErrorCode;
-    }
-    if (status == 415) {
-        return kUnsupportedMediaTypeErrorCode;
-    }
-    if (status == 502) {
-        return kBadGatewayErrorCode;
-    }
-    if (status == 503) {
-        return kServiceUnavailableErrorCode;
-    }
-    if (status == 504) {
-        return kGatewayTimeoutErrorCode;
-    }
-    return status >= 500 ? kServerErrorCode : kBadRequestErrorCode;
-}
+[[nodiscard]] std::int64_t errorCode(std::string_view code, std::uint16_t status);
 
 template <typename Response, typename Data>
 Response ok(Data&& data) {
@@ -170,7 +96,7 @@ Response ok(Data&& data) {
 }
 
 template <ruvia::model_field_type T>
-struct DataResponse final : ruvia::model_base<DataResponse<T>, RUVIA_REQUIRED_FIELD(code, std::int64_t), RUVIA_REQUIRED_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, T, RUVIA_NULLABLE)> {};
+struct DataResponse final : ruvia::model_base<DataResponse<T>, RUVIA_REQUIRED_FIELD(code, std::int64_t), RUVIA_REQUIRED_FIELD(message, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(data, T, RUVIA_NULLABLE)> {};
 
 template <ruvia::model_field_type T>
 DataResponse<T> dataResponse(T data) {
@@ -178,34 +104,59 @@ DataResponse<T> dataResponse(T data) {
 }
 
 // PostgreSQL JSON projections are complete documents, never JSON string fields.
-inline DataResponse<ruvia::json_value> jsonResponse(std::string document) {
-    return dataResponse(ruvia::json_value::parse(std::move(document)).value());
-}
+[[nodiscard]] DataResponse<ruvia::json_value> jsonResponse(std::string document);
 
-inline OperationResponse operation(std::string_view message) {
-    OperationResponse response;
-    response.set<"code">(0).set<"message">(message);
-    return response;
-}
+[[nodiscard]] OperationResponse operation(std::string_view message);
 
-inline ErrorResponse error(std::int64_t code, std::string_view message) {
-    ErrorResponse response;
-    response.set<"code">(code).set<"message">(message);
-    return response;
-}
+[[nodiscard]] ErrorResponse error(std::int64_t code, std::string_view message);
 
-inline void requireUuid(std::int64_t code, std::string_view value, std::string_view message) {
-    if (!ruvia::uuid::try_parse(value)) {
-        service::common::fail(code, message, 400);
+[[nodiscard]] ErrorViewResponse errorView(std::int64_t code, std::string_view message);
+
+[[nodiscard]] ruvia::http_response errorResponse(const ruvia::context& context, const DomainError& failure);
+
+template <typename Response, typename Data>
+[[nodiscard]] inline ruvia::http_response respondOk(const ruvia::context& context, Result<Data>&& result) {
+    if (!result) {
+        return errorResponse(context, result.error());
     }
+    return context.json(ok<Response>(std::move(*result)));
 }
+
+template <ruvia::model_field_type T>
+[[nodiscard]] inline ruvia::http_response respondData(const ruvia::context& context, Result<T>&& result) {
+    if (!result) {
+        return errorResponse(context, result.error());
+    }
+    return context.json(dataResponse(std::move(*result)));
+}
+
+[[nodiscard]] inline ruvia::http_response respondOperation(const ruvia::context& context, Result<void>&& result, std::string_view message) {
+    if (!result) {
+        return errorResponse(context, result.error());
+    }
+    return context.json(operation(message));
+}
+
+[[nodiscard]] inline ruvia::http_response respondJsonDocument(const ruvia::context& context, Result<std::string>&& result) {
+    if (!result) {
+        return errorResponse(context, result.error());
+    }
+    return context.json(jsonResponse(std::move(*result)));
+}
+
+[[nodiscard]] inline ruvia::http_response respondHttpResult(const ruvia::context& context, Result<ruvia::http_response>&& result) {
+    if (!result) {
+        return errorResponse(context, result.error());
+    }
+    return std::move(*result);
+}
+
+[[nodiscard]] Result<void> checkUuid(std::int64_t code, std::string_view value, std::string_view message);
 
 struct InternalMetricsConfig final {
     std::string token;
 };
 
-inline std::string clientIp(const ruvia::context& context) {
-    return context.connection().client().address().to_string();
-}
+[[nodiscard]] std::string clientIp(const ruvia::context& context);
 
 } // namespace service::common

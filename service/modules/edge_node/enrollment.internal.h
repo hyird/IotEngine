@@ -4,12 +4,12 @@
 
 #include <ruvia/db_repository.h>
 
-#include "service/modules/edge_node/edge_node.tables.entity.h"
+#include "service/entities/edge_node.entity.h"
 
 namespace service::edge_node {
 
-ruvia::db_write_query_builder<entities::EdgeNodeEntity> pendingEnrollmentRemoval(
-    ruvia::db_repository<entities::EdgeNodeEntity> nodes,
+ruvia::db_write_query_builder<service::entities::EdgeNodeEntity> pendingEnrollmentRemoval(
+    ruvia::db_repository<service::entities::EdgeNodeEntity> nodes,
     std::string_view id
 );
 

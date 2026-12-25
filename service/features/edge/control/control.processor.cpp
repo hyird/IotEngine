@@ -20,17 +20,17 @@
 #include "service/common/messaging/envelope.h"
 #include "service/common/security/secret_key.h"
 #include "service/common/types/uuid.h"
+#include "service/entities/edge_node.entity.h"
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/edge.protocol.h"
 #include "service/features/edge/session/session.processor.h"
 #include "service/infra/database/commit.h"
 #include "service/infra/worker/uuid_v7.h"
-#include "service/modules/edge_node/edge_node.tables.entity.h"
 
 namespace service::edge {
 namespace {
 
-using Task = edge_node::entities::EdgeTaskEntity;
+using Task = service::entities::EdgeTaskEntity;
 using common::database::text;
 using common::database::uuid;
 using message::edge::NodeOperation;
@@ -38,15 +38,17 @@ using message::edge::NodeOperation;
 RUVIA_MODEL(IoTimeoutResult, RUVIA_REQUIRED_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(writeAckMissing, bool));
 RUVIA_DB_PROJECTION(DurableTask, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(task_type, std::string), RUVIA_DB_COLUMN(delivery, std::string));
 
-pb::Envelope makeEnvelope(ruvia::context& context, std::string_view nodeId, std::int64_t createdAtMs) {
-    common::requireUuid(10002, nodeId, "Invalid edge control payload");
+common::Result<pb::Envelope> makeEnvelope(ruvia::context& context, std::string_view nodeId, std::int64_t createdAtMs) {
+    if (auto valid = common::checkUuid(10002, nodeId, "Invalid edge control payload"); !valid) {
+        return common::err(std::move(valid.error()));
+    }
     return protocol::outbound(infra::nextUuidV7(context.worker_state<common::UuidV7State>()), createdAtMs, context.worker_state<config::PlatformIdentity>().id, nodeId);
 }
 
-std::string encode(const pb::Envelope& envelope) {
+common::Result<std::string> encode(const pb::Envelope& envelope) {
     auto wire = protocol::encode(envelope);
     if (wire.empty()) {
-        common::fail(10002, "Invalid edge control request", 400);
+        return common::err(10002, "Invalid edge control request", 400);
     }
     return wire;
 }
@@ -69,29 +71,41 @@ std::string deliveryKey(std::string_view nodeId, std::string_view id) {
     return "edge.task:" + std::string(nodeId) + ":" + std::string(id);
 }
 
-ruvia::db_expr withDelivery(const ruvia::db_expr& metadata, std::string_view master, std::string_view nodeId, std::string_view id, const pb::Envelope& envelope) {
-    const auto sealed = common::encryptPersistedSecret(master, deliveryKey(nodeId, id), encode(envelope));
+common::Result<ruvia::db_expr> withDelivery(const ruvia::db_expr& metadata, std::string_view master, std::string_view nodeId, std::string_view id, const pb::Envelope& envelope) {
+    auto wire = encode(envelope);
+    if (!wire) {
+        return common::err(std::move(wire.error()));
+    }
+    const auto sealed = common::encryptPersistedSecret(master, deliveryKey(nodeId, id), *wire);
     return ruvia::pg_expr::jsonb_set(metadata, { "delivery" }, ruvia::db_expr::call("to_jsonb", { text(sealed) }));
 }
 
 // edge_task is the queue. Hello drains it even if the node was offline at commit.
-ruvia::task<void> stageTask(ruvia::context& context, ruvia::db_transaction& transaction, common::EdgeTask task) {
-    auto envelope = makeEnvelope(context, task.nodeId, message::utcNowMilliseconds());
+ruvia::task<common::Result<void>> stageTask(ruvia::context& context, ruvia::db_transaction& transaction, common::EdgeTask task) {
+    auto envelopeResult = makeEnvelope(context, task.nodeId, message::utcNowMilliseconds());
+    if (!envelopeResult) {
+        co_return common::err(std::move(envelopeResult.error()));
+    }
+    auto& envelope = *envelopeResult;
     const auto* bytes = task.request.data();
     const auto size = static_cast<int>(task.request.size());
     const bool parsed = (task.operation == NodeOperation::QueueNetwork && envelope.mutable_network_config_request()->ParseFromArray(bytes, size)) ||
         (task.operation == NodeOperation::QueueFirmware && envelope.mutable_firmware_update_request()->ParseFromArray(bytes, size));
     if (!parsed || taskId(envelope) != task.taskId) {
-        common::fail(10002, "Invalid edge task request", 400);
+        co_return common::err(10002, "Invalid edge task request", 400);
     }
     const auto nodeId = common::uuidText(envelope.node_id());
-    const auto request = withDelivery(ruvia::db_expr::value(task.metadata).cast(ruvia::db_data_type::jsonb), common::masterSecretKey(context), nodeId, task.taskId, envelope);
+    auto request = withDelivery(ruvia::db_expr::value(task.metadata).cast(ruvia::db_data_type::jsonb), common::masterSecretKey(context), nodeId, task.taskId, envelope);
+    if (!request) {
+        co_return common::err(std::move(request.error()));
+    }
     const std::array<std::string_view, 5> columns{ Task::column_name<"id">(), Task::column_name<"node_id">(), Task::column_name<"task_type">(), Task::column_name<"request">(), Task::column_name<"created_by">() };
     ruvia::db_values_builder values(columns);
-    values.row({ uuid(task.taskId), uuid(nodeId), text(taskType(envelope)), request, uuid(task.userId) });
+    values.row({ uuid(task.taskId), uuid(nodeId), text(taskType(envelope)), *request, uuid(task.userId) });
     auto insert = transaction.repository<Task>().insert_builder();
     insert.insert_from(columns, values.query());
     (void)co_await insert.execute();
+    co_return service::common::Result<void>{};
 }
 
 const std::string* shortRequestId(const pb::Envelope& envelope) {
@@ -150,21 +164,25 @@ ruvia::task<std::optional<std::chrono::milliseconds>> NodeCommandDispatcher::exp
     co_return std::chrono::milliseconds(*delay);
 }
 
-ruvia::task<void> NodeCommandDispatcher::executeOperation(ruvia::context& context, NodeOperation operation, std::string_view nodeId, std::string_view requestPayload, common::EdgeControlWindow* window) {
+ruvia::task<common::Result<void>> NodeCommandDispatcher::executeOperation(ruvia::context& context, NodeOperation operation, std::string_view nodeId, std::string_view requestPayload, common::EdgeControlWindow* window) {
     if (context.stop_token().stop_requested()) {
-        common::fail(common::kServiceUnavailableErrorCode, "Edge operation cancelled", 503);
+        co_return common::err(common::kServiceUnavailableErrorCode, "Edge operation cancelled", 503);
     }
-    auto envelope = makeEnvelope(context, nodeId, window ? window->startedAtMs : message::utcNowMilliseconds());
+    auto envelopeResult = makeEnvelope(context, nodeId, window ? window->startedAtMs : message::utcNowMilliseconds());
+    if (!envelopeResult) {
+        co_return common::err(std::move(envelopeResult.error()));
+    }
+    auto& envelope = *envelopeResult;
     const auto* bytes = requestPayload.data();
     const auto size = static_cast<int>(requestPayload.size());
     if (operation == NodeOperation::QueueIo) {
         auto& command = *envelope.mutable_command_request();
         if (!command.ParseFromArray(bytes, size) || command.command_id().size() != 16 || !command.device_id().empty() || !command.external_io() || command.node_io_channel().empty() || command.values_size() != 1 || !command.values(0).has_expected()) {
-            common::fail(10002, "Invalid node IO request", 400);
+            co_return common::err(10002, "Invalid node IO request", 400);
         }
         const auto task = co_await ruvia::db(context).repository<Task>().find_first({ .where_ = Task::column<"id">() == common::uuidText(command.command_id()) && Task::column<"node_id">() == nodeId && Task::column<"task_type">() == message::edge::kIoTaskType && Task::column<"status">() == "pending" });
         if (!task) {
-            common::fail(17006, "Node IO task is unavailable", 409);
+            co_return common::err(17006, "Node IO task is unavailable", 409);
         }
         const auto stored = ruvia::parse_json<message::edge::IoTaskRequest>(task->get<"request">());
         if (!stored) {
@@ -173,7 +191,7 @@ ruvia::task<void> NodeCommandDispatcher::executeOperation(ruvia::context& contex
         const auto lease = co_await ruvia::redis(context).get(message::edge::sessionKey(nodeId));
         const auto session = lease ? session_state::parse(*lease) : std::nullopt;
         if (!session || *lease != stored->get<"session">().view() || stored->get<"channel">().view() != command.node_io_channel() || command.start_before_ms() != stored->get<"startBeforeMs">() || command.values(0).element_id() != command.node_io_channel() || command.values(0).expected().kind() != pb::VALUE_STRING || command.values(0).expected().string_value() != (stored->get<"value">() ? "1" : "0")) {
-            common::fail(17006, "Node IO task or session changed", 409);
+            co_return common::err(17006, "Node IO task or session changed", 409);
         }
         envelope.set_session_epoch(session->epoch);
     } else {
@@ -181,15 +199,15 @@ ruvia::task<void> NodeCommandDispatcher::executeOperation(ruvia::context& contex
             (operation == NodeOperation::ModbusGateway && envelope.mutable_modbus_gateway_request()->ParseFromArray(bytes, size)) ||
             (operation == NodeOperation::SetLogLevel && envelope.mutable_log_level_request()->ParseFromArray(bytes, size));
         if (!window || !parsed || shortRequestId(envelope)->size() != 16) {
-            common::fail(10002, "Invalid edge control request", 400);
+            co_return common::err(10002, "Invalid edge control request", 400);
         }
         const auto session = session_state::parse(window->session);
         const auto current = co_await ruvia::redis(context).get(message::edge::sessionKey(nodeId));
         if (!session || !current || *current != window->session || !context.worker_state<std::shared_ptr<SessionDirectory>>()->connected(nodeId)) {
-            common::fail(17019, "节点已断开或重新连接", 409);
+            co_return common::err(17019, "节点已断开或重新连接", 409);
         }
         if (window->deadline.expired() || window->stop.stop_requested()) {
-            co_return;
+            co_return service::common::Result<void>{};
         }
         envelope.set_session_epoch(session->epoch);
         const auto& admissions = context.worker_state<std::shared_ptr<ControlAdmissions>>();
@@ -202,7 +220,11 @@ ruvia::task<void> NodeCommandDispatcher::executeOperation(ruvia::context& contex
         admissions->pending_.emplace(id, ControlAdmissions::Permit{ session->epoch, window->deadline, window->stop });
     }
     const auto wire = encode(envelope);
-    co_await dispatch::enqueue(context, nodeId, message::edge::egressKey(nodeId), wire, Queue::Task);
+    if (!wire) {
+        co_return common::err(wire.error());
+    }
+    co_await dispatch::enqueue(context, nodeId, message::edge::egressKey(nodeId), *wire, Queue::Task);
+    co_return service::common::Result<void>{};
 }
 
 bool NodeCommandDispatcher::admitControl(ruvia::upgraded_context& context, const pb::Envelope& envelope) {
@@ -270,12 +292,15 @@ ruvia::task<void> NodeCommandDispatcher::returnDurableTask(ruvia::web_worker_con
     // Re-sealing also imports the last pre-upgrade Redis-only frame into PG.
     const auto body = Task::column<"request">().to_expr();
     const auto request = withDelivery(ruvia::pg_expr::json_delete(body, "sessionEpoch"), common::masterSecretKey(context), nodeId, id, envelope);
+    if (!request) {
+        throw std::runtime_error(request.error().message);
+    }
     (void)co_await infra::database::commitAndNotify(
         infra::database::onRow<Task>(context, id),
         [&](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
             auto restore = transaction.repository<Task>().update_builder();
             restore.set(Task::column<"status">().set("pending"))
-                .set(Task::column<"request">().set(request))
+                .set(Task::column<"request">().set(*request))
                 .set(Task::column<"updated_at">().set_now())
                 .where(Task::column<"id">() == id)
                 .and_where(Task::column<"node_id">() == nodeId)

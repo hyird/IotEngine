@@ -8,6 +8,7 @@
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
+#include "service/common/http/http.h"
 #include "service/common/vpn/vpn.message.h"
 
 namespace service::vpn::routes {
@@ -17,7 +18,7 @@ namespace service::vpn::routes {
 // with peer address allocation and Edge configuration publication.
 // The caller must not hold that lock or wait for this operation inside a
 // transaction that does.
-ruvia::task<void> syncEdgeRoutes(ruvia::context& context, const service::message::vpn::EdgeRouteSync& request);
+ruvia::task<common::Result<void>> syncEdgeRoutes(ruvia::context& context, const service::message::vpn::EdgeRouteSync& request);
 
 // Commit the key and the usable routes together. In particular a pending
 // peer must not briefly grant access to an old LAN when it becomes active.

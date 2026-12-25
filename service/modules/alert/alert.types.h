@@ -59,4 +59,55 @@ RUVIA_MODEL(TemplateInput, RUVIA_REQUIRED_FIELD(name, ruvia::model_string, RUVIA
 RUVIA_MODEL(AlertIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_UUID("id 必须是 UUID")));
 RUVIA_MODEL(AlertListQuery, RUVIA_OPTIONAL_FIELD(page, std::int64_t, decltype(kDefaultPage), RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD(pageSize, std::int64_t, decltype(kDefaultPageSize), RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")), RUVIA_OPTIONAL_FIELD(keyword, ruvia::model_string), RUVIA_OPTIONAL_FIELD(deviceId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(ruleId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string), RUVIA_OPTIONAL_FIELD(severity, ruvia::model_string), RUVIA_OPTIONAL_FIELD(category, ruvia::model_string));
 
+enum class AlertRecordStatus : std::uint8_t {
+    Active,
+    Acknowledged,
+    Resolved,
+};
+
+enum class AlertRecordAction : std::uint8_t {
+    Acknowledge,
+    Resolve,
+};
+
+[[nodiscard]] constexpr std::string_view alertRecordStatusText(AlertRecordStatus status) noexcept {
+    switch (status) {
+        case AlertRecordStatus::Active:
+            return "active";
+        case AlertRecordStatus::Acknowledged:
+            return "acknowledged";
+        case AlertRecordStatus::Resolved:
+            return "resolved";
+    }
+    return "resolved";
+}
+
+[[nodiscard]] constexpr std::optional<AlertRecordStatus> parseAlertRecordStatus(std::string_view text) noexcept {
+    if (text == "active") {
+        return AlertRecordStatus::Active;
+    }
+    if (text == "acknowledged") {
+        return AlertRecordStatus::Acknowledged;
+    }
+    if (text == "resolved") {
+        return AlertRecordStatus::Resolved;
+    }
+    return std::nullopt;
+}
+
+// 显式纯领域告警记录状态机：active -> acknowledged / resolved，acknowledged -> resolved。
+struct AlertRecordStateMachine final {
+    [[nodiscard]] static constexpr std::optional<AlertRecordStatus> transition(AlertRecordStatus current, AlertRecordAction action) noexcept {
+        switch (action) {
+            case AlertRecordAction::Acknowledge:
+                return current == AlertRecordStatus::Active ? std::optional(AlertRecordStatus::Acknowledged) : std::nullopt;
+            case AlertRecordAction::Resolve:
+                return (current == AlertRecordStatus::Active || current == AlertRecordStatus::Acknowledged)
+                    ? std::optional(AlertRecordStatus::Resolved)
+                    : std::nullopt;
+        }
+        return std::nullopt;
+    }
+};
+
 } // namespace service::alert

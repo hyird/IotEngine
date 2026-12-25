@@ -119,7 +119,7 @@ void validateCommand(const MqttCommandMessage& message, const utils::JsonValueTe
     writableIds.insert(referenced.begin(), referenced.end());
 }
 
-void validateTemplates(const MqttConfig& typed, std::string_view format, const std::map<std::string, bool, std::less<>>& templatePoints) {
+service::common::Result<void> validateTemplates(const MqttConfig& typed, std::string_view format, const std::map<std::string, bool, std::less<>>& templatePoints) {
     const auto& definitions = typed.get<"parameters">();
     const auto& topic = typed.get<"topic">();
     const auto& points = typed.get<"points">();
@@ -160,7 +160,7 @@ void validateTemplates(const MqttConfig& typed, std::string_view format, const s
         std::set<std::string, std::less<>> messageIds, messageNames, writableIds;
         for (const auto& message : *commands) {
             if (!messageIds.emplace(message.get<"id">().view()).second || !messageNames.emplace(message.get<"name">().view()).second) {
-                fail(kMqttCommandInvalid);
+                return invalidConfig(kMqttCommandInvalid);
             }
             validateMqttTopicProperties(message.get<"topic">().view(), *definitions, true);
             const auto parsed = validateTemplate(message.get<"templateText">().view());
@@ -184,37 +184,38 @@ void validateTemplates(const MqttConfig& typed, std::string_view format, const s
         }
         validateTemplate(value->view(), true);
     }
+    return {};
 }
 
 } // namespace
 
-std::string validateMqttMessage(const common::MqttReportPort& mqtt, const MqttConfig& typed) {
+service::common::Result<std::string> validateMqttMessage(const common::MqttReportPort& mqtt, const MqttConfig& typed) {
     try {
         const auto& definitions = typed.get<"parameters">();
         const auto identityProperty = typed.get<"identityProperty">().view();
         if (!definitions || std::none_of(definitions->begin(), definitions->end(), [&](const auto& property) {
                 return property.template get<"name">().view() == identityProperty && property.template get<"dataType">().view() == "STRING";
             })) {
-            fail("请选择文本类型的固有属性作为设备标识符");
+            return invalidConfig("请选择文本类型的固有属性作为设备标识符");
         }
         const auto& topic = typed.get<"topic">();
         if (!topic) {
-            fail("MQTT Topic 过滤器无效");
+            return invalidConfig("MQTT Topic 过滤器无效");
         }
         const auto& commandTopic = typed.get<"commandTopic">();
         const auto& commands = typed.get<"commands">();
         if (commands && ((commandTopic && !commandTopic->view().empty()) || (typed.get<"commandTemplate">() && !typed.get<"commandTemplate">()->view().empty()))) {
-            fail("控制消息最多 32 条，且不能与旧版单条控制配置同时使用");
+            return invalidConfig("控制消息最多 32 条，且不能与旧版单条控制配置同时使用");
         }
         const auto& codeField = typed.get<"deviceCodeField">();
         const auto& recordsPath = typed.get<"recordsPath">();
         const auto format = typed.get<"payloadFormat">() ? typed.get<"payloadFormat">()->view() : std::string_view("json");
         const auto identity = typed.get<"identitySource">() ? typed.get<"identitySource">()->view() : (codeField && !codeField->view().empty() ? std::string_view("payload") : std::string_view("bound"));
         if (identity == "payload" && (!codeField || codeField->view().empty())) {
-            fail("负载识别需要设备标识字段");
+            return invalidConfig("负载识别需要设备标识字段");
         }
         if (identity == "bound" && topic->view().find_first_of("+#") != std::string_view::npos) {
-            fail("通配 Topic 需要从 Topic 或负载识别设备");
+            return invalidConfig("通配 Topic 需要从 Topic 或负载识别设备");
         }
         const auto recordLength = typed.get<"recordLength">().value_or(0);
         const auto validateSelector = [&](std::string_view selector) {
@@ -248,7 +249,7 @@ std::string validateMqttMessage(const common::MqttReportPort& mqtt, const MqttCo
         }
         const auto& points = typed.get<"points">();
         if (!points) {
-            fail("MQTT 点位配置无效");
+            return invalidConfig("MQTT 点位配置无效");
         }
         std::set<std::string_view> ids, fields;
         std::map<std::string, bool, std::less<>> templatePoints;
@@ -257,10 +258,10 @@ std::string validateMqttMessage(const common::MqttReportPort& mqtt, const MqttCo
             if (!ids.emplace(point.get<"id">().view()).second ||
                 (field.empty() && (format != "json" || !typed.get<"reportTemplate">())) ||
                 (!field.empty() && (!fields.emplace(field).second || (codeField && codeField->view() == field)))) {
-                fail(common::kMqttPointInvalid);
+                return invalidConfig(common::kMqttPointInvalid);
             }
             if (!templatePoints.emplace(std::string(name), point.get<"writable">().value_or(false)).second) {
-                fail("MQTT 点位名称重复");
+                return invalidConfig("MQTT 点位名称重复");
             }
             if (!field.empty()) {
                 validateSelector(field);
@@ -271,20 +272,22 @@ std::string validateMqttMessage(const common::MqttReportPort& mqtt, const MqttCo
                     const auto input = value.get<"input">().view(), output = value.get<"output">().view();
                     const auto converted = service::utils::convertPayloadValue(service::utils::PayloadScalar{ std::string(output) }, point.get<"dataType">().view());
                     if (!inputs.emplace(input).second || !converted || !outputs.emplace(service::utils::payloadScalarJson(*converted)).second) {
-                        fail(common::kMqttEnumInvalid);
+                        return invalidConfig(common::kMqttEnumInvalid);
                     }
                 }
             }
             if (point.get<"writable">().value_or(false) &&
                 !commands && (!commandTopic || commandTopic->view().empty())) {
-                fail("可写 MQTT 点位需要指令 Topic");
+                return invalidConfig("可写 MQTT 点位需要指令 Topic");
             }
         }
-        validateTemplates(typed, format, templatePoints);
+        if (auto templatesValid = validateTemplates(typed, format, templatePoints); !templatesValid) {
+            return service::common::err(std::move(templatesValid.error()));
+        }
         const auto& text = typed.get<"reportTemplate">();
         return mqtt.timeField(typed.get<"timeSource">(), typed.get<"timeField">(), text ? &*text : nullptr);
     } catch (const std::invalid_argument& error) {
-        fail(error.what());
+        return invalidConfig(error.what());
     }
 }
 

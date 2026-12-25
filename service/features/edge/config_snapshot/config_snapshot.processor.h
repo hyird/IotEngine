@@ -12,6 +12,7 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/edge/snapshot.port.h"
+#include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
 #include "service/features/edge/config_snapshot/config_snapshot.types.h"
 
@@ -20,10 +21,10 @@ namespace service::edge {
 // Stateless: every operation receives the Worker context it runs on.
 class ConfigSnapshotPublisher final {
   public:
-    static ruvia::task<std::string> stageSnapshot(ruvia::db_statement_runner database, service::common::UuidV7State& ids, std::string_view nodeId, std::string_view actorId, bool manual);
+    static ruvia::task<common::Result<std::string>> stageSnapshot(ruvia::db_statement_runner database, service::common::UuidV7State& ids, std::string_view nodeId, std::string_view actorId, bool manual);
 
     template <typename Context>
-    static ruvia::task<std::uint64_t> queueSnapshot(Context& c, std::string_view eventId);
+    static ruvia::task<common::Result<std::uint64_t>> queueSnapshot(Context& c, std::string_view eventId);
 
     // 节点报告实际版本后调用：目标版本未送达时重发，内容过期时生成新版本。
     // current 只用来判断是否需要恢复，生成时在事务内重新读取。返回是否发现偏差。
@@ -50,7 +51,7 @@ class ConfigSnapshotPublisher final {
 
     static ruvia::task<NodeConfiguration> loadConfiguration(ruvia::db_transaction& transaction, std::string_view nodeId, std::string_view capability);
 
-    static ruvia::task<std::string> insertRequest(ruvia::db_statement_runner database, service::common::UuidV7State& ids, std::string_view nodeId, const SnapshotRequest& request);
+    static ruvia::task<common::Result<std::string>> insertRequest(ruvia::db_statement_runner database, service::common::UuidV7State& ids, std::string_view nodeId, const SnapshotRequest& request);
 
     static void bindRevision(SnapshotRequest& request, const Delivery& delivery);
 
@@ -74,8 +75,8 @@ class ConfigSnapshotPublisher final {
     static ruvia::task<void> replaceQueue(Context& c, std::string_view eventId, const Delivery& delivery);
 };
 
-extern template ruvia::task<std::uint64_t> ConfigSnapshotPublisher::queueSnapshot(ruvia::context&, std::string_view);
-extern template ruvia::task<std::uint64_t> ConfigSnapshotPublisher::queueSnapshot(ruvia::web_worker_context&, std::string_view);
+extern template ruvia::task<common::Result<std::uint64_t>> ConfigSnapshotPublisher::queueSnapshot(ruvia::context&, std::string_view);
+extern template ruvia::task<common::Result<std::uint64_t>> ConfigSnapshotPublisher::queueSnapshot(ruvia::web_worker_context&, std::string_view);
 
 [[nodiscard]] common::EdgeSnapshotPort snapshotPort();
 

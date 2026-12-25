@@ -19,9 +19,9 @@
 #include <ruvia/task.h>
 
 #include "service/common/types/uuid.h"
+#include "service/entities/alert.entity.h"
+#include "service/entities/outbox.entity.h"
 #include "service/features/telemetry/state/state.processor.h"
-#include "service/modules/alert/alert.tables.entity.h"
-#include "service/modules/system/outbox/outbox.tables.entity.h"
 
 namespace service::alert {
 
@@ -129,14 +129,14 @@ class AlertBatch final {
     void append(Database& database, ruvia::db_pipeline& pipeline) const {
         for (const auto& wave : waves_) {
             if (!wave.triggered.empty()) {
-                auto events = database.template repository<system::entities::OutboxEventEntity>().insert_builder();
-                auto records = database.template repository<entities::AlertRecordEntity>().insert_builder();
+                auto events = database.template repository<service::entities::OutboxEventEntity>().insert_builder();
+                auto records = database.template repository<service::entities::AlertRecordEntity>().insert_builder();
                 trigger(events, records, wave.triggered);
                 appendEvents(pipeline, events);
             }
             if (!wave.resolved.empty()) {
-                auto events = database.template repository<system::entities::OutboxEventEntity>().insert_builder();
-                auto records = database.template repository<entities::AlertRecordEntity>().update_builder("record");
+                auto events = database.template repository<service::entities::OutboxEventEntity>().insert_builder();
+                auto records = database.template repository<service::entities::AlertRecordEntity>().update_builder("record");
                 resolve(events, records, wave.resolved);
                 appendEvents(pipeline, events);
             }
@@ -145,8 +145,8 @@ class AlertBatch final {
 
   private:
     using Rows = ruvia::model_array<persistence::TransitionRow>;
-    using Events = ruvia::db_write_query_builder<system::entities::OutboxEventEntity>;
-    using Records = ruvia::db_write_query_builder<entities::AlertRecordEntity>;
+    using Events = ruvia::db_write_query_builder<service::entities::OutboxEventEntity>;
+    using Records = ruvia::db_write_query_builder<service::entities::AlertRecordEntity>;
 
     // 第 n 波只含各规则的第 n 次变化。同一规则在一批内反复触发和恢复时，按波次先后写入才能还原顺序。
     struct Wave final {

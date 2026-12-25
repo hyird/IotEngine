@@ -5,8 +5,6 @@
 
 #include <ruvia/db_entity.h>
 
-#include "service/modules/sync/sync.tables.entity.h"
-
 namespace service::sync::entities {
 
 RUVIA_DB_PROJECTION(RulePageRow, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(source_device_id, std::string), RUVIA_DB_COLUMN(source_device_name, std::string), RUVIA_DB_COLUMN(source_point_id, std::string), RUVIA_DB_COLUMN(target_device_id, std::string), RUVIA_DB_COLUMN(target_device_name, std::string), RUVIA_DB_COLUMN(target_point_id, std::string), RUVIA_DB_COLUMN(expression, std::string), RUVIA_DB_COLUMN(deadband, double), RUVIA_DB_COLUMN(status, std::string), RUVIA_DB_COLUMN(created_at, std::string), RUVIA_DB_COLUMN(updated_at, std::string), RUVIA_DB_COLUMN(synced_source, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(synced_target, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(synced_at, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(synced_status, std::string), RUVIA_DB_COLUMN(synced_error, std::string), RUVIA_DB_COLUMN(command_id, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(command_status, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(command_reason, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(total, std::int64_t), RUVIA_DB_COLUMN(lower_limit, double, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(upper_limit, double, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(synced_clamped, bool));

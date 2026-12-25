@@ -69,25 +69,25 @@ RUVIA_MODEL(DeviceShareTargetDto, RUVIA_OPTIONAL_FIELD(subject_type, ruvia::mode
 RUVIA_MODEL(DevicePacketBody, RUVIA_OPTIONAL_FIELD(mode, ruvia::model_string), RUVIA_OPTIONAL_FIELD(content, ruvia::model_string));
 
 // 心跳/注册包内容校验
-inline void validatePacket(const std::optional<DevicePacketBody>& packet) {
+[[nodiscard]] inline service::common::Result<void> validatePacket(const std::optional<DevicePacketBody>& packet) {
     if (!packet) {
-        return;
+        return {};
     }
     const std::string_view mode =
         packet->template get<"mode">() ? packet->template get<"mode">()->view() : std::string_view("OFF");
     if (mode != "OFF" && mode != "HEX" && mode != "ASCII") {
-        service::common::fail(18002, "固有属性无效", 400);
+        return service::common::err(18002, "固有属性无效", 400);
     }
     if (mode == "OFF") {
-        return;
+        return {};
     }
     const std::string_view content =
         packet->template get<"content">() ? packet->template get<"content">()->view() : std::string_view{};
     if (content.empty()) {
-        service::common::fail(18002, "固有属性无效", 400);
+        return service::common::err(18002, "固有属性无效", 400);
     }
     if (mode == "ASCII" && content.size() > 256) {
-        service::common::fail(18002, "注册包或心跳包不能超过 256 字节", 400);
+        return service::common::err(18002, "注册包或心跳包不能超过 256 字节", 400);
     }
     if (mode == "HEX") {
         std::string stripped;
@@ -97,17 +97,18 @@ inline void validatePacket(const std::optional<DevicePacketBody>& packet) {
             }
         }
         if (stripped.empty() || stripped.size() % 2 != 0) {
-            service::common::fail(18002, "固有属性无效", 400);
+            return service::common::err(18002, "固有属性无效", 400);
         }
         if (stripped.size() / 2 > 256) {
-            service::common::fail(18002, "注册包或心跳包不能超过 256 字节", 400);
+            return service::common::err(18002, "注册包或心跳包不能超过 256 字节", 400);
         }
         for (const char ch : stripped) {
             if (!std::isxdigit(static_cast<unsigned char>(ch))) {
-                service::common::fail(18002, "固有属性无效", 400);
+                return service::common::err(18002, "固有属性无效", 400);
             }
         }
     }
+    return {};
 }
 
 RUVIA_MODEL(DeviceExternalIoBody, RUVIA_REQUIRED_FIELD(protocolConfigId, ruvia::model_string, RUVIA_UUID("IO 协议配置必须是 UUID")), RUVIA_OPTIONAL_FIELD(derivedPoints, ruvia::model_array<service::protocol::DerivedPointDefinition>, RUVIA_MAX(32, "派生点最多 32 个")));

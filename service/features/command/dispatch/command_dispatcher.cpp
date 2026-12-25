@@ -30,6 +30,7 @@
 #include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
+#include "service/entities/command.entity.h"
 #include "service/features/command/command.entity.h"
 #include "service/features/command/command_events.h"
 #include "service/features/command/dispatch/command_dispatcher.internal.h"
@@ -38,12 +39,11 @@
 #include "service/infra/database/commit.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/redis/commands.h"
-#include "service/modules/command/command.tables.entity.h"
 
 namespace service::command {
 namespace {
 
-using Operation = entities::CommandOperationEntity;
+using Operation = service::entities::CommandOperationEntity;
 using Type = ruvia::db_data_type;
 
 using detail::DispatchOutcome;

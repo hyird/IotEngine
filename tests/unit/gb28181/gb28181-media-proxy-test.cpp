@@ -203,7 +203,9 @@ class TestMediaProxyController final {
     ruvia::task<void> proxy(ruvia::stream_context& c) {
         const auto owner = std::this_thread::get_id();
         require(c.worker().is_current(), "media forwarding started outside its Worker");
-        co_await MediaProxyService::forward(c);
+        if (auto forwarded = co_await MediaProxyService::forward(c); !forwarded) {
+            c.respond(service::common::errorResponse(c, forwarded.error()));
+        }
         require(owner == std::this_thread::get_id() && c.worker().is_current(), "media forwarding left its Worker");
     }
 };

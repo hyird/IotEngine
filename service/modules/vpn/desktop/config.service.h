@@ -5,6 +5,7 @@
 
 #include <ruvia/task.h>
 
+#include "service/common/http/http.h"
 #include "service/middleware/request_context.h"
 #include "service/modules/vpn/vpn.types.h"
 
@@ -17,9 +18,9 @@ class VpnDesktopConfigService final {
         std::string networkId;
     };
 
-    static ruvia::task<ruvia::model_boxed_array<VpnDesktopDevice>> devices(service::middleware::RequestContext& c);
-    static ruvia::task<Config> config(service::middleware::RequestContext& c, std::string_view id);
-    static ruvia::task<void> requireReady(service::middleware::RequestContext& c, std::string_view id);
+    static ruvia::task<service::common::Result<ruvia::model_boxed_array<VpnDesktopDevice>>> devices(service::middleware::RequestContext& c);
+    static ruvia::task<service::common::Result<Config>> config(service::middleware::RequestContext& c, std::string_view id);
+    static ruvia::task<service::common::Result<void>> requireReady(service::middleware::RequestContext& c, std::string_view id);
 };
 
 } // namespace service::vpn

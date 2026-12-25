@@ -9,15 +9,17 @@
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/json_codec.h>
 
+#include "service/entities/device.entity.h"
+#include "service/entities/sync.entity.h"
+#include "service/entities/telemetry.entity.h"
 #include "service/features/telemetry/state/state.entity.h"
-#include "service/modules/sync/sync.tables.entity.h"
 
 namespace service::telemetry {
 namespace {
 
-using Device = device::entities::DeviceEntity;
-using State = device::entities::TelemetryStateEntity;
-using History = device::entities::TelemetryFrameEntity;
+using Device = service::entities::DeviceEntity;
+using State = service::entities::TelemetryStateEntity;
+using History = service::entities::TelemetryFrameEntity;
 using Expr = ruvia::db_expr;
 using Type = ruvia::db_data_type;
 using SourceFrames = ruvia::model_array<persistence::SourceFrame>;
@@ -435,7 +437,7 @@ void SnapshotBatch::append(const ruvia::db_executor& database, ruvia::db_pipelin
 
     // 必须在快照行已加锁后的下一条语句复核。若旧批次等待改绑提交，READ COMMITTED
     // 此时能看到新版本；若采集先写入，改绑方随后会从同一行删除旧键。无需锁规则行。
-    using Rule = sync::entities::DataSyncRuleEntity;
+    using Rule = service::entities::DataSyncRuleEntity;
     const auto device = State::column<"device_id">("s").to_expr();
     const auto sources = State::column<"sync_sources">("s").to_expr();
     const auto rule = Expr::table_column("e", "key");

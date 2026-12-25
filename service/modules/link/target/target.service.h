@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "service/common/collector/collector.port.h"
+#include "service/common/http/http.h"
 #include "service/modules/link/link.entity.h"
 #include "service/modules/link/link.types.h"
 
@@ -17,7 +18,7 @@ class LinkTargetService final {
     // Client ID 视图由请求的 targets 持有，键为规范化的 Broker 主机和端口。
     using MqttClients = std::map<std::pair<std::string, std::int64_t>, std::string_view>;
 
-    static MqttClients validateConfiguration(
+    static service::common::Result<MqttClients> validateConfiguration(
         std::string_view mode,
         std::string_view protocol,
         std::string_view ip,

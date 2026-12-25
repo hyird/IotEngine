@@ -16,6 +16,8 @@
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/entities/identity.entity.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/security/password.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/system/identity/identity.entity.h"
@@ -25,8 +27,8 @@ namespace service::identity {
 namespace {
 
 namespace sql = service::common::database;
-using User = entities::UserEntity;
-using Membership = entities::UserRoleEntity;
+using User = service::entities::UserEntity;
+using Membership = service::entities::UserRoleEntity;
 
 Account accountOf(const User& row) {
     return { row.get<"id">(), row.get<"username">(), row.is_null<"nickname">() ? std::string{} : row.get<"nickname">(), row.get<"status">(), row.get<"token_version">() };
@@ -39,7 +41,7 @@ ruvia::db_predicate sessionOwner(std::string_view id, std::int64_t version) {
 } // namespace
 
 ruvia::task<bool> bootstrapInitialAdmin(ruvia::db_executor database, const std::string& password) {
-    return database.in_transaction([&password](ruvia::db_transaction& tx) -> ruvia::task<bool> {
+    co_return co_await service::infra::database::inTransaction(database, [&password](ruvia::db_transaction& tx) -> ruvia::task<bool> {
         co_await ruvia::pg_transaction(tx).advisory_lock(service::message::lock::kAdminBootstrap);
         if (co_await tx.repository<User>().exists({ .where_ = User::column<"deleted_at">().is_null() })) {
             co_return false;
@@ -51,7 +53,10 @@ ruvia::task<bool> bootstrapInitialAdmin(ruvia::db_executor database, const std::
         const auto id = service::infra::nextUuidV7(uuidState);
         const auto passwordHash = service::infra::hashPassword(password);
         const NewAccount admin{ "admin", passwordHash, "系统管理员", {}, {}, "enabled", {} };
-        co_await createAccount(tx, id, admin);
+        const auto created = co_await createAccount(tx, id, admin);
+        if (!created) {
+            throw std::runtime_error(created.error().message);
+        }
         Membership binding;
         binding.set<"id">(service::infra::nextUuidV7(uuidState));
         binding.set<"user_id">(id);
@@ -82,14 +87,14 @@ ruvia::task<std::optional<Account>> account(ruvia::db_executor database, std::st
     co_return accountOf(*row);
 }
 
-ruvia::task<Account> lockAccount(ruvia::db_transaction& tx, std::string_view userId) {
+ruvia::task<service::common::Result<Account>> lockAccount(ruvia::db_transaction& tx, std::string_view userId) {
     auto query = tx.repository<User>().query_builder();
     query.select({ { "id" }, { "username" }, { "nickname" }, { "status" }, { "token_version" } })
         .where(sql::activeId<User>(userId))
         .lock({ .mode_ = ruvia::db_row_lock::update });
     const auto row = co_await query.get_first();
     if (!row) {
-        service::common::fail(12001, "用户不存在", 404);
+        co_return service::common::err(12001, "用户不存在", 404);
     }
     co_return accountOf(*row);
 }
@@ -202,10 +207,10 @@ ruvia::task<ruvia::model_boxed_array<UserOptionDto>> enabledUsers(ruvia::db_exec
     co_return result;
 }
 
-ruvia::task<void> createAccount(ruvia::db_transaction& tx, std::string_view id, const NewAccount& account) {
+ruvia::task<service::common::Result<void>> createAccount(ruvia::db_transaction& tx, std::string_view id, const NewAccount& account) {
     const auto& [username, passwordHash, nickname, phone, email, status, departmentId] = account;
     if (co_await tx.repository<User>().exists({ .where_ = User::column<"username">() == username && User::column<"deleted_at">().is_null() })) {
-        service::common::fail(12002, "用户名已存在", 409);
+        co_return service::common::err(12002, "用户名已存在", 409);
     }
     User user;
     user.set<"id">(id);
@@ -233,9 +238,10 @@ ruvia::task<void> createAccount(ruvia::db_transaction& tx, std::string_view id, 
         user.set<"department_id">(departmentId);
     }
     (void)co_await tx.repository<User>().insert(user);
+    co_return service::common::Result<void>{};
 }
 
-ruvia::task<void> updateAccount(ruvia::db_transaction& tx, std::string_view id, const AccountChanges& changes) {
+ruvia::task<service::common::Result<void>> updateAccount(ruvia::db_transaction& tx, std::string_view id, const AccountChanges& changes) {
     auto update = tx.repository<User>().update_builder();
     if (changes.nickname) {
         update.set(*changes.nickname ? User::column<"nickname">().set(**changes.nickname) : User::column<"nickname">().set_null());
@@ -260,16 +266,18 @@ ruvia::task<void> updateAccount(ruvia::db_transaction& tx, std::string_view id, 
     }
     update.set(User::column<"updated_at">().set_now()).where(sql::activeId<User>(id));
     if ((co_await update.execute()).affected_rows() != 1) {
-        service::common::fail(12001, "用户不存在", 404);
+        co_return service::common::err(12001, "用户不存在", 404);
     }
+    co_return service::common::Result<void>{};
 }
 
-ruvia::task<void> deleteAccount(ruvia::db_transaction& tx, std::string_view id) {
+ruvia::task<service::common::Result<void>> deleteAccount(ruvia::db_transaction& tx, std::string_view id) {
     auto update = tx.repository<User>().update_builder();
     update.set(User::column<"token_version">().increment()).set(User::column<"deleted_at">().set_now()).set(User::column<"updated_at">().set_now()).where(sql::activeId<User>(id));
     if ((co_await update.execute()).affected_rows() != 1) {
-        service::common::fail(12001, "用户不存在", 404);
+        co_return service::common::err(12001, "用户不存在", 404);
     }
+    co_return service::common::Result<void>{};
 }
 
 ruvia::task<void> replaceRoles(

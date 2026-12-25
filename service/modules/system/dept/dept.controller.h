@@ -4,11 +4,13 @@
 #include <string>
 
 #include <ruvia/controller.h>
+#include <ruvia/db_installer.h>
 #include <ruvia/model_binding.h>
 
 #include "service/common/http/http.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/permission.h"
+#include "service/middleware/request_context.h"
 #include "service/modules/system/dept/dept.service.h"
 #include "service/modules/system/dept/dept.types.h"
 
@@ -36,26 +38,26 @@ class DeptController final {
         const auto parentId =
             query.get<"parentId">() ? std::optional<std::string_view>(query.get<"parentId">()->view())
                                     : std::nullopt;
-        co_return c.json(service::common::ok<DeptPageResponse>(co_await DeptService::list(c, query.get<"page">(), query.get<"pageSize">(), keyword, status, parentId)));
+        co_return service::common::respondOk<DeptPageResponse>(c, co_await DeptService::list(ruvia::db(c), query.get<"page">(), query.get<"pageSize">(), keyword, status, parentId));
     }
 
     ruvia::task<ruvia::http_response> options(ruvia::buffered_context& c) {
-        co_return c.json(service::common::ok<DeptOptionsResponse>(co_await DeptService::options(c)));
+        co_return c.json(service::common::ok<DeptOptionsResponse>(co_await DeptService::options(ruvia::db(c))));
     }
 
     ruvia::task<ruvia::http_response> create(ruvia::buffered_context& c, const CreateDeptBody& body) {
-        co_await DeptService::create(c, body);
-        co_return c.json(service::common::operation("创建成功"));
+        service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
+        co_return service::common::respondOperation(c, co_await DeptService::create(request, body), "创建成功");
     }
 
     ruvia::task<ruvia::http_response> update(ruvia::buffered_context& c, const DeptIdParams& params, const UpdateDeptBody& body) {
-        co_await DeptService::update(c, params.get<"id">().view(), body);
-        co_return c.json(service::common::operation("更新成功"));
+        service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
+        co_return service::common::respondOperation(c, co_await DeptService::update(request, params.get<"id">().view(), body), "更新成功");
     }
 
     ruvia::task<ruvia::http_response> remove(ruvia::buffered_context& c, const DeptIdParams& params) {
-        co_await DeptService::remove(c, params.get<"id">().view());
-        co_return c.json(service::common::operation("删除成功"));
+        service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
+        co_return service::common::respondOperation(c, co_await DeptService::remove(request, params.get<"id">().view()), "删除成功");
     }
 };
 

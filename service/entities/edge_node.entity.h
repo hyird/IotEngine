@@ -6,9 +6,39 @@
 #include <ruvia/db_entity.h>
 #include <ruvia/model_schema.h>
 
-#include "service/common/edge/edge.message.h"
+namespace service::entities {
 
-namespace service::edge_node::entities {
+RUVIA_DB_ENTITY(
+    EdgeConfigRevisionEntity,
+    "edge_config_revision",
+    RUVIA_DB_COLUMN(node_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }),
+    RUVIA_DB_COLUMN(revision, std::int64_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::big_int, .primary_key_ = true }),
+    RUVIA_DB_COLUMN(sha256, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 64 }),
+    RUVIA_DB_COLUMN(content_sha256, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 64 }),
+    RUVIA_DB_COLUMN(item_count, std::int32_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::integer }),
+    RUVIA_DB_COLUMN(status, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 20, .default_expression_ = ruvia::fixed_string{ "'pending'::character varying" } }),
+    RUVIA_DB_COLUMN(message, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 256, .default_expression_ = ruvia::fixed_string{ "''::character varying" } }),
+    RUVIA_DB_COLUMN(created_by, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .nullable_ = true }),
+    RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }),
+    RUVIA_DB_COLUMN(completed_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true }),
+    RUVIA_DB_COLUMN(payload, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb }),
+    RUVIA_DB_COLUMN(delivery_generation, std::int64_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::big_int, .default_expression_ = ruvia::fixed_string{ "0" } })
+);
+
+RUVIA_DB_ENTITY(
+    EdgeNodeGroupEntity,
+    "edge_node_group",
+    RUVIA_DB_COLUMN(id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }),
+    RUVIA_DB_COLUMN(name, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 100 }),
+    RUVIA_DB_COLUMN(parent_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .nullable_ = true }),
+    RUVIA_DB_COLUMN(status, std::string, ruvia::db_column_options{ .enum_name_ = ruvia::fixed_string{ "status_enum" }, .default_expression_ = ruvia::fixed_string{ "'enabled'::status_enum" } }),
+    RUVIA_DB_COLUMN(sort_order, std::int32_t, ruvia::db_column_options{ .default_expression_ = ruvia::fixed_string{ "0" } }),
+    RUVIA_DB_COLUMN(remark, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .nullable_ = true, .length_ = 500 }),
+    RUVIA_DB_COLUMN(created_by, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid }),
+    RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }),
+    RUVIA_DB_COLUMN(updated_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }),
+    RUVIA_DB_COLUMN(deleted_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true })
+);
 
 // Redis ORM does not expose its encoded physical key for a fenced Lua write.
 // This fixed-key JSON mapping is used by GET and the atomic compare-and-publish.
@@ -20,12 +50,6 @@ RUVIA_MODEL(
     RUVIA_REQUIRED_FIELD(observed_at_ms, std::int64_t),
     RUVIA_REQUIRED_FIELD(snapshot, ruvia::model_string)
 );
-
-// 节点控制回执以 Redis String 保存 Protobuf 字节（日志、日志等级及网关配置）。
-// 固定 Hash ORM 无法映射该标量；键由 service::message::edge 定义。
-struct NodeResultRecord final {
-    std::string protobufBytes;
-};
 
 RUVIA_DB_ENTITY(
     EdgeDtuEntity,
@@ -112,4 +136,10 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(completed_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true })
 );
 
-} // namespace service::edge_node::entities
+// 节点控制回执以 Redis String 保存 Protobuf 字节（日志、日志等级及网关配置）。
+// 固定 Hash ORM 无法映射该标量；键由 service::message::edge 定义。
+struct NodeResultRecord final {
+    std::string protobufBytes;
+};
+
+} // namespace service::entities

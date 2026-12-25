@@ -8,6 +8,7 @@
 #include <ruvia/model_json.h>
 #include <ruvia/model_scalars.h>
 
+#include "service/common/http/http.h"
 #include "service/infra/logging/log.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/permission.h"
@@ -18,23 +19,32 @@ namespace service::vpn {
 
 VpnDesktopLiveQuery::VpnDesktopLiveQuery(std::string_view peerId) : peerId_(ruvia::uuid::try_parse(peerId).value().to_string()) {}
 
-ruvia::task<std::string> VpnDesktopLiveQuery::snapshot(service::middleware::RequestContext& request) {
-    co_await service::middleware::requirePermission(request, "iot:vpn:query");
-    co_await service::middleware::requirePermission(request, "iot:vpn:enroll");
-    co_await service::middleware::requirePermission(request, "iot:edge:query");
+ruvia::task<service::common::Result<std::string>> VpnDesktopLiveQuery::snapshot(service::middleware::RequestContext& request) {
+    if (auto allowed = co_await service::middleware::requirePermission(request, "iot:vpn:query"); !allowed) {
+        co_return service::common::err(std::move(allowed.error()));
+    }
+    if (auto allowed = co_await service::middleware::requirePermission(request, "iot:vpn:enroll"); !allowed) {
+        co_return service::common::err(std::move(allowed.error()));
+    }
+    if (auto allowed = co_await service::middleware::requirePermission(request, "iot:edge:query"); !allowed) {
+        co_return service::common::err(std::move(allowed.error()));
+    }
     // While replacing the selection, accept changes for newly selected
     // nodes as well. update() filters queued events against the new snapshot.
     networkId_.clear();
     auto config = co_await VpnDesktopConfigService::config(request, peerId_);
-    networkId_ = std::move(config.networkId);
+    if (!config) {
+        co_return service::common::err(std::move(config.error()));
+    }
+    networkId_ = std::move(config->networkId);
     edgeNodeIds_.clear();
-    for (const auto& id : config.document.get<"edgeNodeIds">()) {
+    for (const auto& id : config->document.get<"edgeNodeIds">()) {
         edgeNodeIds_.emplace(id.view());
     }
-    co_return ruvia::to_json(common::dataResponse(std::move(config.document)));
+    co_return ruvia::to_json(common::dataResponse(std::move(config->document)));
 }
 
-ruvia::task<std::optional<std::string>> VpnDesktopLiveQuery::update(service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) {
+ruvia::task<service::common::Result<std::optional<std::string>>> VpnDesktopLiveQuery::update(service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) {
     const auto* desktops = changes.find(service::message::live::topic::kVpnDesktop);
     const bool desktopChanged = desktops && (!*desktops || (*desktops)->contains(peerId_));
     const auto* networks = changes.find(service::message::live::topic::kVpn);
@@ -44,15 +54,25 @@ ruvia::task<std::optional<std::string>> VpnDesktopLiveQuery::update(service::mid
                                  return (*nodes)->contains(id);
                              }));
     if (!desktopChanged && !networkChanged && !edgeChanged) {
-        co_return std::nullopt;
+        co_return std::optional<std::string>{};
     }
-    co_return co_await snapshot(request);
+    auto full = co_await snapshot(request);
+    if (!full) {
+        co_return service::common::err(std::move(full.error()));
+    }
+    co_return std::optional<std::string>(std::move(*full));
 }
 
 ruvia::task<void> VpnDesktopLiveQuery::serve(service::middleware::EventStreamRequest live, std::string userId) & {
-    service::middleware::RequestContext request(live.context, std::move(userId));
-    co_await service::middleware::requirePermission(request, "iot:vpn:enroll");
-    co_await service::middleware::requirePermission(request, "iot:edge:query");
+    service::middleware::RequestContext request(live.context(), std::move(userId));
+    if (auto allowed = co_await service::middleware::requirePermission(request, "iot:vpn:enroll"); !allowed) {
+        live.context().respond(service::common::errorResponse(live.context(), allowed.error()));
+        co_return;
+    }
+    if (auto allowed = co_await service::middleware::requirePermission(request, "iot:edge:query"); !allowed) {
+        live.context().respond(service::common::errorResponse(live.context(), allowed.error()));
+        co_return;
+    }
     std::vector<service::middleware::LiveChannel> channels;
     channels.push_back({
         .event = "snapshot",
@@ -76,12 +96,20 @@ ruvia::task<void> VpnDesktopLiveQuery::serve(service::middleware::EventStreamReq
         },
     });
     VpnDesktopSessionService session(request, peerId_);
-    co_await session.open();
+    if (auto opened = co_await session.open(); !opened) {
+        live.context().respond(service::common::errorResponse(live.context(), opened.error()));
+        co_return;
+    }
     std::exception_ptr failure;
     try {
-        co_await service::middleware::serveLive(live, request.userId, std::move(channels), [&session, &request] {
-            session.checkRenewal();
-            (void)service::middleware::requireAuth(request.connection());
+        co_await service::middleware::serveLive(live, request.userId, std::move(channels), [&session, &request]() -> service::common::Result<void> {
+            if (auto renewed = session.checkRenewal(); !renewed) {
+                return renewed;
+            }
+            if (auto user = service::middleware::tryRequireAuth(request.connection()); !user) {
+                return service::common::err(user.error());
+            }
+            return {};
         });
     } catch (...) {
         failure = std::current_exception();

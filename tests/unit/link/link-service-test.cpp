@@ -90,13 +90,12 @@ void verifyTargetHosts() {
     target.ensure<"mqtt">().set<"clientId">("collector");
     const auto accepts = [&](std::string_view protocol, std::string_view host) {
         target.set<"ip">(host);
-        try {
-            LinkTargetService::validateConfiguration("TCP Client", protocol, "", 0, targets);
+        const auto result = LinkTargetService::validateConfiguration("TCP Client", protocol, "", 0, targets);
+        if (result) {
             return true;
-        } catch (const service::common::HttpError& error) {
-            require(error.view().status().value() == 400 && error.view().code() == "15003", "invalid host returned an unexpected error");
-            return false;
         }
+        require(result.error().status == 400 && result.error().code == 15003, "invalid host returned an unexpected error");
+        return false;
     };
     for (const auto host : { "localhost", "broker-1.example.", "192.0.2.1", "2001:db8::1" }) {
         require(accepts("MQTT", host), "valid MQTT host rejected");
@@ -118,12 +117,8 @@ void verifyMqttSessionIdentity() {
     add("first", "broker.example");
     add("second", "BROKER.Example.");
     const auto rejects = [&](int status) {
-        try {
-            LinkTargetService::validateConfiguration("TCP Client", "MQTT", "", 0, targets);
-        } catch (const service::common::HttpError& error) {
-            return error.view().status().value() == status;
-        }
-        return false;
+        const auto result = LinkTargetService::validateConfiguration("TCP Client", "MQTT", "", 0, targets);
+        return !result && result.error().status == status;
     };
     require(rejects(409), "case and trailing dot must not hide a duplicate MQTT broker");
     targets[0].set<"ip">("2001:db8::1");

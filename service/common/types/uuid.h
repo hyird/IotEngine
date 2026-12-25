@@ -2,7 +2,6 @@
 
 #include <array>
 #include <cstdint>
-#include <cstring>
 #include <ranges>
 #include <span>
 #include <string>
@@ -19,19 +18,9 @@ struct UuidV7State {
     std::array<std::uint8_t, 10> sequence{};
 };
 
-inline bool uuidBytes(std::string_view value, std::span<std::uint8_t, ruvia::uuid::byte_size> output) noexcept {
-    const auto id = ruvia::uuid::try_parse(value);
-    if (!id) {
-        return false;
-    }
-    std::memcpy(output.data(), id->bytes().data(), output.size());
-    return true;
-}
+[[nodiscard]] bool uuidBytes(std::string_view value, std::span<std::uint8_t, ruvia::uuid::byte_size> output) noexcept;
 
-inline std::string uuidText(std::string_view wire) {
-    const auto id = ruvia::uuid::try_from_value(ruvia::as_bytes(wire));
-    return id ? id->to_string() : std::string{};
-}
+[[nodiscard]] std::string uuidText(std::string_view wire);
 
 // 变更通知可能混有非 UUID 标识。只把已解析的 UUID 用于实体筛选。
 inline std::vector<ruvia::uuid> changeUuids(const std::ranges::sized_range auto& ids) {
@@ -45,8 +34,6 @@ inline std::vector<ruvia::uuid> changeUuids(const std::ranges::sized_range auto&
     return result;
 }
 
-inline bool isOptionalUuidField(const ruvia::model_string& value) noexcept {
-    return value.empty() || ruvia::uuid::try_parse(value.view());
-}
+[[nodiscard]] bool isOptionalUuidField(const ruvia::model_string& value) noexcept;
 
 } // namespace service::common

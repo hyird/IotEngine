@@ -18,10 +18,11 @@
 #include "service/common/live/change.port.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/types/uuid.h"
+#include "service/entities/device.entity.h"
+#include "service/entities/telemetry.entity.h"
 #include "service/features/open_access/delivery_catalog.h"
 #include "service/infra/database/commit.h"
 #include "service/infra/logging/log.h"
-#include "service/modules/device/device.tables.entity.h"
 
 namespace service::telemetry {
 namespace {
@@ -136,8 +137,8 @@ struct Owner::Effects final {
     // 仅在流水线回包丢失时检查。任一实际写入的告警事件或严格前进的设备游标
     // 都能确认整个隐式事务；没有证据时仍须丢弃内存状态，按采集键恢复。
     ruvia::task<bool> cursorVisible(ruvia::db_executor database) const {
-        using Device = device::entities::DeviceEntity;
-        using State = device::entities::TelemetryStateEntity;
+        using Device = service::entities::DeviceEntity;
+        using State = service::entities::TelemetryStateEntity;
         // 事务只有一个结果，选一个真正写快照的设备即可。sequence 保证同一
         // 观测时间下接收时间严格递增；迟到和派生帧不推进游标，不能用来确认。
         std::unordered_map<std::string_view, const Frame*> cursors;
@@ -200,7 +201,7 @@ struct Owner::Effects final {
     // 普通批次不查历史。回包丢失或窗口外重投撞主键时，按原键一次查齐已存样本。
     // 这些样本已经提交，不能再推进最新值和同步规则。
     ruvia::task<void> findPersisted(ruvia::db_executor database, const Batch& batch) {
-        using History = device::entities::TelemetryFrameEntity;
+        using History = service::entities::TelemetryFrameEntity;
         using Expr = ruvia::db_expr;
         using Type = ruvia::db_data_type;
         ruvia::model_array<HistoryKey> keys;

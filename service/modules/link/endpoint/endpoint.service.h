@@ -6,6 +6,7 @@
 #include <ruvia/db_executor.h>
 #include <ruvia/task.h>
 
+#include "service/common/http/http.h"
 #include "service/middleware/request_context.h"
 #include "service/modules/link/link.types.h"
 
@@ -19,7 +20,7 @@ class LinkEndpointService final {
         bool changed;
     };
 
-    static ruvia::task<Endpoint> configure(
+    static ruvia::task<service::common::Result<Endpoint>> configure(
         service::middleware::RequestContext& c,
         ruvia::db_transaction& tx,
         const SaveLinkBody& body,

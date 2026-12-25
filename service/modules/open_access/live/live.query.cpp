@@ -79,58 +79,90 @@ bool AccessLiveQuery::relevant(const service::message::live::ChangeSet& changes)
     return false;
 }
 
-ruvia::task<ruvia::json_value> AccessLiveQuery::read(ruvia::context& context) const {
+ruvia::task<service::common::Result<ruvia::json_value>> AccessLiveQuery::read(service::middleware::RequestContext& request) const {
     switch (view_) {
-        case View::Devices:
-            co_return ruvia::json_value::parse(co_await ExternalQueryService::devices(context, session_)).value();
+        case View::Devices: {
+            auto payload = co_await ExternalQueryService::devices(request, session_);
+            if (!payload) {
+                co_return service::common::err(std::move(payload.error()));
+            }
+            co_return ruvia::json_value::parse(std::move(*payload)).value();
+        }
         case View::Realtime:
-            co_return co_await ExternalQueryService::realtime(context, session_, deviceId_);
+            co_return co_await ExternalQueryService::realtime(request, session_, deviceId_);
         case View::History:
-            co_return co_await ExternalHistoryService::history(context, session_, deviceId_);
-        case View::Alerts:
-            co_return ruvia::json_value::parse(co_await ExternalQueryService::alerts(context, session_)).value();
+            co_return co_await ExternalHistoryService::history(request, session_, deviceId_);
+        case View::Alerts: {
+            auto payload = co_await ExternalQueryService::alerts(request, session_);
+            if (!payload) {
+                co_return service::common::err(std::move(payload.error()));
+            }
+            co_return ruvia::json_value::parse(std::move(*payload)).value();
+        }
     }
     throw std::logic_error("invalid open access view");
 }
 
-ruvia::task<service::common::DataResponse<ruvia::json_value>> AccessLiveQuery::snapshot(ruvia::context& context, bool reauthorize) {
+ruvia::task<service::common::Result<service::common::DataResponse<ruvia::json_value>>> AccessLiveQuery::snapshot(service::middleware::RequestContext& request, bool reauthorize) {
     const auto spec = describe(view_);
     if (reauthorize) {
-        session_ = co_await AccessAuthorizationService::authenticate(context, spec.scope);
+        auto session = co_await AccessAuthorizationService::authenticate(request, spec.scope);
+        if (!session) {
+            co_return service::common::err(std::move(session.error()));
+        }
+        session_ = std::move(*session);
     }
     if (session_.expiresAtMs > 0 && session_.expiresAtMs <= service::message::utcNowMilliseconds()) {
-        service::common::fail(kUnauthorizedErrorCode, "AccessKey 已过期", 401);
+        co_return service::common::err(kUnauthorizedErrorCode, "AccessKey 已过期", 401);
     }
     if (!audited_ && spec.byDevice) {
-        deviceId_ = service::utils::trim(ExternalQueryService::parameter(context.request(), "deviceId"));
+        auto deviceParam = ExternalQueryService::parameter(request.connection().request(), "deviceId");
+        if (!deviceParam) {
+            co_return service::common::err(std::move(deviceParam.error()));
+        }
+        deviceId_ = service::utils::trim(*deviceParam);
         if (subscription_ && session_.allowsDevice(deviceId_)) {
             const std::string_view ids[]{ deviceId_ };
             subscription_->updateVisible(ids);
         }
     }
-    auto data = co_await read(context);
+    auto data = co_await read(request);
+    if (!data) {
+        co_return service::common::err(std::move(data.error()));
+    }
     if (!audited_) {
-        co_await AccessLogService::audit(context, spec.action, session_, deviceId_, data.view());
+        co_await AccessLogService::audit(request, spec.action, session_, deviceId_, data->view());
         audited_ = true;
     }
-    co_return service::common::dataResponse(std::move(data));
+    co_return service::common::dataResponse(std::move(*data));
 }
 
 // The coroutine frame owns one query and its authorization for the full request.
 ruvia::task<void> AccessLiveQuery::serve(ruvia::stream_context& context, View view) {
     const auto mediaType = context.request().negotiate(ruvia::context_request::negotiable_field::media_type, { "application/json", "text/event-stream" });
     if (!mediaType) {
-        service::common::fail(service::common::kNotAcceptableErrorCode, "This query requires text/event-stream", 406);
+        context.respond(service::common::errorResponse(context, service::common::DomainError::of(service::common::kNotAcceptableErrorCode, "This query requires text/event-stream", 406)));
+        co_return;
     }
     AccessLiveQuery query(view);
     if (*mediaType == "application/json") {
-        auto body = co_await query.snapshot(context, true);
+        service::middleware::RequestContext request(context, {});
+        auto body = co_await query.snapshot(request, true);
+        if (!body) {
+            context.respond(service::common::errorResponse(context, body.error()));
+            co_return;
+        }
         const ruvia::http_header_view headers[]{ { "Cache-Control", "no-store" }, { "Vary", "Accept" }, { "X-Snapshot-Topic", topic::kAccess }, { "X-Snapshot-Coalesce-Ms", "0" } };
-        context.respond(context.json(body, { .headers_ = headers }));
+        context.respond(context.json(*body, { .headers_ = headers }));
         co_return;
     }
     if (view == View::Realtime) {
-        query.subscription_ = common::requirePort<common::TelemetryPort>(context, "Telemetry port is not registered").subscribe(context);
+        const auto& telemetryPort = context.worker_state<common::TelemetryPort>();
+        if (!telemetryPort) {
+            context.respond(service::common::errorResponse(context, service::common::DomainError::of(service::common::kServiceUnavailableErrorCode, "Telemetry port is not registered", 503)));
+            co_return;
+        }
+        query.subscription_ = telemetryPort.subscribe(context);
     }
     const auto names = describe(view).topics;
     std::vector<std::string> topics(names.begin(), names.end());
@@ -138,27 +170,35 @@ ruvia::task<void> AccessLiveQuery::serve(ruvia::stream_context& context, View vi
     middleware::LiveChannel channel{
         "snapshot",
         std::move(topics),
-        [&query](middleware::RequestContext& request) -> ruvia::task<std::string> {
-            co_return ruvia::to_json(co_await query.snapshot(request.connection(), true));
+        [&query](middleware::RequestContext& request) -> ruvia::task<service::common::Result<std::string>> {
+            auto result = co_await query.snapshot(request, true);
+            if (!result) {
+                co_return service::common::err(std::move(result.error()));
+            }
+            co_return ruvia::to_json(*result);
         },
-        [&query](middleware::RequestContext& request, const message::live::ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
+        [&query](middleware::RequestContext& request, const message::live::ChangeSet& changes) -> ruvia::task<service::common::Result<std::optional<std::string>>> {
             const bool reauthorize = changes.find(topic::kAccess) != nullptr;
             if (!reauthorize && !query.relevant(changes)) {
-                co_return std::nullopt;
+                co_return std::optional<std::string>{};
             }
-            co_return ruvia::to_json(co_await query.snapshot(request.connection(), reauthorize));
+            auto result = co_await query.snapshot(request, reauthorize);
+            if (!result) {
+                co_return service::common::err(std::move(result.error()));
+            }
+            co_return std::optional<std::string>(ruvia::to_json(*result));
         }
     };
     middleware::SnapshotStream policy{
         std::chrono::minutes(5),
-        [&query] {
+        [&query]() -> service::common::Result<std::chrono::steady_clock::time_point> {
             const auto expires = query.session_.expiresAtMs;
             if (expires <= 0) {
                 return std::chrono::steady_clock::time_point::max();
             }
             const auto remaining = expires - message::utcNowMilliseconds();
             if (remaining <= 0) {
-                common::fail(kUnauthorizedErrorCode, "AccessKey 已过期", 401);
+                return service::common::err(kUnauthorizedErrorCode, "AccessKey 已过期", 401);
             }
             return ruvia::deadline_after(std::chrono::milliseconds(remaining));
         }

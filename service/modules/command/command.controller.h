@@ -11,7 +11,7 @@
 namespace service::command {
 inline ruvia::task<ruvia::http_response> submitDeviceCommand(ruvia::context& c, const CommandDeviceParams& params, const SubmitCommandBody& body) {
     service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-    co_return c.json(service::common::ok<DeviceCommandCreateResponse>(co_await CommandService::create(request, params.get<"id">().view(), body)));
+    co_return service::common::respondOk<DeviceCommandCreateResponse>(c, co_await CommandService::create(request, params.get<"id">().view(), body));
 }
 
 class CommandController final {

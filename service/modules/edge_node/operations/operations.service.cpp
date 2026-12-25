@@ -20,6 +20,7 @@
 #include "service/common/http/http.h"
 #include "service/common/live/live.port.h"
 #include "service/common/messaging/envelope.h"
+#include "service/entities/edge_node.entity.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/worker/wake.h"
 
@@ -31,32 +32,44 @@ std::string EdgeOperationService::binary(const std::uint8_t* data, std::size_t s
 
 namespace {
 
-std::string encodeRequest(const google::protobuf::MessageLite& request) {
+service::common::Result<std::string> encodeRequest(const google::protobuf::MessageLite& request) {
     std::string payload;
     if (!request.SerializeToString(&payload)) {
-        common::fail(17010, "边缘命令编码失败", 500);
+        return common::err(17010, "边缘命令编码失败", 500);
     }
     return payload;
 }
 
 } // namespace
 
-ruvia::task<void> EdgeOperationService::queueControl(service::middleware::RequestContext& context, std::string_view nodeId, message::edge::NodeOperation operation, const google::protobuf::MessageLite& request, common::EdgeControlWindow* window) {
-    const auto payload = encodeRequest(request);
-    co_await common::requirePort<common::EdgeNodePort>(context, "Edge operation port is not registered")
-        .executeNodeOperation(common::connectionContext(context), operation, nodeId, payload, window);
+ruvia::task<service::common::Result<void>> EdgeOperationService::queueControl(service::middleware::RequestContext& context, std::string_view nodeId, message::edge::NodeOperation operation, const google::protobuf::MessageLite& request, common::EdgeControlWindow* window) {
+    auto payload = encodeRequest(request);
+    if (!payload) {
+        co_return common::err(std::move(payload.error()));
+    }
+    const auto& edge = context.worker_state<common::EdgeNodePort>();
+    if (!edge) {
+        co_return common::err(common::kServiceUnavailableErrorCode, "Edge operation port is not registered", 503);
+    }
+    co_return co_await edge.executeNodeOperation(common::connectionContext(context), operation, nodeId, *payload, window);
 }
 
-ruvia::task<void> EdgeOperationService::stageTask(service::middleware::RequestContext& c, ruvia::db_transaction& transaction, message::edge::NodeOperation operation, std::string_view nodeId, std::string_view taskId, std::string metadata, const google::protobuf::MessageLite& request) {
-    const auto payload = encodeRequest(request);
-    co_await common::requirePort<common::EdgeNodePort>(c, "Edge operation port is not registered")
-        .stageTask(common::connectionContext(c), transaction, { operation, nodeId, taskId, c.userId, metadata, payload });
+ruvia::task<service::common::Result<void>> EdgeOperationService::stageTask(service::middleware::RequestContext& c, ruvia::db_transaction& transaction, message::edge::NodeOperation operation, std::string_view nodeId, std::string_view taskId, std::string metadata, const google::protobuf::MessageLite& request) {
+    auto payload = encodeRequest(request);
+    if (!payload) {
+        co_return common::err(std::move(payload.error()));
+    }
+    const auto& edge = c.worker_state<common::EdgeNodePort>();
+    if (!edge) {
+        co_return common::err(common::kServiceUnavailableErrorCode, "Edge operation port is not registered", 503);
+    }
+    co_return co_await edge.stageTask(common::connectionContext(c), transaction, { operation, nodeId, taskId, c.userId, metadata, *payload });
 }
 
 // Confirm the reply watcher on this Worker's LiveHub before sending the request.
 // Lost notifications are recovered from the persisted result, never by
 // issuing the control request twice.
-ruvia::task<std::optional<entities::NodeResultRecord>> EdgeOperationService::requestNodeResult(service::middleware::RequestContext& c, std::string_view nodeId, std::string_view session, message::edge::NodeOperation operation, const google::protobuf::MessageLite& request, const std::string& key) {
+ruvia::task<service::common::Result<std::optional<service::entities::NodeResultRecord>>> EdgeOperationService::requestNodeResult(service::middleware::RequestContext& c, std::string_view nodeId, std::string_view session, message::edge::NodeOperation operation, const google::protobuf::MessageLite& request, const std::string& key) {
     const auto hub = c.worker_state<std::shared_ptr<service::common::LivePort>>();
     if (!hub) {
         throw std::runtime_error("edge node result watcher requires the Worker live port");
@@ -79,18 +92,18 @@ ruvia::task<std::optional<entities::NodeResultRecord>> EdgeOperationService::req
         }
     );
     // 结果就绪和接管通知可以乱序；初读、重连补读和最后一次补读都在同一租约下取值。
-    const auto readResult = [&]() -> ruvia::task<std::optional<entities::NodeResultRecord>> {
+    const auto readResult = [&]() -> ruvia::task<service::common::Result<std::optional<service::entities::NodeResultRecord>>> {
         auto values = co_await redis(c).mget(sessionKey, key);
         if (!values[0] || *values[0] != session) {
-            common::fail(17019, "节点连接已变更", 409);
+            co_return common::err(17019, "节点连接已变更", 409);
         }
         if (!values[1]) {
-            co_return std::nullopt;
+            co_return std::optional<service::entities::NodeResultRecord>{};
         }
-        co_return entities::NodeResultRecord{ std::move(*values[1]) };
+        co_return std::optional<service::entities::NodeResultRecord>{ service::entities::NodeResultRecord{ std::move(*values[1]) } };
     };
     bool requested = false;
-    std::optional<entities::NodeResultRecord> result;
+    std::optional<service::entities::NodeResultRecord> result;
     while (!c.stop_token().stop_requested() && !deadline.expired()) {
         while (!watcher->confirmed() && !c.stop_token().stop_requested() && !deadline.expired()) {
             const auto status = co_await confirmWake.wait({ .timeout_ = deadline.timeout(), .stop_token_ = c.stop_token() });
@@ -102,13 +115,19 @@ ruvia::task<std::optional<entities::NodeResultRecord>> EdgeOperationService::req
             break;
         }
         if (!requested) {
-            co_await EdgeOperationService::queueControl(c, nodeId, operation, request, &window);
+            if (auto queued = co_await EdgeOperationService::queueControl(c, nodeId, operation, request, &window); !queued) {
+                co_return common::err(std::move(queued.error()));
+            }
             requested = true;
         }
         while (!c.stop_token().stop_requested() && !deadline.expired() && watcher->confirmed()) {
             bool transientError = false;
             try {
-                result = co_await readResult();
+                auto read = co_await readResult();
+                if (!read) {
+                    co_return common::err(std::move(read.error()));
+                }
+                result = std::move(*read);
                 if (result) {
                     break;
                 }
@@ -135,7 +154,11 @@ ruvia::task<std::optional<entities::NodeResultRecord>> EdgeOperationService::req
     }
     if (!c.stop_token().stop_requested()) {
         if (!result) {
-            result = co_await readResult();
+            auto read = co_await readResult();
+            if (!read) {
+                co_return common::err(std::move(read.error()));
+            }
+            result = std::move(*read);
         }
         (void)co_await redis(c).del(key);
     }

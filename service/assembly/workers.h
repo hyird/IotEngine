@@ -73,7 +73,7 @@ struct WorkerLinks final {
     std::shared_ptr<std::vector<observability::RuntimeDiagnostics>> diagnostics;
 };
 
-void installWorkerState(ruvia::application& app, const config::ProcessConfig& process, const edge::config::Config& edgeConfig, const WorkerLinks& links);
+void installWorkerState(ruvia::application& app, const config::ProcessConfig& process, const edge::config::Config& edgeConfig, const vpn::config::Config& vpnConfig, const WorkerLinks& links);
 
 // Only the supervisor visits the owner collection. Each posted operation holds
 // its own worker's components and never receives another worker's handle.

@@ -17,24 +17,23 @@ void require(bool value, const char* reason) {
 std::int64_t validate(std::string_view raw) {
     const auto body = ruvia::parse_json<service::protocol::ExpressionValidateBody>(raw).value();
     const auto result = service::protocol::ProtocolExpressionService::validateExpression(body);
-    return result.get<"requiredFunctionLevel">();
+    require(result.has_value(), "valid expression rejected");
+    return result->get<"requiredFunctionLevel">();
 }
 
 std::int64_t testedLevel(std::string_view raw) {
     const auto body = ruvia::parse_json<service::protocol::ExpressionTestBody>(raw).value();
     const auto result = service::protocol::ProtocolExpressionService::testExpression(body);
-    return result.get<"requiredFunctionLevel">();
+    require(result.has_value(), "valid test expression rejected");
+    return result->get<"requiredFunctionLevel">();
 }
 
 std::string rejection(std::string_view raw) {
-    try {
-        (void)validate(raw);
-    } catch (const service::common::HttpError& error) {
-        const auto info = error.view();
-        require(info.code() == "16004" && info.status().value() == 400, "expression rejection used the wrong error code");
-        return std::string(info.message());
-    }
-    throw std::runtime_error("invalid expression accepted");
+    const auto body = ruvia::parse_json<service::protocol::ExpressionValidateBody>(raw).value();
+    const auto result = service::protocol::ProtocolExpressionService::validateExpression(body);
+    require(!result.has_value(), "invalid expression accepted");
+    require(result.error().code == 16004 && result.error().status == 400, "expression rejection used the wrong error code");
+    return result.error().message;
 }
 } // namespace
 

@@ -13,6 +13,7 @@
 #include <ruvia/task.h>
 
 #include "service/common/edge/edge.message.h"
+#include "service/common/http/http.h"
 #include "service/common/worker/port.h"
 
 namespace service::common {
@@ -49,8 +50,8 @@ struct EdgeTask final {
 
 struct EdgeNodePort final {
     std::function<bool(std::string_view)> connected;
-    ruvia::task<void> (*executeNodeOperation)(ruvia::context&, message::edge::NodeOperation, std::string_view, std::string_view, EdgeControlWindow*){};
-    ruvia::task<void> (*stageTask)(ruvia::context&, ruvia::db_transaction&, EdgeTask){};
+    ruvia::task<Result<void>> (*executeNodeOperation)(ruvia::context&, message::edge::NodeOperation, std::string_view, std::string_view, EdgeControlWindow*){};
+    ruvia::task<Result<void>> (*stageTask)(ruvia::context&, ruvia::db_transaction&, EdgeTask){};
     void (*notifyTask)(ruvia::context&, std::string_view){};
 
     [[nodiscard]] explicit operator bool() const noexcept {
@@ -66,7 +67,7 @@ struct EdgeDebugOperation final {
 };
 
 struct EdgeSerialPort final {
-    ruvia::task<std::string> (*executeSerialOperation)(ruvia::upgraded_context&, EdgeDebugOperation, const service::message::serial_debug::Request&){};
+    ruvia::task<Result<std::string>> (*executeSerialOperation)(ruvia::upgraded_context&, EdgeDebugOperation, const service::message::serial_debug::Request&){};
 
     [[nodiscard]] explicit operator bool() const noexcept {
         return executeSerialOperation;
@@ -74,7 +75,7 @@ struct EdgeSerialPort final {
 };
 
 struct EdgeTerminalPort final {
-    ruvia::task<std::string> (*executeTerminalOperation)(ruvia::upgraded_context&, EdgeDebugOperation, const service::message::terminal::Request&){};
+    ruvia::task<Result<std::string>> (*executeTerminalOperation)(ruvia::upgraded_context&, EdgeDebugOperation, const service::message::terminal::Request&){};
 
     [[nodiscard]] explicit operator bool() const noexcept {
         return executeTerminalOperation;

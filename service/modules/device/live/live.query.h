@@ -6,12 +6,14 @@
 #include <string_view>
 #include <vector>
 
-#include <ruvia/context.h>
 #include <ruvia/task.h>
 
+#include "service/common/http/http.h"
 #include "service/common/telemetry/telemetry.port.h"
 #include "service/middleware/live/live.channel.h"
 #include "service/middleware/live/live.collection.h"
+#include "service/middleware/live/live.stream.h"
+#include "service/middleware/request_context.h"
 #include "service/modules/command/command.types.h"
 #include "service/modules/device/device.types.h"
 
@@ -22,7 +24,7 @@ class DeviceLiveQuery final {
   public:
     ruvia::task<void> serve(ruvia::stream_context& c, const DeviceEventsQuery& events) &;
 
-    static ruvia::task<void> updateScope(ruvia::context& c, const DeviceSessionParams& params, const DeviceEventsScopeBody& body);
+    static ruvia::task<service::common::Result<void>> updateScope(service::middleware::RequestContext& request, std::string_view sessionId, const DeviceEventsScopeBody& body);
 
   private:
     std::vector<service::middleware::LiveChannel> channels(std::string_view debugDeviceId, std::string_view commandIds, std::optional<DevicePageDataDto>* firstPage = nullptr);

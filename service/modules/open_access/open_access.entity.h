@@ -6,8 +6,6 @@
 
 #include <ruvia/db_entity.h>
 
-#include "service/modules/open_access/open_access.tables.entity.h"
-
 namespace service::open_access::entities {
 
 RUVIA_DB_PROJECTION(MqttOwner, RUVIA_DB_COLUMN(access_key_id, std::string), RUVIA_DB_COLUMN(has_password, bool));

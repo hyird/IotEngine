@@ -64,7 +64,7 @@ WorkerLinks::WorkerLinks(std::size_t count, bool enableGb)
       gb(std::make_shared<gb28181::Directory>(enableGb)),
       diagnostics(std::make_shared<std::vector<observability::RuntimeDiagnostics>>(count)) {}
 
-void installWorkerState(ruvia::application& app, const config::ProcessConfig& process, const edge::config::Config& edgeConfig, const WorkerLinks& links) {
+void installWorkerState(ruvia::application& app, const config::ProcessConfig& process, const edge::config::Config& edgeConfig, const vpn::config::Config& vpnConfig, const WorkerLinks& links) {
     ruvia::update_worker_capabilities(app, [](ruvia::worker_capability_catalog& catalog) {
         catalog.provide<DeviceLoop>([](const ruvia::worker_capability_context& context) {
             return std::make_unique<DeviceLoop>(context.loop_);
@@ -151,16 +151,29 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
                 return service::common::MasterSecretKey{ secret };
             }
         )
-        .use_worker_state<service::edge::config::PlatformIdentity>(
-            [platformId = edgeConfig.platformId] {
-                return service::edge::config::PlatformIdentity{ platformId };
+        .use_worker_state<service::common::AuthTokenConfig>(
+            [config = service::common::AuthTokenConfig{
+                 .accessSecret = process.jwtAccessSecret,
+                 .refreshSecret = process.jwtRefreshSecret,
+                 .accessExpiresIn = process.jwtExpiresIn,
+                 .refreshExpiresIn = process.jwtRefreshExpiresIn,
+             }] {
+                return config;
             }
         )
-        .use_worker_state<service::edge_node::FirmwareStorageConfig>(
-            [directory = edgeConfig.firmwareDirectory] {
-                return service::edge_node::FirmwareStorageConfig{ directory };
-            }
-        )
+        .use_worker_state<service::message::vpn::VpnHubDefaults>([defaults = service::message::vpn::VpnHubDefaults{
+                                                                      .publicKey = vpnConfig.hub.publicKey,
+                                                                      .endpoint = vpnConfig.hub.endpoint,
+                                                                      .listenPort = vpnConfig.hub.listenPort,
+                                                                  }] {
+            return defaults;
+        })
+        .use_worker_state<service::edge::config::PlatformIdentity>([platformId = edgeConfig.platformId] {
+            return service::edge::config::PlatformIdentity{ platformId };
+        })
+        .use_worker_state<service::edge_node::FirmwareStorageConfig>([directory = edgeConfig.firmwareDirectory] {
+            return service::edge_node::FirmwareStorageConfig{ directory };
+        })
         .use_worker_state<service::edge::gateway::transport::ConnectionDriver>([] {
             return service::edge::gateway::transport::ConnectionDriver{
                 &service::edge::gateway::GatewayRuntime::runConnection

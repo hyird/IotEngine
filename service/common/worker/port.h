@@ -22,12 +22,12 @@ template <typename Context>
 }
 
 template <typename Port, typename Context>
-[[nodiscard]] inline const Port& requirePort(Context& context, std::string_view unavailableMessage) {
+[[nodiscard]] inline Result<const Port*> tryPort(Context& context, std::string_view unavailableMessage) {
     const auto& port = context.template worker_state<Port>();
     if (!port) {
-        fail(kServiceUnavailableErrorCode, unavailableMessage, 503);
+        return err(kServiceUnavailableErrorCode, unavailableMessage, 503);
     }
-    return port;
+    return &port;
 }
 
 } // namespace service::common

@@ -16,26 +16,26 @@
 #include <ruvia/task_group.h>
 
 #include "service/common/database/expression.h"
-#include "service/common/http/http.h"
 #include "service/common/live/change.port.h"
+#include "service/entities/device.entity.h"
+#include "service/entities/sync.entity.h"
+#include "service/entities/telemetry.entity.h"
 #include "service/features/collector/collector.types.h"
 #include "service/features/command/command.types.h"
 #include "service/features/command/submission/command_submitter.h"
 #include "service/features/configuration/configuration.types.h"
 #include "service/infra/database/commit.h"
 #include "service/infra/logging/log.h"
-#include "service/modules/device/device.tables.entity.h"
-#include "service/modules/sync/sync.tables.entity.h"
 
 namespace service::sync {
 namespace {
 
 using Type = ruvia::db_data_type;
 using Expr = ruvia::db_expr;
-using RuleEntity = entities::DataSyncRuleEntity;
+using RuleEntity = service::entities::DataSyncRuleEntity;
 using RuleQuery = ruvia::db_query_builder<RuleEntity, ruvia::db_transaction_operations>;
-using Device = device::entities::DeviceEntity;
-using State = device::entities::TelemetryStateEntity;
+using Device = service::entities::DeviceEntity;
+using State = service::entities::TelemetryStateEntity;
 RUVIA_MODEL(StoredSource, RUVIA_REQUIRED_FIELD(revision, ruvia::model_string), RUVIA_REQUIRED_FIELD(frame, ruvia::model_string), RUVIA_REQUIRED_FIELD(value, ruvia::model_string));
 using Sources = ruvia::model_map<StoredSource>;
 
@@ -168,34 +168,42 @@ service::collector::ElementDefinition targetElementFromModel(
 // 目标要素定义与指令下发使用同一份设备协议配置（含长度、小数位、编码与可写性）；不存在或不可写时拒绝写入。
 ruvia::task<Outcome> write(const command::CommandSubmitter& submitter, ruvia::db_transaction& transaction, const Rule& rule, const RuleDefinition& definition, const SourceValue& source, std::string_view frameId, const command::CommandSubmitter::PrefetchedTarget& prefetched, ruvia::stop_token stop) {
     Outcome outcome;
-    try {
-        const auto model = co_await submitter.lockTarget(transaction, rule.targetDeviceId);
-        try {
-            const auto expression = ruleExpression(definition.expression);
-            auto written = targetValue(expression, definition.expression, source, targetElementFromModel(model, rule.targetPointId), definition.limits);
-            outcome.targetValue = std::move(written.value);
-            outcome.clamped = written.clamped;
-        } catch (const std::invalid_argument& error) {
-            outcome.error = error.what();
-            co_return outcome;
-        }
-        command::CommandSubmission submission{
-            .actor = commandActor(rule.id),
-            .idempotencyKey = idempotencyKey(rule.id, definition.revision, frameId),
-            .deviceId = rule.targetDeviceId,
-            .mqttMessageId = {},
-            .elements = { { rule.targetPointId, outcome.targetValue } },
-        };
-        auto accepted = co_await submitter.submitInTransaction(transaction, submission, prefetched, &model);
-        outcome.commandId = std::move(accepted.ids.front());
-        outcome.idempotencyLock = std::move(accepted.idempotencyLock);
-    } catch (const common::HttpError& error) {
+    const auto model = co_await submitter.lockTarget(transaction, rule.targetDeviceId);
+    if (!model) {
         if (stop.stop_requested()) {
-            throw;
+            throw std::system_error(std::make_error_code(std::errc::operation_canceled));
         }
         // 业务拒绝（目标离线、配置未生效、编译失败等）只记录，等待下一次源值变化，不重试。
-        outcome.error = std::string(error.view().message());
+        outcome.error = model.error().message;
+        co_return outcome;
     }
+    try {
+        const auto expression = ruleExpression(definition.expression);
+        auto written = targetValue(expression, definition.expression, source, targetElementFromModel(*model, rule.targetPointId), definition.limits);
+        outcome.targetValue = std::move(written.value);
+        outcome.clamped = written.clamped;
+    } catch (const std::invalid_argument& error) {
+        outcome.error = error.what();
+        co_return outcome;
+    }
+    command::CommandSubmission submission{
+        .actor = commandActor(rule.id),
+        .idempotencyKey = idempotencyKey(rule.id, definition.revision, frameId),
+        .deviceId = rule.targetDeviceId,
+        .mqttMessageId = {},
+        .elements = { { rule.targetPointId, outcome.targetValue } },
+    };
+    auto accepted = co_await submitter.submitInTransaction(transaction, submission, prefetched, &*model);
+    if (!accepted) {
+        if (stop.stop_requested()) {
+            throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+        }
+        // 业务拒绝（目标离线、配置未生效、编译失败等）只记录，等待下一次源值变化，不重试。
+        outcome.error = accepted.error().message;
+        co_return outcome;
+    }
+    outcome.commandId = std::move(accepted->ids.front());
+    outcome.idempotencyLock = std::move(accepted->idempotencyLock);
     co_return outcome;
 }
 

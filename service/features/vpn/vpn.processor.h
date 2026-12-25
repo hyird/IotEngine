@@ -9,6 +9,7 @@
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 
+#include "service/common/http/http.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/vpn.port.h"
 #include "service/features/vpn/edge_config/edge_config.processor.h"
@@ -33,10 +34,10 @@ class VpnHubProcessor final {
     void trackReservation(std::chrono::steady_clock::time_point expiry);
     ruvia::task<void> maintain(ruvia::web_worker_context& context, ruvia::stop_token stop);
 
-    ruvia::task<void> syncEdgeRoutes(ruvia::context& context, const service::message::vpn::EdgeRouteSync& request, ruvia::stop_token stop = {});
+    ruvia::task<common::Result<void>> syncEdgeRoutes(ruvia::context& context, const service::message::vpn::EdgeRouteSync& request, ruvia::stop_token stop = {});
 
     template <typename Context>
-    ruvia::task<service::message::vpn::RuntimeStatus> reconcileStatus(Context& context, ruvia::stop_token stop = {});
+    ruvia::task<common::Result<service::message::vpn::RuntimeStatus>> reconcileStatus(Context& context, ruvia::stop_token stop = {});
 
     ruvia::task<void> notifyEdgeCapability(ruvia::web_worker_context& context, const service::message::vpn::EdgeCapability& request, ruvia::stop_token stop = {});
 
@@ -51,12 +52,12 @@ class VpnHubProcessor final {
         bool refresh{};
     };
 
-    ruvia::task<bool> claim(const ruvia::worker_ref& worker, Claim& turn, bool background, ruvia::stop_token stop);
+    ruvia::task<common::Result<bool>> claim(const ruvia::worker_ref& worker, Claim& turn, bool background, ruvia::stop_token stop);
 
     ruvia::task<void> activateEdge(ruvia::web_worker_context& context, std::string_view nodeId, std::string_view publicKey, std::string_view sessionEpoch);
 
     template <typename Context>
-    ruvia::task<wireguard::RuntimeStatus> reconcile(Context& context, ruvia::stop_token stop, edge_config::Delivery delivery = {}, bool background = false);
+    ruvia::task<common::Result<wireguard::RuntimeStatus>> reconcile(Context& context, ruvia::stop_token stop, edge_config::Delivery delivery = {}, bool background = false);
 
     const wireguard::HubConfig fallback_;
     const bool hubEnabled_;

@@ -17,15 +17,21 @@
 #include <ruvia/model_json.h>
 #include <ruvia/test_app.h>
 
+#include "service/common/command/command.message.h"
+#include "service/common/database/entity_patch.h"
+#include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
 #include "service/common/observability/observability.message.h"
 #include "service/common/observability/observability.port.h"
+#include "service/common/vpn/vpn.message.h"
 #include "service/config/process.h"
+#include "service/entities/identity.entity.h"
 #include "service/features/live/hub/hub.processor.h"
 #include "service/features/observability/runtime_diagnostics.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/permission.h"
+#include "service/modules/alert/alert.types.h"
 #include "service/modules/system/auth/auth.controller.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/operations/operations.controller.h"
@@ -57,17 +63,17 @@ service::middleware::AccessTokenCheck verifyProbeToken(ruvia::context&, std::str
     return { service::middleware::AccessTokenState::invalid, {} };
 }
 
-ruvia::task<void> requireProbePermission(service::middleware::RequestContext&, std::string_view userId, std::string_view permission) {
+ruvia::task<service::common::Result<void>> requireProbePermission(service::middleware::RequestContext&, std::string_view userId, std::string_view permission) {
     ++permissionChecks;
     if (userId != "user-1" || permission != "probe:allowed") {
-        service::common::fail(service::common::kPermissionDeniedErrorCode, "无权限", 403);
+        co_return service::common::err(service::common::kPermissionDeniedErrorCode, "无权限", 403);
     }
-    co_return;
+    co_return service::common::Result<void>{};
 }
 
 RUVIA_MODEL(ProbeSnapshot, RUVIA_REQUIRED_FIELD(user, ruvia::model_string));
 
-ruvia::task<std::string> probeUserSnapshot(service::middleware::RequestContext& request) {
+ruvia::task<service::common::Result<std::string>> probeUserSnapshot(service::middleware::RequestContext& request) {
     ProbeSnapshot snapshot;
     snapshot.set<"user">(request.userId);
     co_return ruvia::to_json(snapshot);
@@ -102,7 +108,10 @@ class AuthProbeController final {
         }
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto payload = co_await user->query(request);
-        co_return c.text(std::string_view(payload));
+        if (!payload) {
+            co_return service::common::errorResponse(c, payload.error());
+        }
+        co_return c.text(std::string_view(*payload));
     }
 };
 
@@ -122,6 +131,15 @@ void requireResponse(ruvia::test_app& app, const ruvia::test_request& request, s
     }
 }
 
+void requireErrorJson(ruvia::test_app& app, const ruvia::test_request& request, std::uint16_t status, std::int64_t code, std::string_view messageText, const char* message) {
+    const auto response = app.dispatch(request);
+    const auto parsed = ruvia::parse_json<service::common::ErrorResponse>(response.body());
+    if (response.status().value() != status || !parsed || parsed->get<"code">() != code || !parsed->get<"message">() || parsed->get<"message">()->view() != messageText) {
+        std::cerr << "status=" << response.status().value() << " body=" << response.body() << '\n';
+        throw std::runtime_error(message);
+    }
+}
+
 void requireInjectedAuthentication() {
     ruvia::test_app app;
     app.controllers<AuthProbeController, service::auth::AuthController>();
@@ -130,11 +148,11 @@ void requireInjectedAuthentication() {
             .verifyAccessToken = &verifyProbeToken,
             .requirePermission = &requireProbePermission,
             .currentUserSnapshot = &probeUserSnapshot,
-            .verifySession = [](ruvia::context&, service::middleware::AccessTokenCheck& check) -> ruvia::task<void> {
+            .verifySession = [](ruvia::context&, service::middleware::AccessTokenCheck& check) -> ruvia::task<service::common::Result<void>> {
                 if (check.userId == "stale") {
-                    service::common::fail(service::common::kTokenInvalidErrorCode, "Token 已失效", 401);
+                    co_return service::common::err(service::common::kTokenInvalidErrorCode, "Token 已失效", 401);
                 }
-                co_return;
+                co_return service::common::Result<void>{};
             },
             .isRevoked = [](ruvia::context&, const service::middleware::AuthenticatedUser& user) {
                 return user.userId == "revoked";
@@ -143,16 +161,16 @@ void requireInjectedAuthentication() {
     });
     app.on_error(&renderError);
 
-    requireResponse(app, probe("/probe/me", std::nullopt), 401, "11004:未登录", "missing token must be rejected as not logged in");
-    requireResponse(app, probe("/probe/me", "expired"), 401, "11005:Token 已过期", "expired token must be rejected");
-    requireResponse(app, probe("/probe/me", "forged"), 401, "11006:Token 无效", "invalid token must be rejected");
-    requireResponse(app, probe("/probe/me", "revoked"), 401, "11006:Token 已失效", "revoked token reached handler");
-    requireResponse(app, probe("/probe/me", "stale"), 401, "11006:Token 已失效", "stale session reached handler");
+    requireErrorJson(app, probe("/probe/me", std::nullopt), 401, 11004, "未登录", "missing token must be rejected as not logged in");
+    requireErrorJson(app, probe("/probe/me", "expired"), 401, 11005, "Token 已过期", "expired token must be rejected");
+    requireErrorJson(app, probe("/probe/me", "forged"), 401, 11006, "Token 无效", "invalid token must be rejected");
+    requireErrorJson(app, probe("/probe/me", "revoked"), 401, 11006, "Token 已失效", "revoked token reached handler");
+    requireErrorJson(app, probe("/probe/me", "stale"), 401, 11006, "Token 已失效", "stale session reached handler");
     requireResponse(app, probe("/probe/me", "valid"), 200, "user-1", "valid token must reach the handler");
 
     permissionChecks = 0;
-    requireResponse(app, probe("/probe/denied", std::nullopt), 401, "11004:未登录", "authentication must run before permission");
-    requireResponse(app, probe("/probe/allowed", "forged"), 401, "11006:Token 无效", "invalid token must not reach permission");
+    requireErrorJson(app, probe("/probe/denied", std::nullopt), 401, 11004, "未登录", "authentication must run before permission");
+    requireErrorJson(app, probe("/probe/allowed", "forged"), 401, 11006, "Token 无效", "invalid token must not reach permission");
     auto duplicate = probe("/probe/allowed", "valid");
     duplicate.append_header("authorization", "Bearer valid");
     // Ruvia rejects repeated singleton fields before dispatching to the middleware.
@@ -161,7 +179,7 @@ void requireInjectedAuthentication() {
     logout.set_header("Authorization", "Bearer expired").append_header("authorization", "Bearer valid");
     require(app.dispatch(logout).status().value() == 400, "logout accepted ambiguous credentials");
     require(permissionChecks == 0, "permission ran for an unauthenticated request");
-    requireResponse(app, probe("/probe/denied", "valid"), 403, "11007:无权限", "missing permission must be forbidden");
+    requireErrorJson(app, probe("/probe/denied", "valid"), 403, 11007, "无权限", "missing permission must be forbidden");
     requireResponse(app, probe("/probe/allowed", "valid"), 200, "user-1", "granted permission must reach the handler");
     require(permissionChecks == 2, "permission middleware did not check each protected request once");
 
@@ -178,9 +196,9 @@ void requireUnwiredAuthenticationFailsClosed() {
         return service::middleware::AuthPort{ &verifyProbeToken, &requireProbePermission, &probeUserSnapshot };
     });
     app.on_error(&renderError);
-    requireResponse(app, probe("/probe/me", std::nullopt), 401, "11004:未登录", "missing token must still be rejected");
-    requireResponse(app, probe("/probe/me", "valid"), 500, "10004:认证能力未装配", "unwired authentication must fail closed");
-    requireResponse(app, probe("/probe/allowed", "valid"), 500, "10004:认证能力未装配", "unwired permission must fail closed");
+    requireErrorJson(app, probe("/probe/me", std::nullopt), 401, 11004, "未登录", "missing token must still be rejected");
+    requireErrorJson(app, probe("/probe/me", "valid"), 500, 10004, "认证能力未装配", "unwired authentication must fail closed");
+    requireErrorJson(app, probe("/probe/allowed", "valid"), 500, 10004, "认证能力未装配", "unwired permission must fail closed");
 }
 
 ruvia::model_array<ruvia::model_string> permissionList(std::initializer_list<std::string_view> values) {
@@ -192,35 +210,29 @@ ruvia::model_array<ruvia::model_string> permissionList(std::initializer_list<std
 }
 
 void requirePermissionRejected(std::initializer_list<std::string_view> values, std::string_view message) {
-    try {
-        (void)service::role::permissionsJson(permissionList(values));
-    } catch (const service::common::HttpError& error) {
-        const auto info = error.view();
-        require(info.status().value() == 400 && info.code() == "13005" && info.message() == message, "role permission rejection changed code or message");
-        return;
-    }
-    throw std::runtime_error("role permission validation accepted an invalid code");
+    const auto result = service::role::permissionsJson(permissionList(values));
+    require(!result.has_value(), "role permission validation accepted an invalid code");
+    require(result.error().status == 400 && result.error().code == 13005 && result.error().message == message, "role permission rejection changed code or message");
 }
 
 void requireRolePermissionValidation() {
-    require(service::role::permissionsJson(std::nullopt) == "[]", "missing permissions must store an empty array");
-    require(service::role::permissionsJson(permissionList({ "iot:device:query", "a\"b" })) == R"(["iot:device:query","a\"b"])", "role permissions are not encoded as a JSON string array");
+    const auto emptyJson = service::role::permissionsJson(std::nullopt);
+    require(emptyJson && *emptyJson == "[]", "missing permissions must store an empty array");
+    const auto encoded = service::role::permissionsJson(permissionList({ "iot:device:query", "a\"b" }));
+    require(encoded && *encoded == R"(["iot:device:query","a\"b"])", "role permissions are not encoded as a JSON string array");
     const std::string longest(128, 'p');
-    const auto roundtrip = service::role::parsePermissions(service::role::permissionsJson(permissionList({ longest })));
-    require(roundtrip.size() == 1 && roundtrip[0].view() == longest, "128-character permission code rejected");
+    const auto longestJson = service::role::permissionsJson(permissionList({ longest }));
+    require(longestJson.has_value(), "128-character permission code rejected on encode");
+    const auto roundtrip = service::role::parsePermissions(*longestJson);
+    require(roundtrip && roundtrip->size() == 1 && (*roundtrip)[0].view() == longest, "128-character permission code rejected");
     requirePermissionRejected({ "" }, "权限编码不能为空且不能超过 128 个字符");
     requirePermissionRejected({ std::string(129, 'p') }, "权限编码不能为空且不能超过 128 个字符");
     requirePermissionRejected({ "iot:device:query", "bad,permission" }, "权限编码不能包含逗号");
     const auto parsed = service::role::parsePermissions(R"(["iot:device:query","*"])");
-    require(parsed.size() == 2 && parsed[1].view() == "*", "valid stored permissions were lost");
+    require(parsed && parsed->size() == 2 && (*parsed)[1].view() == "*", "valid stored permissions were lost");
     for (const auto* corrupt : { "{", R"({"*":true})", R"(["*",2])", R"(["read",""])", R"(["read,write"])" }) {
-        try {
-            (void)service::role::parsePermissions(corrupt);
-        } catch (const service::common::HttpError& error) {
-            require(error.view().status().value() == 403, "invalid permissions must fail closed");
-            continue;
-        }
-        throw std::runtime_error("malformed stored permissions were accepted");
+        const auto bad = service::role::parsePermissions(corrupt);
+        require(!bad && bad.error().status == 403, "invalid permissions must fail closed");
     }
 }
 
@@ -527,22 +539,12 @@ void requireInternalEndpointGuard() {
 }
 
 void requireJwtSessionRoundtrip() {
-    struct EnvContext final {
-        ruvia::env envData;
-
-        [[nodiscard]] const ruvia::env& env() const noexcept { return envData; }
+    const service::common::AuthTokenConfig tokenConfig{
+        .accessSecret = "01234567890123456789012345678901",
+        .refreshSecret = "abcdefghijklmnopqrstuvwxyz012345",
+        .accessExpiresIn = std::chrono::hours(1),
+        .refreshExpiresIn = std::chrono::hours(24 * 30),
     };
-
-    const std::filesystem::path envPath = std::filesystem::path(IOT_TEST_BUILD_DIRECTORY) / "system-service-jwt.env";
-    {
-        std::ofstream out(envPath, std::ios::binary | std::ios::trunc);
-        out << "JWT_SECRET=01234567890123456789012345678901\n"
-            << "JWT_REFRESH_SECRET=abcdefghijklmnopqrstuvwxyz012345\n";
-    }
-    EnvContext ctx;
-    ctx.envData.load_dotenv(envPath, { .missing_file_ = ruvia::dotenv_missing_file_policy::require });
-    std::error_code removeError;
-    std::filesystem::remove(envPath, removeError);
 
     const service::auth::JwtPayload payload{
         .userId = "01950000-0000-7000-8000-000000000001",
@@ -550,8 +552,8 @@ void requireJwtSessionRoundtrip() {
         .sessionId = "01950000-0000-7000-8000-000000000002",
         .tokenVersion = 3,
     };
-    const auto accessToken = service::auth::AuthTokenService::signAccessToken(ctx, payload);
-    const auto verified = service::auth::AuthTokenService::verifyAccessToken(ctx, accessToken);
+    const auto accessToken = service::auth::AuthTokenService::signAccessToken(tokenConfig, payload);
+    const auto verified = service::auth::AuthTokenService::verifyAccessToken(tokenConfig, accessToken);
     require(verified.userId == payload.userId, "verified access token lost userId");
     require(verified.username == payload.username, "verified access token lost username");
     require(verified.sessionId == payload.sessionId, "verified access token lost sessionId");
@@ -562,30 +564,30 @@ void requireJwtSessionRoundtrip() {
     tampered.back() = tampered.back() == 'a' ? 'b' : 'a';
     bool rejectedTampered = false;
     try {
-        (void)service::auth::AuthTokenService::verifyAccessToken(ctx, tampered);
+        (void)service::auth::AuthTokenService::verifyAccessToken(tokenConfig, tampered);
     } catch (const service::auth::JwtInvalidError&) {
         rejectedTampered = true;
     }
     require(rejectedTampered, "tampered JWT signature must fail verification");
 
-    const auto refreshToken = service::auth::AuthTokenService::signRefreshToken(ctx, payload);
-    const auto rotated = service::auth::AuthTokenService::signRefreshToken(ctx, payload);
+    const auto refreshToken = service::auth::AuthTokenService::signRefreshToken(tokenConfig, payload);
+    const auto rotated = service::auth::AuthTokenService::signRefreshToken(tokenConfig, payload);
     require(rotated != refreshToken, "refresh rotation must not reissue the same credential");
-    require(service::auth::AuthTokenService::verifyRefreshToken(ctx, rotated).sessionId == payload.sessionId, "rotation changed the session identity");
-    const auto requireInvalidAccess = [&ctx](std::string_view token, const char* message) {
+    require(service::auth::AuthTokenService::verifyRefreshToken(tokenConfig, rotated).sessionId == payload.sessionId, "rotation changed the session identity");
+    const auto requireInvalidAccess = [&tokenConfig](std::string_view token, const char* message) {
         try {
-            (void)service::auth::AuthTokenService::verifyAccessToken(ctx, token);
+            (void)service::auth::AuthTokenService::verifyAccessToken(tokenConfig, token);
         } catch (const service::auth::JwtInvalidError&) {
             return;
         }
         throw std::runtime_error(message);
     };
     requireInvalidAccess(refreshToken, "refresh token must not verify as access token");
-    const auto wrongType = service::auth::AuthTokenService::sign(ctx, payload, "JWT_SECRET", "refresh", "JWT_EXPIRES_IN", std::chrono::minutes(5));
+    const auto wrongType = service::auth::AuthTokenService::sign(tokenConfig, payload, tokenConfig.accessSecret, "refresh", std::chrono::minutes(5));
     requireInvalidAccess(wrongType, "correct signature cannot override the token type");
     auto negative = payload;
     negative.tokenVersion = -1;
-    requireInvalidAccess(service::auth::AuthTokenService::signAccessToken(ctx, negative), "negative token version was accepted");
+    requireInvalidAccess(service::auth::AuthTokenService::signAccessToken(tokenConfig, negative), "negative token version was accepted");
 
     ruvia::jwt_sign_options missingSid;
     missingSid.key_ = ruvia::jwt_signing_key::hs256("01234567890123456789012345678901");
@@ -752,24 +754,60 @@ void requireResourceAclContracts() {
     validActions.emplace_back("read");
     require(service::auth::ResourceAcl::normalizeActionsJson(validActions) == "[\"read\",\"write\"]", "normalizeActionsJson must deduplicate actions");
 
-    bool rejectedEmpty = false;
-    try {
-        ruvia::model_array<ruvia::model_string> emptyActions;
-        (void)service::auth::ResourceAcl::normalizeActionsJson(emptyActions);
-    } catch (const service::common::HttpError&) {
-        rejectedEmpty = true;
-    }
-    require(rejectedEmpty, "empty actions must be rejected");
+    ruvia::model_array<ruvia::model_string> emptyActions;
+    require(!service::auth::ResourceAcl::normalizeActionsJson(emptyActions).has_value(), "empty actions must be rejected");
 
-    bool rejectedInvalidAction = false;
-    try {
-        ruvia::model_array<ruvia::model_string> badActions;
-        badActions.emplace_back("delete");
-        (void)service::auth::ResourceAcl::normalizeActionsJson(badActions);
-    } catch (const service::common::HttpError&) {
-        rejectedInvalidAction = true;
-    }
-    require(rejectedInvalidAction, "unsupported action must be rejected");
+    ruvia::model_array<ruvia::model_string> badActions;
+    badActions.emplace_back("delete");
+    require(!service::auth::ResourceAcl::normalizeActionsJson(badActions).has_value(), "unsupported action must be rejected");
+}
+
+void requireDomainStateMachinesAndPatchDedup() {
+    using namespace service::message::command;
+    const auto claimed = CommandStateMachine::transition(CommandStatus::Accepted, CommandAction::Claim);
+    require(claimed && *claimed == CommandStatus::Dispatching, "command claim transition failed");
+    const auto awaiting = CommandStateMachine::transition(*claimed, CommandAction::DispatchSucceeded);
+    require(awaiting && *awaiting == CommandStatus::AwaitingResult, "command dispatch transition failed");
+    const auto timedOut = CommandStateMachine::transition(*awaiting, CommandAction::Expire);
+    require(timedOut && *timedOut == CommandStatus::Unknown, "in-flight command expiry must become UNKNOWN");
+    const auto lateOk = CommandStateMachine::transition(*timedOut, CommandAction::ConfirmSucceeded);
+    require(lateOk && *lateOk == CommandStatus::Succeeded, "late receipt must settle UNKNOWN command");
+    require(!CommandStateMachine::transition(CommandStatus::Succeeded, CommandAction::Reject).has_value(), "terminal command accepted illegal reject");
+    require(terminalState("READBACK_MISMATCH") && !terminalState("AWAITING_RESULT"), "command terminalState predicate broken");
+
+    using namespace service::message::edge;
+    const auto running = EdgeTaskStateMachine::transition(EdgeTaskStatus::Pending, EdgeTaskAction::Dispatch);
+    require(running && *running == EdgeTaskStatus::Running, "edge task dispatch transition failed");
+    const auto accepted = EdgeTaskStateMachine::transition(*running, EdgeTaskAction::Accept);
+    require(accepted && *accepted == EdgeTaskStatus::Accepted, "edge task accept transition failed");
+    const auto done = EdgeTaskStateMachine::transition(*accepted, EdgeTaskAction::Succeed);
+    require(done && *done == EdgeTaskStatus::Succeeded && EdgeTaskStateMachine::isTerminal(*done), "edge task succeed transition failed");
+    require(!EdgeTaskStateMachine::transition(*done, EdgeTaskAction::Fail).has_value(), "terminal edge task accepted overwrite");
+
+    using namespace service::message::vpn;
+    const auto revoking = VpnPeerStateMachine::transition(VpnPeerStatus::Active, VpnPeerAction::RequestRevoke);
+    require(revoking && *revoking == VpnPeerStatus::PendingRevoke, "vpn peer revoke request failed");
+    const auto revoked = VpnPeerStateMachine::transition(*revoking, VpnPeerAction::CompleteRevoke);
+    require(revoked && *revoked == VpnPeerStatus::Revoked, "vpn peer revoke completion failed");
+    const auto reactivated = VpnPeerStateMachine::transition(*revoked, VpnPeerAction::Reactivate);
+    require(reactivated && *reactivated == VpnPeerStatus::Active, "vpn peer reactivation failed");
+
+    using namespace service::alert;
+    const auto acked = AlertRecordStateMachine::transition(AlertRecordStatus::Active, AlertRecordAction::Acknowledge);
+    require(acked && *acked == AlertRecordStatus::Acknowledged, "alert acknowledge transition failed");
+    const auto resolved = AlertRecordStateMachine::transition(*acked, AlertRecordAction::Resolve);
+    require(resolved && *resolved == AlertRecordStatus::Resolved, "alert resolve transition failed");
+    require(!AlertRecordStateMachine::transition(*resolved, AlertRecordAction::Acknowledge).has_value(), "resolved alert accepted acknowledge");
+
+    service::entities::DeptEntity current;
+    current.set<"name">("研发部").set<"sort_order">(10).set_null<"code">();
+    service::entities::DeptEntity patch;
+    patch.set<"name">("研发部").set<"sort_order">(10).set_null<"code">();
+    service::common::discardUnchangedColumns(patch, current);
+    require(!patch.is_dirty(), "discardUnchangedColumns left unchanged columns dirty");
+    patch.set<"name">("平台部").set<"sort_order">(10);
+    service::common::discardUnchangedColumns(patch, current);
+    require(patch.is_set<"name">() && !patch.is_set<"sort_order">(), "discardUnchangedColumns failed to keep changed column only");
 }
 
 } // namespace
@@ -787,6 +825,7 @@ int main() {
         requireJwtSessionRoundtrip();
         requireAuthSessionCacheAndLiveHub();
         requireResourceAclContracts();
+        requireDomainStateMachinesAndPatchDedup();
         std::cout << "system service tests passed\n";
         return 0;
     } catch (const std::exception& error) {

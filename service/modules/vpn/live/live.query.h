@@ -6,6 +6,7 @@
 
 #include <ruvia/task.h>
 
+#include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
 #include "service/middleware/live/live.stream.h"
 #include "service/middleware/request_context.h"
@@ -19,8 +20,8 @@ class VpnDesktopLiveQuery final {
     ruvia::task<void> serve(service::middleware::EventStreamRequest live, std::string userId) &;
 
   private:
-    ruvia::task<std::string> snapshot(service::middleware::RequestContext& request);
-    ruvia::task<std::optional<std::string>> update(service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes);
+    ruvia::task<service::common::Result<std::string>> snapshot(service::middleware::RequestContext& request);
+    ruvia::task<service::common::Result<std::optional<std::string>>> update(service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes);
 
     std::string peerId_;
     std::string networkId_;

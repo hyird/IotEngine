@@ -8,6 +8,7 @@
 #include <ruvia/db_pg_query.h>
 
 #include "service/common/database/expression.h"
+#include "service/entities/device.entity.h"
 #include "service/modules/device_access/device_access_policy.service.h"
 #include "service/modules/system/auth/auth.service.h"
 
@@ -16,8 +17,8 @@ namespace service::device {
 namespace {
 
 namespace sql = service::common::database;
-using Device = entities::DeviceEntity;
-using Group = entities::DeviceGroupEntity;
+using Device = service::entities::DeviceEntity;
+using Group = service::entities::DeviceGroupEntity;
 
 ruvia::db_expr levelValue(DeviceAccessLevel level) {
     return sql::integer(static_cast<std::int64_t>(level));
@@ -110,7 +111,7 @@ ruvia::db_query visibleGroupIds(const DeviceActor& actor) {
 
 } // namespace
 
-ruvia::db_query_builder<entities::DeviceEntity> DeviceScopeQuery::visibleDevices(ruvia::db_executor database, const DeviceActor& actor, std::string_view alias, DeviceAccessLevel minimum) {
+ruvia::db_query_builder<service::entities::DeviceEntity> DeviceScopeQuery::visibleDevices(ruvia::db_executor database, const DeviceActor& actor, std::string_view alias, DeviceAccessLevel minimum) {
     auto visible = rankedDevices(actor);
     visible.select(ruvia::db_selection::star("d")).from("ranked_device", "d").where(permits("d", minimum));
     auto builder = database.repository<Device>().query_builder(alias);

@@ -54,41 +54,59 @@ class WriteSlot final {
     std::size_t slot_;
 };
 
-const service::middleware::AuthPort& debugAuth(ruvia::upgraded_context& context) {
-    const auto& auth = service::middleware::authPort(context);
-    if (!auth.verifyUpgradedAccessToken || !auth.verifyUpgradedSession) {
-        service::common::fail(service::common::kServerErrorCode, "认证能力未装配", 500);
+service::common::Result<const service::middleware::AuthPort*> debugAuth(ruvia::upgraded_context& context) {
+    const auto auth = service::middleware::authPort(context);
+    if (!auth) {
+        return service::common::err(auth.error());
     }
-    return auth;
+    if (!(*auth)->verifyUpgradedAccessToken || !(*auth)->verifyUpgradedSession) {
+        return service::common::err(service::common::kServerErrorCode, "认证能力未装配", 500);
+    }
+    return *auth;
 }
 
-void requireDebugPrincipal(const service::middleware::AccessTokenCheck& principal) {
+service::common::Result<void> requireDebugPrincipal(const service::middleware::AccessTokenCheck& principal) {
     using State = service::middleware::AccessTokenState;
     if (principal.state == State::expired || (principal.expiresAt && *principal.expiresAt <= std::chrono::system_clock::now())) {
-        throw debug::EventError(11005, "登录已过期");
+        return service::common::err(11005, "登录已过期", 401);
     }
     if (principal.state != State::valid) {
-        throw debug::EventError(11006, "登录令牌无效");
+        return service::common::err(11006, "登录令牌无效", 401);
     }
+    return {};
 }
 
-ruvia::task<service::middleware::AccessTokenCheck> debugPrincipal(ruvia::upgraded_context& context, service::middleware::AccessTokenCheck principal) {
-    requireDebugPrincipal(principal);
-    co_await debugAuth(context).verifyUpgradedSession(context, principal);
+ruvia::task<service::common::Result<service::middleware::AccessTokenCheck>> debugPrincipal(ruvia::upgraded_context& context, service::middleware::AccessTokenCheck principal) {
+    if (auto valid = requireDebugPrincipal(principal); !valid) {
+        co_return service::common::err(std::move(valid.error()));
+    }
+    auto auth = debugAuth(context);
+    if (!auth) {
+        co_return service::common::err(std::move(auth.error()));
+    }
+    if (auto verified = co_await (*auth)->verifyUpgradedSession(context, principal); !verified) {
+        co_return service::common::err(std::move(verified.error()));
+    }
     co_return principal;
 }
 
 } // namespace
 
-ruvia::task<debug::EventResult> DebugService::authenticateDebugConnection(debug::EventContext& c, const DebugAuthenticationBody& body) {
+ruvia::task<service::common::Result<debug::EventResult>> DebugService::authenticateDebugConnection(debug::EventContext& c, const DebugAuthenticationBody& body) {
     const auto revision = c.identity.revision;
     const auto token = body.get<"token">().view();
-    const auto& auth = debugAuth(c.connection);
-    auto principal = co_await debugPrincipal(c.connection, auth.verifyUpgradedAccessToken(c.connection, token));
-    if (c.stop.stop_requested() || c.identity.revision != revision) {
-        throw debug::EventError(10002, "认证操作已取消或会话已变更");
+    auto auth = debugAuth(c.connection);
+    if (!auth) {
+        co_return service::common::err(std::move(auth.error()));
     }
-    c.identity.principal = std::move(principal);
+    auto principal = co_await debugPrincipal(c.connection, (*auth)->verifyUpgradedAccessToken(c.connection, token));
+    if (!principal) {
+        co_return service::common::err(std::move(principal.error()));
+    }
+    if (c.stop.stop_requested() || c.identity.revision != revision) {
+        co_return service::common::err(10002, "认证操作已取消或会话已变更", 409);
+    }
+    c.identity.principal = std::move(*principal);
     ++c.identity.revision;
     co_return debug::EventResult{ .identityChanged = true };
 }
@@ -354,19 +372,47 @@ ruvia::task<void> DebugConnection::execute(std::shared_ptr<debug::Operation> ope
                 const auto policy = registry_.policy(request.event);
                 if (policy.authenticated) {
                     if (identity_.principal.sessionId.empty()) {
-                        throw debug::EventError(11004, "未登录");
+                        code = 11004;
+                        message = "未登录";
+                        break;
                     }
-                    event.userId = (co_await debugPrincipal(context_, identity_.principal)).userId;
+                    auto principal = co_await debugPrincipal(context_, identity_.principal);
+                    if (!principal) {
+                        code = principal.error().code;
+                        message = std::move(principal.error().message);
+                        break;
+                    }
+                    event.userId = std::move(principal->userId);
                     if (!policy.permission.empty()) {
-                        co_await service::middleware::authPort(event).requirePermission(event, event.userId, policy.permission);
+                        const auto auth = service::middleware::authPort(event);
+                        if (!auth) {
+                            code = auth.error().code;
+                            message = auth.error().message;
+                            break;
+                        }
+                        if (auto permitted = co_await (*auth)->requirePermission(event, event.userId, policy.permission); !permitted) {
+                            code = permitted.error().code;
+                            message = std::move(permitted.error().message);
+                            break;
+                        }
                     }
                     if (stop.stop_requested() || identity_.revision != revision) {
                         break;
                     }
-                    requireDebugPrincipal(identity_.principal);
+                    if (auto valid = requireDebugPrincipal(identity_.principal); !valid) {
+                        code = valid.error().code;
+                        message = std::move(valid.error().message);
+                        break;
+                    }
                 }
                 const auto previousSession = policy.authenticated ? std::string{} : identity_.principal.sessionId;
-                auto result = co_await registry_.invoke(event);
+                auto invoked = co_await registry_.invoke(event);
+                if (!invoked) {
+                    code = invoked.error().code;
+                    message = std::move(invoked.error().message);
+                    break;
+                }
+                auto& result = *invoked;
                 if (!resultStop) {
                     resultLifetime = result.lifetime;
                     resultStop.emplace(std::initializer_list<ruvia::stop_token>{ operationStop.token(), resultLifetime });
@@ -395,7 +441,11 @@ ruvia::task<void> DebugConnection::execute(std::shared_ptr<debug::Operation> ope
                 }
                 if (result.incremental || !debug::matchesReply(response, result.data)) {
                     if (policy.authenticated) {
-                        requireDebugPrincipal(identity_.principal);
+                        if (auto valid = requireDebugPrincipal(identity_.principal); !valid) {
+                            code = valid.error().code;
+                            message = std::move(valid.error().message);
+                            break;
+                        }
                     }
                     response.set<"data">(std::move(result.data));
                     co_await reply(ruvia::to_json(response), stop);
@@ -423,17 +473,13 @@ ruvia::task<void> DebugConnection::execute(std::shared_ptr<debug::Operation> ope
                     break;
                 }
             } while (!stop.stop_requested());
-        } while (reconnect && !stop.stop_requested());
+        } while (reconnect && !code && !stop.stop_requested());
     } catch (const debug::EventError& error) {
         code = error.code;
         message = error.what();
     } catch (const std::invalid_argument&) {
         code = 10001;
         message = "事件参数校验失败";
-    } catch (const service::common::HttpError& error) {
-        const auto info = error.view();
-        code = service::common::errorCode(info.code(), info.status().value());
-        message = info.message();
     } catch (const std::exception& error) {
         LOG_WARN << "edge debug event " << request.event << " failed: " << error.what();
         code = 10004;
@@ -517,14 +563,12 @@ ruvia::task<void> DebugConnection::watchNodeSessions() {
                         if (!resource->sessionLost) {
                             continue;
                         }
-                        try {
-                            co_await closeResource(id, *resource);
-                        } catch (const common::HttpError& error) {
-                            if (error.status().value() != 409) {
-                                throw;
+                        if (auto closed = co_await closeResource(id, *resource); !closed) {
+                            if (closed.error().status != 409) {
+                                throw std::runtime_error(closed.error().message);
                             }
                             // A replaced binding is no longer ours to close.
-                            LOG_WARN << "retired edge debug resource " << id << " lost ownership: " << error.what();
+                            LOG_WARN << "retired edge debug resource " << id << " lost ownership: " << closed.error().message;
                             resources_.erase(id);
                         }
                     }
@@ -561,13 +605,16 @@ ruvia::task<void> DebugConnection::watchNodeSessions() {
     }
 }
 
-ruvia::task<void> DebugConnection::closeResource(const std::string& key, debug::ConnectionResource& resource) {
+ruvia::task<service::common::Result<void>> DebugConnection::closeResource(const std::string& key, debug::ConnectionResource& resource) {
     const debug::Request request;
     std::any state;
     debug::EventContext event(context_, identity_, request, {}, resources_, state);
     event.userId = resource.owner;
-    co_await resource.close(event);
+    if (auto closed = co_await resource.close(event); !closed) {
+        co_return service::common::err(std::move(closed.error()));
+    }
     resources_.erase(key);
+    co_return service::common::Result<void>{};
 }
 
 ruvia::task<void> DebugConnection::closeResources(std::string_view retainedOwner) {
@@ -580,7 +627,9 @@ ruvia::task<void> DebugConnection::closeResources(std::string_view retainedOwner
     }
     for (const auto& [id, resource] : closing) {
         try {
-            co_await closeResource(id, *resource);
+            if (auto closed = co_await closeResource(id, *resource); !closed) {
+                LOG_WARN << "edge debug resource " << id << " close failed: " << closed.error().message;
+            }
         } catch (const std::exception& error) {
             // Retain the stopped identity for a later cleanup attempt.
             // Collector leases also bound resources after process failure.
@@ -638,18 +687,34 @@ ruvia::task<void> DebugConnection::watchResourceAuthorization(
             debug::EventContext event(context_, identity_, request, stop_.token(), resources_, state);
             bool denied = false;
             try {
-                event.userId = (co_await debugPrincipal(context_, identity_.principal)).userId;
-                if (identity_.revision != revision || stop.stop_requested()) {
-                    continue;
-                }
-                std::unordered_set<std::string> permissions;
-                for (const auto& [id, resource] : resources_) {
-                    permissions.insert(resource->permission);
-                }
-                for (const auto& permission : permissions) {
-                    co_await service::middleware::authPort(event).requirePermission(event, event.userId, permission);
+                auto principal = co_await debugPrincipal(context_, identity_.principal);
+                if (!principal) {
+                    LOG_DEBUG << "edge debug authorization rejected: " << principal.error().message;
+                    denied = true;
+                } else {
+                    event.userId = std::move(principal->userId);
                     if (identity_.revision != revision || stop.stop_requested()) {
-                        break;
+                        continue;
+                    }
+                    std::unordered_set<std::string> permissions;
+                    for (const auto& [id, resource] : resources_) {
+                        permissions.insert(resource->permission);
+                    }
+                    const auto auth = service::middleware::authPort(event);
+                    if (!auth) {
+                        LOG_DEBUG << "edge debug authorization rejected: " << auth.error().message;
+                        denied = true;
+                    } else {
+                        for (const auto& permission : permissions) {
+                            if (auto permitted = co_await (*auth)->requirePermission(event, event.userId, permission); !permitted) {
+                                LOG_DEBUG << "edge debug authorization rejected: " << permitted.error().message;
+                                denied = true;
+                                break;
+                            }
+                            if (identity_.revision != revision || stop.stop_requested()) {
+                                break;
+                            }
+                        }
                     }
                 }
             } catch (const std::exception& error) {

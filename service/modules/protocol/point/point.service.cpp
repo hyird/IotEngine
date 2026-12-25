@@ -14,10 +14,10 @@
 
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/entities/protocol.entity.h"
 #include "service/infra/database/commit.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/protocol/config/write.internal.h"
-#include "service/modules/protocol/protocol.tables.entity.h"
 
 namespace service::protocol {
 
@@ -63,26 +63,40 @@ ruvia::json_value appendPoint(std::string_view previous, std::string_view pointI
 
 } // namespace
 
-ruvia::task<void> ProtocolPointService::createDlt645Point(service::middleware::RequestContext& c, std::string_view id, const CreateDlt645PointBody& body) {
-    (void)co_await internal::ownedProtocol(c, id);
-    const auto result = co_await infra::database::commitAndNotify(infra::database::onRow<entities::ProtocolConfigEntity>(c, id), [&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<internal::Projection> {
-        const auto configuration = co_await internal::lockConfig(transaction, id);
-        if (configuration.get<"protocol">() != "DLT645") {
-            service::common::fail(16004, "此点位接口仅支持 DL/T645", 400);
+ruvia::task<service::common::Result<void>> ProtocolPointService::createDlt645Point(service::middleware::RequestContext& c, std::string_view id, const CreateDlt645PointBody& body) {
+    if (auto owned = co_await internal::ownedProtocol(c, id); !owned) {
+        co_return service::common::err(std::move(owned.error()));
+    }
+    const auto result = co_await infra::database::commitAndNotify(
+        infra::database::onRow<service::entities::ProtocolConfigEntity>(c, id),
+        [&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<service::common::Result<internal::Projection>> {
+            const auto configuration = co_await internal::lockConfig(transaction, id);
+            if (!configuration) {
+                co_return service::common::err(configuration.error());
+            }
+            if (configuration->get<"protocol">() != "DLT645") {
+                co_return service::common::err(16004, "此点位接口仅支持 DL/T645", 400);
+            }
+            const auto pointId = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
+            const auto merged = appendPoint(configuration->get<"config">(), pointId, body);
+            if (auto valid = internal::validateNewConfig(c, "DLT645", merged); !valid) {
+                co_return service::common::err(std::move(valid.error()));
+            }
+            const ruvia::db_assignment configurationChanges[]{
+                service::entities::ProtocolConfigEntity::column<"config">().set(ruvia::db_expr::value(merged.view()).cast(ruvia::db_data_type::jsonb)),
+                service::entities::ProtocolConfigEntity::column<"updated_at">().set_now()
+            };
+            co_return co_await internal::stageUpdate(c, transaction, id, configurationChanges);
+        },
+        [&](const internal::Projection& projection) {
+            projection.notify(c, id);
         }
-        const auto pointId = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
-        const auto merged = appendPoint(configuration.get<"config">(), pointId, body);
-        internal::validateNewConfig(c, "DLT645", merged);
-        const ruvia::db_assignment configurationChanges[]{
-            entities::ProtocolConfigEntity::column<"config">().set(ruvia::db_expr::value(merged.view()).cast(ruvia::db_data_type::jsonb)),
-            entities::ProtocolConfigEntity::column<"updated_at">().set_now()
-        };
-        co_return co_await internal::stageUpdate(c, transaction, id, configurationChanges);
-    },
-                                                                  [&](const internal::Projection& projection) {
-                                                                      projection.notify(c, id);
-                                                                  });
-    co_await result.deliver(c, id);
+    );
+    if (!result) {
+        co_return service::common::err(result.error());
+    }
+    co_await result->deliver(c, id);
+    co_return service::common::Result<void>{};
 }
 
 } // namespace service::protocol

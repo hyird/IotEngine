@@ -9,10 +9,10 @@
 #include <ruvia/json_value.h>
 
 #include "service/common/database/expression.h"
+#include "service/entities/edge_node.entity.h"
 #include "service/features/edge/config_snapshot/config_snapshot.entity.h"
 #include "service/features/edge/config_snapshot/config_snapshot.types.h"
 #include "service/features/edge/config_snapshot/status.internal.h"
-#include "service/modules/edge_node/edge_node.tables.entity.h"
 
 namespace service::edge::config::detail {
 
@@ -31,7 +31,7 @@ ruvia::db_expr withConfig(const ruvia::db_expr& status, const ruvia::db_expr& fi
 // 以下写入都要求调用方已锁定节点行。
 template <typename Database>
 auto nextRevisionQuery(Database&& database, std::string_view nodeId) {
-    using Node = service::edge_node::entities::EdgeNodeEntity;
+    using Node = service::entities::EdgeNodeEntity;
     using ruvia::db_data_type;
     using ruvia::db_expr;
     using service::common::database::text;
@@ -50,8 +50,8 @@ auto nextRevisionQuery(Database&& database, std::string_view nodeId) {
 
 template <typename Database>
 auto desiredQuery(Database&& database, std::string_view nodeId) {
-    using Node = service::edge_node::entities::EdgeNodeEntity;
-    using Revision = persistence::EdgeConfigRevisionEntity;
+    using Node = service::entities::EdgeNodeEntity;
+    using Revision = service::entities::EdgeConfigRevisionEntity;
     const auto status = Node::column<"status">("node").to_expr();
     const auto desired = configVersion(status, "desiredVersion");
     auto query = database.template repository<Node>().query_builder("node");
@@ -72,7 +72,7 @@ auto desiredQuery(Database&& database, std::string_view nodeId) {
 
 template <typename Database>
 auto configStateQuery(Database&& database, std::string_view nodeId, std::string_view state, std::string_view message) {
-    using Node = service::edge_node::entities::EdgeNodeEntity;
+    using Node = service::entities::EdgeNodeEntity;
     using service::common::database::text;
     auto update = database.template repository<Node>().update_builder();
     update.set(Node::column<"status">().set(withConfig(Node::column<"status">().to_expr(), ruvia::pg_expr::jsonb_build_object({ text("state"), text(state), text("message"), text(message) }))))

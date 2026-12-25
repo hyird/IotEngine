@@ -9,6 +9,7 @@
 #include <ruvia/model_scalars.h>
 #include <ruvia/task.h>
 
+#include "service/common/http/http.h"
 #include "service/middleware/live/live.collection.h"
 #include "service/middleware/request_context.h"
 #include "service/modules/alert/alert.types.h"
@@ -29,11 +30,11 @@ struct AlertRecordChanges final {
 
 class AlertRecordService final {
   public:
-    static ruvia::task<AlertRecordPage> page(service::middleware::RequestContext& c, const AlertListQuery& parameters);
-    static ruvia::task<std::vector<service::middleware::LiveCollection::Row>> rows(service::middleware::RequestContext& c, const AlertListQuery& parameters, const AlertRecordChanges& changes, const std::vector<ruvia::uuid>& visibleIds);
-    static ruvia::task<void> acknowledge(service::middleware::RequestContext& c, std::string_view id);
-    static ruvia::task<void> batchAcknowledge(service::middleware::RequestContext& c, const AlertBatchBody& body);
-    static ruvia::task<std::string> stats(service::middleware::RequestContext& c, std::chrono::sys_days day);
+    static ruvia::task<service::common::Result<AlertRecordPage>> page(service::middleware::RequestContext& c, const AlertListQuery& parameters);
+    static ruvia::task<service::common::Result<std::vector<service::middleware::LiveCollection::Row>>> rows(service::middleware::RequestContext& c, const AlertListQuery& parameters, const AlertRecordChanges& changes, const std::vector<ruvia::uuid>& visibleIds);
+    static ruvia::task<service::common::Result<void>> acknowledge(service::middleware::RequestContext& c, std::string_view id);
+    static ruvia::task<service::common::Result<void>> batchAcknowledge(service::middleware::RequestContext& c, const AlertBatchBody& body);
+    static ruvia::task<service::common::Result<std::string>> stats(service::middleware::RequestContext& c, std::chrono::sys_days day);
 };
 
 } // namespace service::alert

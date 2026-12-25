@@ -63,7 +63,7 @@ LinkTargetDto maskedTarget(StoredTarget& stored, const common::CollectorLink& ru
 
 } // namespace
 
-LinkTargetService::MqttClients LinkTargetService::validateConfiguration(
+service::common::Result<LinkTargetService::MqttClients> LinkTargetService::validateConfiguration(
     std::string_view mode,
     std::string_view protocol,
     std::string_view ip,
@@ -72,34 +72,34 @@ LinkTargetService::MqttClients LinkTargetService::validateConfiguration(
     const std::map<std::string, std::string, std::less<>>* existingPasswords
 ) {
     if (mode != "TCP Server" && mode != "TCP Client") {
-        service::common::fail(kInvalidEndpointErrorCode, "链路模式无效", 400);
+        return service::common::err(kInvalidEndpointErrorCode, "链路模式无效", 400);
     }
     if (protocol != "SL651" && protocol != "Modbus" && protocol != "S7" && protocol != "MC" && protocol != "FINS" && protocol != "DLT645" && protocol != "MQTT") {
-        service::common::fail(kInvalidEndpointErrorCode, "协议无效", 400);
+        return service::common::err(kInvalidEndpointErrorCode, "协议无效", 400);
     }
     if (protocol == "SL651" && mode != "TCP Server") {
-        service::common::fail(kInvalidEndpointErrorCode, "SL651 只支持 TCP Server 模式", 400);
+        return service::common::err(kInvalidEndpointErrorCode, "SL651 只支持 TCP Server 模式", 400);
     }
     if (protocol == "MQTT" && mode != "TCP Client") {
-        service::common::fail(kInvalidEndpointErrorCode, "MQTT Client 只支持 TCP Client 模式", 400);
+        return service::common::err(kInvalidEndpointErrorCode, "MQTT Client 只支持 TCP Client 模式", 400);
     }
     if (mode == "TCP Server") {
         if (ip != "0.0.0.0") {
-            service::common::fail(kInvalidEndpointErrorCode, "TCP Server 监听 IP 必须是 0.0.0.0", 400);
+            return service::common::err(kInvalidEndpointErrorCode, "TCP Server 监听 IP 必须是 0.0.0.0", 400);
         }
         if (port < 1 || port > 65535) {
-            service::common::fail(kInvalidEndpointErrorCode, "TCP Server 必须配置有效的监听端口", 400);
+            return service::common::err(kInvalidEndpointErrorCode, "TCP Server 必须配置有效的监听端口", 400);
         }
         if (!targets.empty()) {
-            service::common::fail(kInvalidEndpointErrorCode, "TCP Server 不能配置目标地址", 400);
+            return service::common::err(kInvalidEndpointErrorCode, "TCP Server 不能配置目标地址", 400);
         }
-        return {};
+        return MqttClients{};
     }
     if (!ip.empty() || port != 0) {
-        service::common::fail(kInvalidEndpointErrorCode, "TCP Client 不能配置监听地址", 400);
+        return service::common::err(kInvalidEndpointErrorCode, "TCP Client 不能配置监听地址", 400);
     }
     if (targets.empty()) {
-        service::common::fail(kInvalidEndpointErrorCode, "TCP Client 至少需要一个目标地址", 400);
+        return service::common::err(kInvalidEndpointErrorCode, "TCP Client 至少需要一个目标地址", 400);
     }
     std::set<std::string_view> ids;
     std::set<std::pair<std::string_view, std::int64_t>> endpoints;
@@ -107,7 +107,7 @@ LinkTargetService::MqttClients LinkTargetService::validateConfiguration(
     for (const auto& target : targets) {
         const auto& mqtt = target.get<"mqtt">();
         if (protocol == "MQTT" && (!mqtt || mqtt->get<"clientId">().view().empty() || !service::utils::mqtt::validText(mqtt->get<"clientId">().view()))) {
-            service::common::fail(kInvalidEndpointErrorCode, "MQTT 目标必须配置有效的 Client ID", 400);
+            return service::common::err(kInvalidEndpointErrorCode, "MQTT 目标必须配置有效的 Client ID", 400);
         }
         const auto idView = target.get<"id">().view();
         const bool hasSubmittedPassword = mqtt && mqtt->get<"password">() && !mqtt->get<"password">()->view().empty();
@@ -117,27 +117,27 @@ LinkTargetService::MqttClients LinkTargetService::validateConfiguration(
         }();
         if ((hasSubmittedPassword || preservesStoredPassword) &&
             (!mqtt->get<"username">() || mqtt->get<"username">()->view().empty())) {
-            service::common::fail(kInvalidEndpointErrorCode, "MQTT 密码需要同时配置用户名", 400);
+            return service::common::err(kInvalidEndpointErrorCode, "MQTT 密码需要同时配置用户名", 400);
         }
         const auto name = target.get<"name">().view();
         const auto targetIp = target.get<"ip">().view();
         const auto targetPort = static_cast<std::int64_t>(target.get<"port">());
         const auto targetStatus = target.get<"status">() ? target.get<"status">()->view() : "enabled";
         if (targetStatus != "enabled" && targetStatus != "disabled") {
-            service::common::fail(kInvalidEndpointErrorCode, "目标状态无效", 400);
+            return service::common::err(kInvalidEndpointErrorCode, "目标状态无效", 400);
         }
         auto broker = protocol == "MQTT" ? service::utils::mqtt::brokerHostKey(targetIp) : std::string{};
         if (name.empty() || (protocol == "MQTT" ? broker.empty() : !service::utils::network::parseIpv4(targetIp)) || targetPort < 1 || targetPort > 65535) {
-            service::common::fail(kInvalidEndpointErrorCode, "目标地址配置无效", 400);
+            return service::common::err(kInvalidEndpointErrorCode, "目标地址配置无效", 400);
         }
         if (!ids.emplace(idView).second) {
-            service::common::fail(kDuplicateTargetErrorCode, "同一链路内目标 ID 不能重复", 409);
+            return service::common::err(kDuplicateTargetErrorCode, "同一链路内目标 ID 不能重复", 409);
         }
         const bool inserted = protocol == "MQTT"
             ? clients.emplace(std::pair{ std::move(broker), targetPort }, mqtt->get<"clientId">().view()).second
             : endpoints.emplace(targetIp, targetPort).second;
         if (!inserted) {
-            service::common::fail(kDuplicateTargetErrorCode, "同一链路内目标地址不能重复", 409);
+            return service::common::err(kDuplicateTargetErrorCode, "同一链路内目标地址不能重复", 409);
         }
     }
     return clients;

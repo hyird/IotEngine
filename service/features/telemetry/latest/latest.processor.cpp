@@ -12,16 +12,16 @@
 #include <ruvia/model_json.h>
 
 #include "service/common/messaging/envelope.h"
-#include "service/modules/device/device.tables.entity.h"
-#include "service/modules/protocol/protocol.tables.entity.h"
+#include "service/entities/device.entity.h"
+#include "service/entities/protocol.entity.h"
 
 namespace service::telemetry::latest {
 namespace {
 using message::telemetry::LatestPoint;
 using message::telemetry::LiveBatch;
 using message::telemetry::LiveDevice;
-using Device = service::device::entities::DeviceEntity;
-using Source = service::device::entities::ExternalIoSourceEntity;
+using Device = service::entities::DeviceEntity;
+using Source = service::entities::ExternalIoSourceEntity;
 using Type = ruvia::db_data_type;
 
 RUVIA_MODEL(Definition, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(unitMode, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(dataType, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(valueType, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(group, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(encode, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(visible, bool, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(writable, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(decimals, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(digits, ruvia::json_value, RUVIA_NULLABLE));
@@ -215,8 +215,8 @@ void advance(Reading& current, const Reading& incoming) {
 }
 
 void selectDirectories(ruvia::db_query_builder<Device>& query, const std::vector<ruvia::uuid>& ids) {
-    using Model = service::protocol::entities::ProtocolConfigEntity;
-    using Binding = service::device::entities::ExternalIoBindingEntity;
+    using Model = service::entities::ProtocolConfigEntity;
+    using Binding = service::entities::ExternalIoBindingEntity;
     ruvia::db_query bindings;
     bindings.select(ruvia::db_expr::call("jsonb_object_agg", { Binding::column<"point_id">("b").to_expr(), Binding::column<"kind">("b").to_expr() }))
         .from(Binding::table_name(), "b")

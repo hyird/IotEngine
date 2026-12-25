@@ -8,6 +8,8 @@
 #include <ruvia/context.h>
 #include <ruvia/task.h>
 
+#include "service/common/gb28181/gb28181.port.h"
+#include "service/common/http/http.h"
 #include "service/middleware/request_context.h"
 #include "service/modules/gb28181/gb28181.types.h"
 
@@ -15,19 +17,19 @@ namespace service::gb28181 {
 
 class Gb28181Service final {
   public:
-    [[nodiscard]] static ruvia::task<GbHealthDto> health(service::middleware::RequestContext& c);
-    [[nodiscard]] static ruvia::task<GbDeviceListDto> devices(service::middleware::RequestContext& c);
-    static ruvia::task<void> queryCatalog(service::middleware::RequestContext& c, std::string_view deviceId);
-    static ruvia::task<void> renameDevice(service::middleware::RequestContext& c, std::string_view deviceId, std::string_view name);
-    static ruvia::task<void> renameChannel(service::middleware::RequestContext& c, std::string_view deviceId, std::string_view channelId, std::string_view name);
-    static ruvia::task<void> ptz(service::middleware::RequestContext& c, std::string_view deviceId, std::string_view channelId, std::string_view action, std::uint8_t speed);
-    static ruvia::task<void> ptzPosition(service::middleware::RequestContext& c, std::string_view deviceId, std::string_view channelId, double pan, double tilt, double zoom);
-    static ruvia::task<GbPreviewStartDto> startPreview(service::middleware::RequestContext& c, std::string_view deviceId, std::string_view channelId);
-    static ruvia::task<GbPreviewStopDto> stopPreview(service::middleware::RequestContext& c, std::string_view sessionId);
-    static ruvia::task<void> renewPreview(service::middleware::RequestContext& c, std::string_view sessionId);
-    static ruvia::task<bool> recording(service::middleware::RequestContext& c, std::string_view streamId);
-    static ruvia::task<void> startRecording(service::middleware::RequestContext& c, std::string_view streamId);
-    static ruvia::task<void> stopRecording(service::middleware::RequestContext& c, std::string_view streamId);
+    [[nodiscard]] static ruvia::task<service::common::Result<GbHealthDto>> health(service::middleware::RequestContext& c);
+    [[nodiscard]] static ruvia::task<service::common::Result<GbDeviceListDto>> devices(service::middleware::RequestContext& c);
+    static ruvia::task<service::common::Result<void>> queryCatalog(service::middleware::RequestContext& c, std::string_view deviceId);
+    static ruvia::task<service::common::Result<void>> renameDevice(service::middleware::RequestContext& c, std::string_view deviceId, std::string_view name);
+    static ruvia::task<service::common::Result<void>> renameChannel(service::middleware::RequestContext& c, std::string_view deviceId, std::string_view channelId, std::string_view name);
+    static ruvia::task<service::common::Result<void>> ptz(service::middleware::RequestContext& c, std::string_view deviceId, std::string_view channelId, std::string_view action, std::uint8_t speed);
+    static ruvia::task<service::common::Result<void>> ptzPosition(service::middleware::RequestContext& c, std::string_view deviceId, std::string_view channelId, double pan, double tilt, double zoom);
+    static ruvia::task<service::common::Result<GbPreviewStartDto>> startPreview(service::middleware::RequestContext& c, std::string_view deviceId, std::string_view channelId);
+    static ruvia::task<service::common::Result<GbPreviewStopDto>> stopPreview(service::middleware::RequestContext& c, std::string_view sessionId);
+    static ruvia::task<service::common::Result<void>> renewPreview(service::middleware::RequestContext& c, std::string_view sessionId);
+    static ruvia::task<service::common::Result<bool>> recording(service::middleware::RequestContext& c, std::string_view streamId);
+    static ruvia::task<service::common::Result<void>> startRecording(service::middleware::RequestContext& c, std::string_view streamId);
+    static ruvia::task<service::common::Result<void>> stopRecording(service::middleware::RequestContext& c, std::string_view streamId);
 };
 
 // Proxies player requests under /media to the process-local ZLMediaKit HTTP
@@ -35,7 +37,7 @@ class Gb28181Service final {
 // the signed play token, which ZLMediaKit verifies for every play request.
 class MediaProxyService final {
   public:
-    static bool mediaStarted(ruvia::context& c);
+    static service::common::Result<bool> mediaStarted(const service::common::Gb28181ControlPort& control, ruvia::stream_context& c);
 
     static bool allowedTarget(std::string_view method, std::string_view path) noexcept {
         if (method == "POST") {
@@ -85,7 +87,7 @@ class MediaProxyService final {
         return output;
     }
 
-    static ruvia::task<void> forward(ruvia::stream_context& context);
+    static ruvia::task<service::common::Result<void>> forward(ruvia::stream_context& context);
 };
 
 } // namespace service::gb28181

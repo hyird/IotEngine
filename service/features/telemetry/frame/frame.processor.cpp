@@ -7,7 +7,7 @@
 #include <unordered_set>
 #include <utility>
 
-#include "service/modules/device/device.tables.entity.h"
+#include "service/entities/telemetry.entity.h"
 #include "service/modules/device/history/history.service.h"
 #include "service/utils/crypto.h"
 
@@ -15,7 +15,7 @@ namespace service::telemetry {
 namespace {
 
 using message::telemetry::kMediaType;
-using LayoutEntity = device::entities::TelemetryLayoutEntity;
+using LayoutEntity = service::entities::TelemetryLayoutEntity;
 using Expr = ruvia::db_expr;
 using Type = ruvia::db_data_type;
 

@@ -21,6 +21,7 @@
 #include <ruvia/task_group.h>
 #include <ruvia/websocket.h>
 
+#include "service/common/http/http.h"
 #include "service/common/live/live.port.h"
 #include "service/infra/worker/wake.h"
 #include "service/middleware/auth.h"
@@ -75,32 +76,38 @@ class EventContext final : public service::middleware::RequestContext {
 };
 
 template <typename Body>
-Body parseEventBody(EventContext& context) {
+service::common::Result<Body> parseEventBody(EventContext& context) {
     if (!context.connection.worker().is_current()) {
         throw std::logic_error("event invoked outside its accepting worker");
     }
     if (context.stop.stop_requested()) {
-        throw EventError(10002, "操作已取消");
+        return service::common::err(10002, "操作已取消", 409);
     }
     auto parsed = ruvia::from_json<Body>(context.request.data);
     if (!parsed.has_value()) {
-        throw EventError(10001, "事件参数格式无效");
+        return service::common::err(10001, "事件参数格式无效", 400);
     }
     return std::move(parsed).value();
 }
 
 // Registry invoker of one typed event (member-function form for stateful handlers/tests).
 template <typename Handlers, auto Handler, typename Body>
-ruvia::task<EventResult> invokeEvent(void* handlers, EventContext& context) {
-    const auto body = parseEventBody<Body>(context);
-    co_return co_await (static_cast<Handlers*>(handlers)->*Handler)(context, body);
+ruvia::task<service::common::Result<EventResult>> invokeEvent(void* handlers, EventContext& context) {
+    auto body = parseEventBody<Body>(context);
+    if (!body) {
+        co_return service::common::err(std::move(body.error()));
+    }
+    co_return co_await (static_cast<Handlers*>(handlers)->*Handler)(context, *body);
 }
 
 // Registry invoker of one typed event (static-function form for stateless services).
 template <auto Handler, typename Body>
-ruvia::task<EventResult> invokeStaticEvent(void*, EventContext& context) {
+ruvia::task<service::common::Result<EventResult>> invokeStaticEvent(void*, EventContext& context) {
     auto body = parseEventBody<Body>(context);
-    co_return co_await Handler(context, std::move(body));
+    if (!body) {
+        co_return service::common::err(std::move(body.error()));
+    }
+    co_return co_await Handler(context, std::move(*body));
 }
 
 } // namespace service::edge_node::debug
@@ -109,7 +116,7 @@ namespace service::edge_node {
 
 class DebugService final {
   public:
-    static ruvia::task<debug::EventResult> authenticateDebugConnection(debug::EventContext& c, const DebugAuthenticationBody& body);
+    static ruvia::task<service::common::Result<debug::EventResult>> authenticateDebugConnection(debug::EventContext& c, const DebugAuthenticationBody& body);
 };
 
 // One edge debug WebSocket on its accepting Worker: request
@@ -132,7 +139,7 @@ class DebugConnection final {
 
     ruvia::task<void> execute(std::shared_ptr<debug::Operation> operation);
 
-    ruvia::task<void> closeResource(const std::string& key, debug::ConnectionResource& resource);
+    ruvia::task<service::common::Result<void>> closeResource(const std::string& key, debug::ConnectionResource& resource);
 
     ruvia::task<void> closeResources(std::string_view retainedOwner);
 

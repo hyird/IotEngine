@@ -108,7 +108,7 @@ ctest --test-dir build --build-config Release --output-on-failure
 Linux 默认使用 `x64-linux-musl` triplet 与 `ports/cmake/llvm.cmake` 链式加载工具链，Windows 默认使用与静态 MSVC 运行库匹配的 `x64-windows-static` triplet。
 首次配置会编译全部 vcpkg 端口，耗时较长；设置 `VCPKG_DEFAULT_BINARY_CACHE` 可复用二进制包，启用 `ccache` 可缓存编译单元。
 
-当前固定 Ruvia [v2.0.0 正式版](https://github.com/hyird/Ruvia/releases/tag/v2.0.0)重发后的提交 `18357d1`。构建按提交下载并校验 SHA256，不依赖可移动的标签，不应用本地补丁。服务端链接 `ruvia::db` 并显式注册 PostgreSQL 与 Redis；不依赖数据层的目标继续链接对应的 Ruvia 组件。
+当前固定 Ruvia [v2.0.0 正式版](https://github.com/hyird/Ruvia/releases/tag/v2.0.0)重发后的提交 `1638fcc`。构建按提交下载并校验 SHA256，不依赖可移动的标签，不应用本地补丁。服务端链接 `ruvia::db` 并显式注册 PostgreSQL 与 Redis；不依赖数据层的目标继续链接对应的 Ruvia 组件。
 数据库从 `0001_initial` 安装，`0002_binary_packets` 将新采集的原文改为二进制存储，不重写旧历史分块。`0003_outbox_wake` 让普通业务和 VPN 分别唤醒。`0004_single_process` 删除采集归属代次和逐批加锁函数。`0005_local_reports` 取消采集批次、投递结果和审计日志的多余通知。`0006_local_delivery` 保存开放投递的目标进度与重试，`0007_local_commands` 切换直连命令，`0008_local_gb` 删除旧国标租约表和流游标。`0009_local_changes` 卸载业务通知触发器和旧离线复核队列；告警记录保留，截止时间从规则与已提交的设备活动重建。Ruvia 核对 `sys_schema_migrations` 中全部已应用 ID 和校验和。`telemetry_frame` 的运行策略不写迁移历史。迁移后在持有 advisory lock 的单个事务中比对 TimescaleDB 的分块间隔与压缩作业，仅在不一致时调整，失败整体回滚，已匹配时保留原压缩作业。
 同基线升级继续按顺序应用 `0010_policy_recovery`（结清改绑前遗留的告警、清退过期同步源）、`0011_vpn_config_intent`（保留尚未下发的配置版本和操作人）、`0012_edge_task_delivery`（索引待下发任务及 IO 回执截止）、`0013_command_order`（同设备在途命令顺序）、`0014_local_edge_tasks`（退休旧的 Edge 任务唤醒，不删除任务或死信）和 `0015_io_ownership`（按节点及通道保护 IO 控制权）。旧告警按原设备生成恢复通知，不改写已确认的历史。
 额外的取消源通过地址稳定的 `ruvia::stop_group` / `linked_operation_options` 组合，其寿命覆盖使用其 token 的等待与 join。`with_options` 替换用户取消源而非累加；请求作用域的数据库、Redis 和 HTTP 能力仍保留框架绑定的请求取消，不能被覆盖。
@@ -117,7 +117,7 @@ Linux 默认使用 `x64-linux-musl` triplet 与 `ports/cmake/llvm.cmake` 链式�
 需要 SSE 的接口按 HTTP `Accept` 协商：仅提供事件流的接口可接受 `*/*` 或缺失的 `Accept`；同时提供 JSON 和 SSE 的开放查询按权重选择，同权或缺失时优先 JSON。若所有可用表示均被排除（例如 `q=0`），返回 406，不建立订阅或 VPN 租约。
 Redis Pub/Sub 的 `read()` 返回恰为确认或消息之一的类型化事件：确认名称为 `optional`（缺省为 nil 退订确认），消息的 `pattern()` 有值即模式投递。WebSocket 关闭码使用受检 `websocket_close_code`，Edge 网关的 1002/1008/1011 与压缩参数（`deflater_.compression_level_ = 9`、启用 context takeover）保持不变。
 Ruvia 使用 Asio 的公开运行时配置与 disposition API，与 `ports/vcpkg/asio` 固定的 `1.38.2` 配套。
-每个 Worker 通过 `LiveHub` 复用一条独占 Redis Pub/Sub 连接，不随 SSE 连接数增长。订阅确认及断线重连后重新验证会话并对齐快照。Pub/Sub 只通知，可靠结果仍从持久化结果及序号/ACK 恢复。同 Worker 内，`features/` 可直接引用 `modules/` 的 `.entity.h` 和 `.service.h`，反向调用经由 `service/common/<领域>/*.port.h` 中的端口执行。PostgreSQL 与 Redis 错误统一通过 `backend_error_code` 和标准 `std::error_code` 判断。
+每个 Worker 通过 `LiveHub` 复用一条独占 Redis Pub/Sub 连接，不随 SSE 连接数增长。订阅确认及断线重连后重新验证会话并对齐快照。Pub/Sub 只通知，可靠结果仍从持久化结果及序号/ACK 恢复。同 Worker 内，`features/` 可直接引用 `modules/` 的 `.service.h`、`modules/` 与 `features/` 共同引用 `service/entities/` 中的表实体，反向调用经由 `service/common/<领域>/*.port.h` 中的端口执行。PostgreSQL 与 Redis 错误统一通过 `backend_error_code` 和标准 `std::error_code` 判断。
 应用在事务提交后直接激活配置更新、命令和投递，按实际变更通知页面。审计日志和投递结果不触发重新鉴权。页面刷新不写 Outbox。服务不监听 PostgreSQL 通知，也不轮询数据库寻找变化。运行中请通过管理 API 修改配置和授权；直接写库不会主动刷新内存、推送视图或唤醒投递。
 数据库提交回包丢失时，服务等待原事务结束，再按受影响的资源复核权限、配置和待办。请求报错不代表事务已回滚；先核对当前状态，命令重试须复用原幂等键。采集按原采集标识核对已提交记录，补齐实时和历史订阅，不重复产生告警或下行。
 频道由实际 `REDIS_DATABASE` 显式派生，DB0 也不使用裸频道；Redis `SELECT` 本身不隔离 Pub/Sub。SSE 的权限缓存只属于当前连接，收到 auth 或丢失订阅时失效，恢复后只发送一次完整快照。终端输出一直保留到浏览器序号 ACK，取消订阅后仍能重放未确认帧。开发代理在 SSE 上游 close/error 时结束下游，浏览器仅在真实断流时有界退避重连。

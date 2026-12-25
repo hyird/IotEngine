@@ -13,52 +13,62 @@
 
 #include "service/common/http/http.h"
 #include "service/common/types/timestamp.h"
+#include "service/entities/gb28181.entity.h"
 #include "service/features/gb28181/directory.h"
-#include "service/features/gb28181/gb28181.entity.h"
 #include "service/features/gb28181/gb28181.protocol.h"
 
 namespace service::gb28181 {
 
 namespace {
 
-using Device = persistence::Gb28181DeviceEntity;
-using Channel = persistence::Gb28181ChannelEntity;
+using Device = service::entities::Gb28181DeviceEntity;
+using Channel = service::entities::Gb28181ChannelEntity;
 
-const Directory& directory(ruvia::context& context) {
+common::Result<const Directory*> directory(ruvia::context& context) {
     if (context.stop_token().stop_requested()) {
-        service::common::fail(23005, "GB28181 operation cancelled", 503);
+        return service::common::err(23005, "GB28181 operation cancelled", 503);
     }
-    return *context.worker_state<std::shared_ptr<Directory>>();
+    return context.worker_state<std::shared_ptr<Directory>>().get();
 }
 
-std::string requireDevice(std::string id) {
+common::Result<std::string> requireDevice(std::string id) {
     if (id.empty()) {
-        common::fail(23002, "GB28181 连接归属不存在或已过期", 404);
+        return common::err(23002, "GB28181 连接归属不存在或已过期", 404);
     }
     return id;
 }
 
 } // namespace
 
-const Directory& StatusQuery::requireEnabled(ruvia::context& context) {
-    const auto& current = directory(context);
-    if (!current.enabled()) {
-        service::common::fail(23002, "GB28181 功能未启用", 404);
+common::Result<const Directory*> StatusQuery::requireEnabled(ruvia::context& context) {
+    const auto current = directory(context);
+    if (!current) {
+        return common::err(current.error());
     }
-    return current;
+    if (!(*current)->enabled()) {
+        return service::common::err(23002, "GB28181 功能未启用", 404);
+    }
+    return *current;
 }
 
-bool StatusQuery::mediaStarted(ruvia::context& context) {
-    return directory(context).mediaStatus().started;
+common::Result<bool> StatusQuery::mediaStarted(ruvia::context& context) {
+    const auto current = directory(context);
+    if (!current) {
+        return common::err(current.error());
+    }
+    return (*current)->mediaStatus().started;
 }
 
-ruvia::task<service::message::gb28181::Health> StatusQuery::health(ruvia::context& context) {
-    const auto& current = directory(context);
-    const auto state = current.mediaStatus();
+ruvia::task<common::Result<service::message::gb28181::Health>> StatusQuery::health(ruvia::context& context) {
+    const auto current = directory(context);
+    if (!current) {
+        co_return common::err(current.error());
+    }
+    const auto state = (*current)->mediaStatus();
     service::message::gb28181::Health result;
-    result.set<"status">(state.started ? "ok" : (current.enabled() ? "error" : "disabled"))
+    result.set<"status">(state.started ? "ok" : ((*current)->enabled() ? "error" : "disabled"))
         .set<"service">("iot-engine-gb28181")
-        .set<"enabled">(current.enabled())
+        .set<"enabled">((*current)->enabled())
         .set<"started">(state.started)
         .set<"error">(std::string_view{})
         .set<"mediaPorts">(state.started ? control_protocol::mediaPortsJson(state.ports) : message::gb28181::MediaPorts{})
@@ -66,8 +76,10 @@ ruvia::task<service::message::gb28181::Health> StatusQuery::health(ruvia::contex
     co_return result;
 }
 
-ruvia::task<service::message::gb28181::DeviceList> StatusQuery::devices(ruvia::context& context) {
-    requireEnabled(context);
+ruvia::task<common::Result<service::message::gb28181::DeviceList>> StatusQuery::devices(ruvia::context& context) {
+    if (const auto enabled = requireEnabled(context); !enabled) {
+        co_return common::err(enabled.error());
+    }
     std::vector<device::Device> snapshot;
     std::unordered_map<std::string_view, std::size_t> deviceIndexes;
 
@@ -118,12 +130,20 @@ ruvia::task<service::message::gb28181::DeviceList> StatusQuery::devices(ruvia::c
     co_return result;
 }
 
-std::string StatusQuery::sessionDevice(ruvia::context& context, const std::string& sessionId) {
-    return requireDevice(requireEnabled(context).sessionDevice(sessionId));
+common::Result<std::string> StatusQuery::sessionDevice(ruvia::context& context, const std::string& sessionId) {
+    const auto enabled = requireEnabled(context);
+    if (!enabled) {
+        return common::err(enabled.error());
+    }
+    return requireDevice((*enabled)->sessionDevice(sessionId));
 }
 
-std::string StatusQuery::streamDevice(ruvia::context& context, const std::string& streamId) {
-    return requireDevice(requireEnabled(context).streamDevice(streamId));
+common::Result<std::string> StatusQuery::streamDevice(ruvia::context& context, const std::string& streamId) {
+    const auto enabled = requireEnabled(context);
+    if (!enabled) {
+        return common::err(enabled.error());
+    }
+    return requireDevice((*enabled)->streamDevice(streamId));
 }
 
 } // namespace service::gb28181

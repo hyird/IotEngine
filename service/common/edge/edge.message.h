@@ -175,3 +175,106 @@ RUVIA_MODEL(EventsReply, RUVIA_REQUIRED_FIELD(events, ruvia::model_boxed_array<E
 RUVIA_MODEL(InputStatusReply, RUVIA_REQUIRED_FIELD(acknowledged, bool));
 
 } // namespace service::message::terminal
+
+namespace service::message::edge {
+
+enum class EdgeTaskStatus : std::uint8_t {
+    Pending,
+    Running,
+    Accepted,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Expired,
+};
+
+enum class EdgeTaskAction : std::uint8_t {
+    Dispatch,
+    Accept,
+    Succeed,
+    Fail,
+    Cancel,
+    Expire,
+};
+
+[[nodiscard]] constexpr std::string_view edgeTaskStatusText(EdgeTaskStatus status) noexcept {
+    switch (status) {
+        case EdgeTaskStatus::Pending:
+            return "pending";
+        case EdgeTaskStatus::Running:
+            return "running";
+        case EdgeTaskStatus::Accepted:
+            return "accepted";
+        case EdgeTaskStatus::Succeeded:
+            return "succeeded";
+        case EdgeTaskStatus::Failed:
+            return "failed";
+        case EdgeTaskStatus::Cancelled:
+            return "cancelled";
+        case EdgeTaskStatus::Expired:
+            return "expired";
+    }
+    return "failed";
+}
+
+[[nodiscard]] constexpr std::optional<EdgeTaskStatus> parseEdgeTaskStatus(std::string_view text) noexcept {
+    if (text == "pending") {
+        return EdgeTaskStatus::Pending;
+    }
+    if (text == "running") {
+        return EdgeTaskStatus::Running;
+    }
+    if (text == "accepted") {
+        return EdgeTaskStatus::Accepted;
+    }
+    if (text == "succeeded") {
+        return EdgeTaskStatus::Succeeded;
+    }
+    if (text == "failed") {
+        return EdgeTaskStatus::Failed;
+    }
+    if (text == "cancelled") {
+        return EdgeTaskStatus::Cancelled;
+    }
+    if (text == "expired") {
+        return EdgeTaskStatus::Expired;
+    }
+    return std::nullopt;
+}
+
+// 显式纯领域 Edge 任务状态机：集中定义进行态与终态转换，禁止终态被重复覆写。
+struct EdgeTaskStateMachine final {
+    [[nodiscard]] static constexpr bool isTerminal(EdgeTaskStatus status) noexcept {
+        return status == EdgeTaskStatus::Succeeded || status == EdgeTaskStatus::Failed ||
+            status == EdgeTaskStatus::Cancelled || status == EdgeTaskStatus::Expired;
+    }
+
+    [[nodiscard]] static constexpr bool isActive(EdgeTaskStatus status) noexcept {
+        return !isTerminal(status);
+    }
+
+    [[nodiscard]] static std::optional<EdgeTaskStatus> transition(EdgeTaskStatus current, EdgeTaskAction action) noexcept {
+        if (isTerminal(current)) {
+            return std::nullopt;
+        }
+        switch (action) {
+            case EdgeTaskAction::Dispatch:
+                return current == EdgeTaskStatus::Pending ? std::optional(EdgeTaskStatus::Running) : std::nullopt;
+            case EdgeTaskAction::Accept:
+                return (current == EdgeTaskStatus::Pending || current == EdgeTaskStatus::Running)
+                    ? std::optional(EdgeTaskStatus::Accepted)
+                    : std::nullopt;
+            case EdgeTaskAction::Succeed:
+                return EdgeTaskStatus::Succeeded;
+            case EdgeTaskAction::Fail:
+                return EdgeTaskStatus::Failed;
+            case EdgeTaskAction::Cancel:
+                return EdgeTaskStatus::Cancelled;
+            case EdgeTaskAction::Expire:
+                return EdgeTaskStatus::Expired;
+        }
+        return std::nullopt;
+    }
+};
+
+} // namespace service::message::edge

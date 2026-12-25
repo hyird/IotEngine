@@ -19,18 +19,25 @@ struct ConfigField {
     std::string_view message;
 };
 
-[[noreturn]] inline void fail(std::string_view message) {
-    service::common::fail(kInvalidConfigErrorCode, message, 400);
+[[nodiscard]] inline tl::unexpected<service::common::DomainError> invalidConfig(std::string_view message) {
+    return service::common::err(kInvalidConfigErrorCode, message, 400);
 }
 
 template <typename Message>
     requires requires(const Message& message) { message.view(); }
-[[noreturn]] void fail(const Message& message) {
-    fail(message.view());
+[[nodiscard]] inline tl::unexpected<service::common::DomainError> invalidConfig(const Message& message) {
+    return invalidConfig(message.view());
 }
 
 bool numberValid(const std::optional<ruvia::json_value>& value, const auto& rule) {
     return !value || rule(*value);
+}
+
+inline std::optional<std::string_view> validationMessage(const ruvia::model_parse_error& error) {
+    if (error.code() == ruvia::model_parse_error::code_type::validation_failed && !error.issues().empty()) {
+        return error.issues().front().message();
+    }
+    return std::nullopt;
 }
 
 template <typename Model>
@@ -42,9 +49,6 @@ auto parseLastValue(const ruvia::json_value& config, bool lastValue = true) {
         ruvia::model_map<ruvia::json_value> fields;
         overlayConfig(fields, config);
         parsed = ruvia::parse_json<Model>(ruvia::to_json(fields));
-    }
-    if (!parsed && parsed.error().code() == ruvia::model_parse_error::code_type::validation_failed && !parsed.error().issues().empty()) {
-        fail(parsed.error().issues().front().message());
     }
     return parsed;
 }
@@ -62,10 +66,13 @@ inline std::string_view structureMessage(const ruvia::model_parse_error& error, 
 }
 
 template <typename Model>
-Model parseConfig(const ruvia::json_value& config, std::initializer_list<ConfigField> fields, std::string_view fallback, bool lastValue = true) {
+service::common::Result<Model> parseConfig(const ruvia::json_value& config, std::initializer_list<ConfigField> fields, std::string_view fallback, bool lastValue = true) {
     auto parsed = parseLastValue<Model>(config, lastValue);
     if (!parsed) {
-        fail(structureMessage(parsed.error(), fields, fallback));
+        if (const auto message = validationMessage(parsed.error())) {
+            return invalidConfig(*message);
+        }
+        return invalidConfig(structureMessage(parsed.error(), fields, fallback));
     }
     return std::move(parsed).value();
 }

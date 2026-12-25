@@ -93,10 +93,11 @@ std::string pathKey(const std::filesystem::path& path) {
 
 void testServiceTopLevelLayout() {
     const auto root = repositoryRoot() / "service";
-    static constexpr std::array<std::string_view, 9> allowed{
+    static constexpr std::array<std::string_view, 10> allowed{
         "assembly",
         "common",
         "config",
+        "entities",
         "features",
         "infra",
         "middleware",
@@ -108,7 +109,7 @@ void testServiceTopLevelLayout() {
     for (const auto& entry : std::filesystem::directory_iterator(root)) {
         requireFeatureRule(contains(allowed, entry.path().filename().string()), entry.path(), "service top-level entry is not whitelisted");
     }
-    for (const auto requiredDirectory : { "assembly", "common", "config", "features", "infra", "middleware", "modules", "utils" }) {
+    for (const auto requiredDirectory : { "assembly", "common", "config", "entities", "features", "infra", "middleware", "modules", "utils" }) {
         requireFeatureRule(std::filesystem::is_directory(root / requiredDirectory), root / requiredDirectory, "required service top-level directory is missing");
     }
     requireFeatureRule(std::filesystem::is_regular_file(root / "server.cpp"), root / "server.cpp", "service/server.cpp is missing");
@@ -324,7 +325,7 @@ bool businessFile(std::string_view file, bool module) {
         return true;
     }
     if (module) {
-        return role == ".controller.h" || role == ".tables.entity.h" || role == ".service.h" || role == ".service.cpp" ||
+        return role == ".controller.h" || role == ".service.h" || role == ".service.cpp" ||
             role == ".query.h" || role == ".query.cpp" || role == ".upload.h" || role == ".upload.cpp";
     }
     static constexpr std::array<std::string_view, 11> background{
@@ -371,8 +372,19 @@ void testCommonFileLayout() {
             requireFeatureRule(isSnakeCase(path.filename().string()), path, "contract directory must use snake_case");
         } else {
             requireFeatureRule(path.parent_path() != root, path, "common header must belong to a domain");
-            requireFeatureRule(entry.is_regular_file() && path.extension() == ".h" && !path.filename().string().ends_with(".entity.h"), path, "common contains a non-contract file or storage entity");
+            requireFeatureRule(entry.is_regular_file() && (path.extension() == ".h" || path.extension() == ".cpp") && !path.filename().string().ends_with(".entity.h"), path, "common contains a non-contract file or storage entity");
         }
+    }
+}
+
+void testEntitiesFileLayout() {
+    const auto root = repositoryRoot() / "service" / "entities";
+    for (const auto& entry : std::filesystem::directory_iterator(root)) {
+        const auto& path = entry.path();
+        requireFeatureRule(entry.is_regular_file(), path, "service/entities must contain flat entity headers");
+        const auto name = path.filename().string();
+        constexpr std::string_view suffix = ".entity.h";
+        requireFeatureRule(name.ends_with(suffix) && isSnakeCase(std::string_view(name).substr(0, name.size() - suffix.size())), path, "service/entities file must be <snake_case>.entity.h");
     }
 }
 
@@ -792,8 +804,8 @@ std::string_view businessOwner(std::string_view key) {
     return featureOwner(key);
 }
 
-bool isTableContract(std::string_view key) {
-    return isModulePath(key) && key.ends_with(".tables.entity.h");
+bool isEntitiesPath(std::string_view key) {
+    return key.starts_with("service/entities/");
 }
 
 using Dependencies = std::unordered_map<std::string, std::vector<std::string>>;
@@ -838,8 +850,7 @@ Dependencies businessDependencies(const Dependencies& includes) {
         auto& targets = edges[std::string(owner)];
         for (const auto& path : imports) {
             const auto target = businessOwner(path);
-            // Table contracts are checked leaves, not dependencies on their owner's business code.
-            if (!target.empty() && target != owner && !isTableContract(path) && std::find(targets.begin(), targets.end(), target) == targets.end()) {
+            if (!target.empty() && target != owner && std::find(targets.begin(), targets.end(), target) == targets.end()) {
                 targets.emplace_back(target);
             }
         }
@@ -915,22 +926,22 @@ std::optional<std::string_view> directIncludeViolation(std::string_view owner, s
     if (target.starts_with("service/assembly/") && !owner.starts_with("service/assembly/") && owner != "service/server.cpp") {
         return "only the application entry and assembly may depend on assembly";
     }
-    if (isTableContract(owner) && !businessOwner(target).empty()) {
-        return "public table mapping depends on business code";
+    if (isEntitiesPath(owner) && target.starts_with("service/")) {
+        return "storage entity definition must remain a pure leaf";
     }
     if ((target.ends_with(".internal.h") || target.ends_with(".query.h") || target.ends_with(".upload.h")) &&
         businessOwner(owner) != businessOwner(target)) {
         return "business domain includes another owner's internal header";
     }
     if (isFeaturePath(owner) && isModulePath(target)) {
-        if (!target.ends_with(".entity.h") && !target.ends_with(".service.h")) {
-            return "feature may only include module entity and service headers";
+        if (!target.ends_with(".service.h")) {
+            return "feature may only include module service headers";
         }
-    } else if (target.ends_with(".entity.h") && !isTableContract(target) && !businessOwner(target).empty() &&
+    } else if (target.ends_with(".entity.h") && !isEntitiesPath(target) && !businessOwner(target).empty() &&
                !businessOwner(owner).empty() && businessOwner(owner) != businessOwner(target)) {
         return "business domain includes another owner's private storage";
     }
-    if (owner.ends_with(".controller.h") && target.ends_with(".entity.h")) {
+    if (owner.ends_with(".controller.h") && (target.ends_with(".entity.h") || isEntitiesPath(target))) {
         return "controller directly includes storage";
     }
     if (isModulePath(owner) && owner.ends_with(".controller.h") &&
@@ -963,8 +974,9 @@ void testDirectIncludeBoundaryDetection() {
              std::pair{ "service/features/a/a.runtime.h", "service/modules/b/b.error.h" },
              std::pair{ "service/features/a/a.processor.cpp", "service/modules/b/b.service.cpp" },
              std::pair{ "service/features/a/a.transport.h", "service/modules/b/b.service.h" },
-             std::pair{ "service/modules/alpha/alpha.controller.h", "service/modules/b/b.tables.entity.h" },
-             std::pair{ "service/modules/alpha/alpha.tables.entity.h", "service/modules/alpha/alpha.service.h" },
+             std::pair{ "service/features/a/a.processor.cpp", "service/modules/b/b.entity.h" },
+             std::pair{ "service/modules/alpha/alpha.controller.h", "service/entities/device.entity.h" },
+             std::pair{ "service/entities/device.entity.h", "service/modules/alpha/alpha.service.h" },
              std::pair{ "service/modules/alpha/sub/sub.service.cpp", "service/modules/b/b.internal.h" },
              std::pair{ "service/modules/a/a.service.cpp", "service/modules/b/live/live.query.h" },
              std::pair{ "service/modules/a/a.service.cpp", "service/modules/b/firmware/firmware.upload.h" },
@@ -985,10 +997,10 @@ void testDirectIncludeBoundaryDetection() {
              std::pair{ "service/modules/alpha/alpha.controller.h", "service/modules/alpha/alpha.service.h" },
              std::pair{ "service/modules/alpha/alpha.controller.h", "service/modules/alpha/sub/sub.service.h" },
              std::pair{ "service/modules/alpha/sub/sub.service.cpp", "service/modules/alpha/alpha.entity.h" },
-             std::pair{ "service/modules/alpha/sub/sub.service.cpp", "service/modules/b/b.tables.entity.h" },
+             std::pair{ "service/modules/alpha/sub/sub.service.cpp", "service/entities/device.entity.h" },
              std::pair{ "service/modules/system/alpha/alpha.controller.h", "service/modules/system/alpha/alpha.types.h" },
              std::pair{ "service/modules/alpha/alpha.service.h", "service/modules/beta/beta.service.h" },
-             std::pair{ "service/features/a/a.processor.cpp", "service/modules/b/b.entity.h" },
+             std::pair{ "service/features/a/a.processor.cpp", "service/entities/device.entity.h" },
              std::pair{ "service/features/a/a.processor.h", "service/modules/b/b.service.h" },
              std::pair{ "service/features/a/sub/sub.runtime.h", "service/modules/system/b/b.service.h" },
              std::pair{ "service/features/alpha/alpha.runtime.h", "service/features/alpha/socket/socket.transport.h" },
@@ -1036,7 +1048,7 @@ void requireTransitiveBoundaries(const Dependencies& includes) {
 
 void testLayerDependencies() {
     const Dependencies allowed{
-        { "service/features/a/a.processor.cpp", { "service/modules/b/b.entity.h", "service/modules/b/b.service.h" } },
+        { "service/features/a/a.processor.cpp", { "service/entities/b.entity.h", "service/modules/b/b.service.h" } },
         { "service/modules/b/b.service.h", { "service/modules/b/b.types.h", "service/middleware/request_context.h" } }
     };
     requireTransitiveBoundaries(allowed);
@@ -1075,7 +1087,7 @@ void requireSharedHeaders(const Dependencies& includes) {
         }
     }
     for (const auto& [file, imports] : includes) {
-        if (file.starts_with(prefix) && consumers[file].size() < 2) {
+        if (file.starts_with(prefix) && file.ends_with(".h") && consumers[file].size() < 2) {
             throw std::runtime_error("common header needs two independent production consumers: " + file);
         }
     }
@@ -1086,6 +1098,7 @@ void testIncludeGraphBoundaries(const IncludeGraph& graph) {
     requireSharedHeaders(graph.includes);
     for (const auto& [owner, imports] : graph.includes) {
         const bool infrastructure = owner.starts_with("service/common/") ||
+            owner.starts_with("service/entities/") ||
             owner.starts_with("service/utils/") ||
             owner.starts_with("service/infra/") ||
             owner.starts_with("service/middleware/") ||
@@ -1379,12 +1392,12 @@ bool hasEntityDeclaration(std::string_view content) {
 
 bool importsEntity(std::string_view owner, const std::vector<std::string>& imports) {
     return std::any_of(imports.begin(), imports.end(), [owner](std::string_view target) {
-        return target.ends_with(".entity.h") && (businessOwner(owner) == businessOwner(target) || isTableContract(target) || (isFeaturePath(owner) && isModulePath(target)));
+        return isEntitiesPath(target) || (target.ends_with(".entity.h") && businessOwner(owner) == businessOwner(target));
     });
 }
 
 void testStorageOwnership(const IncludeGraph& graph) {
-    require(importsEntity("service/features/a/a.processor.cpp", { "service/modules/b/b.entity.h" }), "feature cannot reuse a module mapping");
+    require(importsEntity("service/features/a/a.processor.cpp", { "service/entities/device.entity.h" }), "feature cannot reuse a shared entity mapping");
     require(importsEntity("service/modules/a/sub/sub.service.cpp", { "service/modules/a/a.entity.h" }), "subdomain cannot reuse an owner mapping");
     require(!importsEntity("service/features/a/a.processor.cpp", { "service/modules/b/b.service.h" }), "module service mistaken for an entity mapping");
     require(!hasDatabaseAccess("ruvia::db_query visible(); struct Scope { ruvia::db_query rows; };"), "query declarations mistaken for storage access");
@@ -1417,7 +1430,8 @@ void testStorageOwnership(const IncludeGraph& graph) {
     for (const auto& path : graph.files) {
         const auto key = pathKey(path);
         const bool common = key.starts_with("service/common/");
-        if (!isModulePath(key) && !isFeaturePath(key) && !common && !key.starts_with("service/middleware/")) {
+        const bool sharedEntity = isEntitiesPath(key);
+        if (!isModulePath(key) && !isFeaturePath(key) && !common && !sharedEntity && !key.starts_with("service/middleware/")) {
             continue;
         }
         const auto content = source(key);
@@ -1458,7 +1472,7 @@ void testStorageOwnership(const IncludeGraph& graph) {
         if (isEntity) {
             requireFeatureRule(!hasRedisExecution(content), path, "storage entity executes Redis I/O instead of declaring its mapping");
         }
-        requireFeatureRule(isEntity || !hasEntityDeclaration(content), path, "storage entity declared outside its entity file");
+        requireFeatureRule(sharedEntity || !hasEntityDeclaration(content), path, "storage entity declared outside service/entities");
         const auto hashOperationContent = isEntity ? withoutEntityScriptDefinitions(content) : content;
         if (hasDatabaseAccess(content) || hasHashAccess(content) ||
             hasRawHashAccess(hashOperationContent)) {
@@ -1478,6 +1492,7 @@ int main() {
         testModuleExecutorDetection();
         testBusinessFileLayout();
         testCommonFileLayout();
+        testEntitiesFileLayout();
         testSourceStructureDetection();
         testIncludeResolution();
         testDirectIncludeBoundaryDetection();

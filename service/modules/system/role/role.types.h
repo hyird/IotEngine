@@ -18,32 +18,32 @@ inline constexpr auto kDefaultPageSize = RUVIA_DEFAULT(10){};
 
 inline constexpr std::string_view kSuperAdminRoleCode{ "superadmin" };
 
-inline ruvia::model_array<ruvia::model_string> parsePermissions(std::string_view json) {
+inline service::common::Result<ruvia::model_array<ruvia::model_string>> parsePermissions(std::string_view json) {
     auto parsed = ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(json);
     if (!parsed.has_value()) {
-        service::common::fail(service::common::kPermissionDeniedErrorCode, "角色权限数据无效", 403);
+        return service::common::err(service::common::kPermissionDeniedErrorCode, "角色权限数据无效", 403);
     }
     for (const auto& permission : parsed.value()) {
         const auto value = permission.view();
         if (value.empty() || value.size() > 128 || value.find(',') != std::string_view::npos) {
-            service::common::fail(service::common::kPermissionDeniedErrorCode, "角色权限数据无效", 403);
+            return service::common::err(service::common::kPermissionDeniedErrorCode, "角色权限数据无效", 403);
         }
     }
     return std::move(parsed).value();
 }
 
 // 校验权限编码并编码为 sys_role.permissions 的 JSON 数组；缺失时为空数组。
-inline std::string permissionsJson(const std::optional<ruvia::model_array<ruvia::model_string>>& permissions) {
+inline service::common::Result<std::string> permissionsJson(const std::optional<ruvia::model_array<ruvia::model_string>>& permissions) {
     if (!permissions) {
         return ruvia::to_json(ruvia::model_array<ruvia::model_string>{});
     }
     for (const auto& permission : *permissions) {
         const auto value = permission.view();
         if (value.empty() || value.size() > 128) {
-            service::common::fail(13005, "权限编码不能为空且不能超过 128 个字符", 400);
+            return service::common::err(13005, "权限编码不能为空且不能超过 128 个字符", 400);
         }
         if (value.find(',') != std::string_view::npos) {
-            service::common::fail(13005, "权限编码不能包含逗号", 400);
+            return service::common::err(13005, "权限编码不能包含逗号", 400);
         }
     }
     return ruvia::to_json(*permissions);

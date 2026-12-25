@@ -8,15 +8,15 @@
 #include <ruvia/db_repository.h>
 
 #include "service/common/command/command.port.h"
+#include "service/entities/command.entity.h"
+#include "service/entities/outbox.entity.h"
 #include "service/infra/worker/uuid_v7.h"
-#include "service/modules/command/command.tables.entity.h"
-#include "service/modules/system/outbox/outbox.tables.entity.h"
 
 namespace service::command {
 namespace {
 
-using Operation = entities::CommandOperationEntity;
-using Outbox = service::system::entities::OutboxEventEntity;
+using Operation = service::entities::CommandOperationEntity;
+using Outbox = service::entities::OutboxEventEntity;
 using Type = ruvia::db_data_type;
 
 const std::array<std::string_view, 7> eventColumns{ Outbox::column<"id">().name(), Outbox::column<"event_type">().name(), Outbox::column<"aggregate_type">().name(), Outbox::column<"aggregate_id">().name(), Outbox::column<"action">().name(), Outbox::column<"schema_version">().name(), Outbox::column<"payload">().name() };
