@@ -31,7 +31,7 @@ std::string functionCode(const Report& report) {
     if (!code) {
         return {};
     }
-    return code->is_string() ? code->get<ruvia::model_string>().value().take_string() : std::string(code->view());
+    return code->is_string() ? code->get<std::string>().value() : std::string(code->view());
 }
 
 // Edge 用 dataType 标记 SL651 图片，直连协议用 type。

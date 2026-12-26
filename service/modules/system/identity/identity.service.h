@@ -31,7 +31,7 @@ ruvia::db_query userNamesQuery(bool includeDeleted);
 ruvia::db_query shareUsersQuery(const ruvia::db_query& owner);
 
 ruvia::task<UserPage> userPage(ruvia::db_executor database, std::int64_t limit, std::int64_t offset, std::optional<std::string_view> keyword, std::optional<std::string_view> status, const ruvia::db_query& departmentNames);
-ruvia::task<ruvia::model_boxed_array<UserOptionDto>> enabledUsers(ruvia::db_executor database, std::optional<std::string_view> keyword, std::int64_t limit);
+ruvia::task<UserOptions> enabledUsers(ruvia::db_executor database, std::optional<std::string_view> keyword, std::int64_t limit);
 ruvia::task<service::common::Result<void>> createAccount(ruvia::db_transaction& tx, std::string_view id, const NewAccount& account);
 ruvia::task<service::common::Result<void>> updateAccount(ruvia::db_transaction& tx, std::string_view id, const AccountChanges& changes);
 ruvia::task<service::common::Result<void>> deleteAccount(ruvia::db_transaction& tx, std::string_view id);

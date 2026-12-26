@@ -25,8 +25,6 @@ namespace service::protocol {
 
 namespace {
 
-RUVIA_MODEL(ExternalIoModelRef, RUVIA_OPTIONAL_FIELD(edgeNodeModel, ruvia::model_string));
-
 std::string_view externalIoModel(const ExternalIoConfig& config) {
     const auto& model = config.get<"edgeNodeModel">();
     return model ? model->view() : kLegacyExternalIoModel;
@@ -35,16 +33,16 @@ std::string_view externalIoModel(const ExternalIoConfig& config) {
 } // namespace
 
 ruvia::json_value ProtocolExternalIoService::externalIoConfigJson(ruvia::json_value config) {
-    if (const auto model = ruvia::from_json<ExternalIoModelRef>(config); model && model->get<"edgeNodeModel">()) {
+    if (const auto model = config.get<ruvia::json_value>("edgeNodeModel").take_value(); model && model->is_string()) {
         return config;
     }
     ruvia::model_map<ruvia::json_value> fields;
     internal::overlayConfig(fields, config);
     const auto* model = fields.find("edgeNodeModel");
     if (!model || !model->is_string()) {
-        fields.insert_or_assign("edgeNodeModel", ruvia::json_value::parse(ruvia::to_json(ruvia::model_string(kLegacyExternalIoModel))).value());
+        fields.insert_or_assign("edgeNodeModel", ruvia::json_value::from(kLegacyExternalIoModel));
     }
-    return ruvia::json_value::parse(ruvia::to_json(fields)).value();
+    return ruvia::json_value::from(fields);
 }
 
 ruvia::model_array<ExternalIoHardwareModel> ProtocolExternalIoService::externalIoModels() {

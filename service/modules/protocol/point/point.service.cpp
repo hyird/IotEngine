@@ -23,7 +23,7 @@ namespace service::protocol {
 
 namespace {
 
-RUVIA_MODEL(StoredDlt645Point, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(group, ruvia::model_string), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string), RUVIA_REQUIRED_FIELD(dataType, ruvia::model_string), RUVIA_REQUIRED_FIELD(identifier, ruvia::model_string), RUVIA_REQUIRED_FIELD(length, std::int64_t), RUVIA_REQUIRED_FIELD(digits, std::int64_t), RUVIA_REQUIRED_FIELD(writable, bool));
+RUVIA_MODEL(StoredDlt645Point, RUVIA_REQUIRED_FIELD(id, ruvia::model_string_view), RUVIA_REQUIRED_FIELD(name, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(group, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string_view), RUVIA_REQUIRED_FIELD(dataType, ruvia::model_string_view), RUVIA_REQUIRED_FIELD(identifier, ruvia::model_string_view), RUVIA_REQUIRED_FIELD(length, std::int64_t), RUVIA_REQUIRED_FIELD(digits, std::int64_t), RUVIA_REQUIRED_FIELD(writable, bool));
 
 ruvia::json_value appendPoint(std::string_view previous, std::string_view pointId, const CreateDlt645PointBody& body) {
     auto fields = ruvia::parse_json<ruvia::model_map<ruvia::json_value>>(previous).value();
@@ -39,12 +39,12 @@ ruvia::json_value appendPoint(std::string_view previous, std::string_view pointI
         constexpr auto field = decltype(descriptor)::source_name;
         if constexpr (field.view() != "visible") {
             if (slot.has_value()) {
-                point.set<field>(*slot.value());
+                point.set<field>(slot.direct_value());
             }
         }
     });
     points->emplace_back(point);
-    *stored = ruvia::json_value::parse(ruvia::to_json(*points)).value();
+    *stored = ruvia::json_value::from(*points);
 
     if (!body.get<"visible">()) {
         ruvia::model_map<bool> visibility;
@@ -56,9 +56,9 @@ ruvia::json_value appendPoint(std::string_view previous, std::string_view pointI
             visibility = std::move(*parsed);
         }
         visibility.insert_or_assign(pointId, false);
-        fields.insert_or_assign("pointVisibility", ruvia::json_value::parse(ruvia::to_json(visibility)).value());
+        fields.insert_or_assign("pointVisibility", ruvia::json_value::from(visibility));
     }
-    return ruvia::json_value::parse(ruvia::to_json(fields)).value();
+    return ruvia::json_value::from(fields);
 }
 
 } // namespace

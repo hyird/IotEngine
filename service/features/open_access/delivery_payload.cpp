@@ -20,7 +20,7 @@ namespace {
 namespace wire = service::message::access;
 
 template <ruvia::model_field_type Data>
-struct Envelope final : ruvia::model_base<Envelope<Data>, RUVIA_REQUIRED_FIELD(event, ruvia::model_string), RUVIA_REQUIRED_FIELD(time, ruvia::model_string), RUVIA_REQUIRED_FIELD(deliveryId, ruvia::model_string), RUVIA_REQUIRED_FIELD(data, Data)> {};
+struct Envelope final : ruvia::model_base<Envelope<Data>, RUVIA_REQUIRED_FIELD(event, ruvia::model_string_view), RUVIA_REQUIRED_FIELD(time, ruvia::model_string_view), RUVIA_REQUIRED_FIELD(deliveryId, ruvia::model_string_view), RUVIA_REQUIRED_FIELD(data, Data)> {};
 
 RUVIA_MODEL(Image, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(data, ruvia::json_value, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(time, ruvia::model_string));
 
@@ -71,7 +71,7 @@ Command eventCommand(std::string_view payload) {
         command.set<"elements">(std::move(event).take<"elements">().value_or(CommandElements{}));
     }
     if (!event.is_present<"actualValues">()) {
-        command.set<"actual_values">(ruvia::json_value::parse("[]").value());
+        command.set<"actual_values">(ruvia::json_value::from(ruvia::model_array<ruvia::json_value>{}));
     } else if (auto values = std::move(event).take<"actualValues">()) {
         command.set<"actual_values">(std::move(*values));
     }
@@ -106,7 +106,7 @@ ruvia::json_value formatRealtimeData(std::string_view deviceId, const DeviceCata
 
 std::string webhookEnvelope(const Delivery& delivery, const DeviceCatalog& device, std::string_view rawData, const RealtimeBatch& realtime) {
     if (delivery.eventType == "device.data.reported") {
-        return serializeEvent(delivery, realtime.at(delivery.deviceId).clone());
+        return serializeEvent(delivery, realtime.at(delivery.deviceId).get<ruvia::json_value>().value());
     }
     EventData data;
     data.set<"device">(wire::deviceReference(delivery.deviceId, delivery.deviceCode, device.name));
@@ -135,7 +135,7 @@ std::string webhookEnvelope(const Delivery& delivery, const DeviceCatalog& devic
         if (fields.contains(name)) {
             return false;
         }
-        fields.insert_or_assign(name, value.clone());
+        fields.insert_or_assign(name, value.get<ruvia::json_value>().value());
         return true;
     });
     return unique ? serializeEvent(delivery, std::move(fields)) : serializeEvent(delivery, std::move(data));

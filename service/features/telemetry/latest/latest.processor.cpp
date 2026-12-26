@@ -8,7 +8,6 @@
 #include <ruvia/db_installer.h>
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_repository.h>
-#include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
 
 #include "service/common/messaging/envelope.h"
@@ -35,11 +34,10 @@ std::string_view text(const std::optional<ruvia::model_string>& field) {
 
 std::int64_t precision(const Definition& entry) {
     const auto& value = entry.get<"decimals">() ? entry.get<"decimals">() : entry.get<"digits">();
-    if (!value) {
+    if (!value || value->is_boolean()) {
         return -1;
     }
-    const auto token = value->get<ruvia::model_string>();
-    return ruvia::parse_integer<std::int64_t>(token ? token->view() : value->view()).value_or(-1);
+    return value->get_coerced<std::int64_t>().value_or(-1);
 }
 
 bool writable(const Definition& entry) {
@@ -47,8 +45,8 @@ bool writable(const Definition& entry) {
     if (!value) {
         return false;
     }
-    const auto token = value->get<ruvia::model_string>();
-    const auto field = token ? token->view() : value->view();
+    const auto token = value->get<std::string>();
+    const auto field = token ? std::string_view(*token) : value->view();
     return field == "1" || field == "t" || field == "T" ||
         (field.size() == 4 && (field[0] == 't' || field[0] == 'T') && (field[1] == 'r' || field[1] == 'R') &&
          (field[2] == 'u' || field[2] == 'U') && (field[3] == 'e' || field[3] == 'E'));

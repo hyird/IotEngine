@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <initializer_list>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -31,12 +32,7 @@ namespace {
 namespace sql = service::common::database;
 
 std::string fixedGrantActions(std::initializer_list<std::string_view> actions) {
-    ruvia::model_array<ruvia::model_string> list;
-    list.reserve(actions.size());
-    for (const auto action : actions) {
-        list.emplace_back(action);
-    }
-    return ruvia::to_json(list);
+    return ruvia::to_json(std::span<const std::string_view>(actions));
 }
 
 template <typename Database>
@@ -364,12 +360,12 @@ ruvia::task<service::common::Result<ruvia::model_array<ResourceGrantItemDto>>> R
         .and_where(Grant::column<"resource_id">("g") == resourceId)
         .order_by(Grant::column<"subject_type">("g").asc())
         .add_order_by(Grant::column<"id">("g").asc());
-    const auto rows = co_await query.get_many<Grant>();
+    auto rows = co_await query.get_many<Grant>();
     ruvia::model_array<ResourceGrantItemDto> items;
     items.reserve(rows.size());
-    for (const auto& row : rows) {
-        auto& dto = items.emplace_back(ruvia::from_entity<ResourceGrantItemDto>(row));
+    for (auto& row : rows) {
         auto parsedActions = ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(row.get<"actions">());
+        auto& dto = items.emplace_back(ruvia::from_entity<ResourceGrantItemDto>(std::move(row)));
         if (parsedActions.has_value()) {
             dto.set<"actionList">(std::move(parsedActions).value());
         } else {

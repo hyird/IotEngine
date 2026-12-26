@@ -2,13 +2,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <vector>
+#include <utility>
 
 #include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
@@ -56,36 +56,29 @@ struct Entry final {
     std::set<std::string, std::less<>> deviceIds;
 };
 
-inline std::vector<std::string> parseStringArray(std::string_view json) {
-    std::vector<std::string> result;
-    const auto array = ruvia::json_value::parse(json);
-    if (!array.has_value() || !array.value().is_array()) {
-        throw std::runtime_error("invalid projected access-session array");
-    }
-    const auto parsed = array.value().get<ruvia::model_array<ruvia::model_string>>();
+inline std::set<std::string, std::less<>> parseStringArray(std::string_view json) {
+    auto parsed = ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(json);
     if (!parsed) {
         throw std::runtime_error("invalid projected access-session array");
     }
-    result.reserve(parsed->size());
-    for (const auto& item : *parsed) {
-        result.emplace_back(item.view());
+    std::set<std::string, std::less<>> result;
+    for (auto& item : *parsed) {
+        result.emplace(std::move(item).take_string());
     }
     return result;
 }
 
 inline Entry decode(std::string_view encoded) {
-    std::vector<std::string_view> fields;
-    fields.reserve(6);
-    std::size_t begin = 0;
-    while (fields.size() < 5) {
-        const auto end = encoded.find('\0', begin);
+    std::array<std::string_view, 6> fields;
+    for (std::size_t i = 0; i + 1 < fields.size(); ++i) {
+        const auto end = encoded.find('\0');
         if (end == std::string_view::npos) {
             throw std::runtime_error("invalid projected access-session entry");
         }
-        fields.push_back(encoded.substr(begin, end - begin));
-        begin = end + 1;
+        fields[i] = encoded.substr(0, end);
+        encoded.remove_prefix(end + 1);
     }
-    fields.push_back(encoded.substr(begin));
+    fields.back() = encoded;
     Entry result;
     result.id.assign(fields[0]);
     result.name.assign(fields[1]);
@@ -95,12 +88,8 @@ inline Entry decode(std::string_view encoded) {
         throw std::runtime_error("invalid projected access-session expiration");
     }
     result.expiresAtMs = *expiration;
-    for (auto& scope : parseStringArray(fields[4])) {
-        result.scopes.emplace(std::move(scope));
-    }
-    for (auto& device : parseStringArray(fields[5])) {
-        result.deviceIds.emplace(std::move(device));
-    }
+    result.scopes = parseStringArray(fields[4]);
+    result.deviceIds = parseStringArray(fields[5]);
     return result;
 }
 

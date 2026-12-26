@@ -59,6 +59,34 @@ ruvia::task<service::common::Result<void>> ensureNameAvailable(ruvia::db_transac
 
 } // namespace
 
+service::entities::ProtocolConfigEntity internal::configurationForInsert(const CreateProtocolBody& body) {
+    service::entities::ProtocolConfigEntity configuration;
+    const bool externalIo = body.get<"protocol">().view() == "ExternalIO";
+    if (body.is_null<"enabled">() || externalIo) {
+        auto normalized = body.clone();
+        if (body.is_null<"enabled">()) {
+            normalized.set<"enabled">(true);
+        }
+        if (externalIo) {
+            normalized.set<"config">(ProtocolExternalIoService::externalIoConfigJson(*std::move(normalized).take<"config">()));
+        }
+        ruvia::apply_model_patch(configuration, std::move(normalized));
+    } else {
+        ruvia::apply_model_patch(configuration, body);
+    }
+    // 补丁不写入缺席字段；创建时仍须落库模型默认值或业务赋值。
+    if (!body.is_present<"enabled">()) {
+        configuration.set<"enabled">(body.get<"enabled">().value_or(true));
+    }
+    const auto& remark = body.get<"remark">();
+    if (!remark || remark->empty()) {
+        configuration.set_null<"remark">();
+    } else if (!body.is_present<"remark">()) {
+        configuration.set<"remark">(remark->view());
+    }
+    return configuration;
+}
+
 ruvia::task<service::common::Result<void>> ProtocolConfigService::create(service::middleware::RequestContext& c, const CreateProtocolBody& body) {
     const auto protocol = body.get<"protocol">().view();
     const auto name = body.get<"name">().view();
@@ -78,23 +106,8 @@ ruvia::task<service::common::Result<void>> ProtocolConfigService::create(service
         co_return service::common::err(std::move(valid.error()));
     }
     const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
-    service::entities::ProtocolConfigEntity configuration;
-    if (body.is_null<"enabled">() || protocol == "ExternalIO") {
-        auto normalized = body.clone();
-        if (body.is_null<"enabled">()) {
-            normalized.set<"enabled">(true);
-        }
-        if (protocol == "ExternalIO") {
-            normalized.set<"config">(ProtocolExternalIoService::externalIoConfigJson(*std::move(normalized).take<"config">()));
-        }
-        ruvia::apply_model_patch(configuration, normalized);
-    } else {
-        ruvia::apply_model_patch(configuration, body);
-    }
+    auto configuration = internal::configurationForInsert(body);
     configuration.set<"id">(id).set<"created_by">(c.userId);
-    if (!body.get<"remark">() || body.get<"remark">()->view().empty()) {
-        configuration.set_null<"remark">();
-    }
     infra::database::CommitId xid;
     co_return co_await infra::database::commitAndNotify(
         infra::database::onCommit(c, xid),
@@ -179,7 +192,7 @@ ruvia::task<service::common::Result<void>> ProtocolConfigService::update(service
                 const auto column = service::entities::ProtocolConfigEntity::column_name<"config">();
                 changes.push_back({ column, ruvia::pg_expr::json_concat(ruvia::db_expr::column(column), ruvia::db_expr::value(config->view()).cast(ruvia::db_data_type::jsonb)) });
             }
-            if (body.is_present<"remark">()) {
+            if (remark || body.is_null<"remark">()) {
                 const auto nextRemark = remark && !remark->view().empty() ? std::optional<std::string_view>(remark->view()) : std::nullopt;
                 const bool remarkChanged = nextRemark
                     ? (locked->is_null<"remark">() || locked->get<"remark">() != *nextRemark)

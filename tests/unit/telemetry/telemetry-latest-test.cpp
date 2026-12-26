@@ -100,7 +100,7 @@ void verifyLiveView() {
     test::Decoder decode;
     const auto row = directory("a", "Modbus", R"({
         "registers":[{"id":"wide","name":"New name","dataType":"UINT64","unit":"m","group":"flow","decimals":"3"},
-                     {"id":"flag","dataType":"BOOL","writable":true},{"id":"empty"}],
+                     {"id":"flag","dataType":"BOOL","writable":true,"digits":true},{"id":"empty","decimals":2.0,"writable":"TrUe"}],
         "derivedPoints":[{"id":"sum","dataType":"UINT64","writable":true}],
         "pointOrder":["flag","sum","wide"],"pointVisibility":{"flag":false}})");
     service::telemetry::DeviceState state;
@@ -117,6 +117,7 @@ void verifyLiveView() {
     require(wide.name() == "New name" && wide.unit() == "m" && wide.group == "flow" && wide.decimals == 3 && wide.reading.frame->layout->source == "edge", "stale checkpoint overwrote configuration or lost provenance");
     require(display(*http, "wide") == "18446744073709551615" && display(*http, "flag") == "0", "checkpoint rounded a UINT64 or changed BOOL display");
     require(!http->points[0].visible() && http->points[0].writable && !http->points[1].writable && http->points[1].dataType() == "UINT64", "sample widened permissions or changed a derived type");
+    require(http->points[0].decimals == -1 && http->points[3].decimals == -1 && http->points[3].writable, "invalid precision or legacy writable text changed directory semantics");
     require(static_cast<bool>(http->points[1].reading) && !http->points[3].reading && display(*http, "empty") == "-" && display(*http, "sum") == "-", "explicit null was not distinguished from an absent reading");
 
     int wakes = 0;

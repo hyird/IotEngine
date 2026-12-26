@@ -108,7 +108,7 @@ ctest --test-dir build --build-config Release --output-on-failure
 Linux 默认使用 `x64-linux-musl` triplet 与 `ports/cmake/llvm.cmake` 链式加载工具链，Windows 默认使用与静态 MSVC 运行库匹配的 `x64-windows-static` triplet。
 首次配置会编译全部 vcpkg 端口，耗时较长；设置 `VCPKG_DEFAULT_BINARY_CACHE` 可复用二进制包，启用 `ccache` 可缓存编译单元。
 
-当前固定 Ruvia [v2.0.0 正式版](https://github.com/hyird/Ruvia/releases/tag/v2.0.0)重发后的提交 `1638fcc`。构建按提交下载并校验 SHA256，不依赖可移动的标签，不应用本地补丁。服务端链接 `ruvia::db` 并显式注册 PostgreSQL 与 Redis；不依赖数据层的目标继续链接对应的 Ruvia 组件。
+当前固定 Ruvia [v2.0.0 正式版](https://github.com/hyird/Ruvia/releases/tag/v2.0.0)重发后的提交 [`e251100`](https://github.com/hyird/Ruvia/commit/e251100ba8c0800f34f7ae1459aeebc9a9a8e8dd)。构建按提交下载并校验 SHA256，不依赖可移动的标签，不应用本地补丁。服务端链接 `ruvia::db` 并显式注册 PostgreSQL 与 Redis；不依赖数据层的目标继续链接对应的 Ruvia 组件。
 数据库从 `0001_initial` 安装，`0002_binary_packets` 将新采集的原文改为二进制存储，不重写旧历史分块。`0003_outbox_wake` 让普通业务和 VPN 分别唤醒。`0004_single_process` 删除采集归属代次和逐批加锁函数。`0005_local_reports` 取消采集批次、投递结果和审计日志的多余通知。`0006_local_delivery` 保存开放投递的目标进度与重试，`0007_local_commands` 切换直连命令，`0008_local_gb` 删除旧国标租约表和流游标。`0009_local_changes` 卸载业务通知触发器和旧离线复核队列；告警记录保留，截止时间从规则与已提交的设备活动重建。Ruvia 核对 `sys_schema_migrations` 中全部已应用 ID 和校验和。`telemetry_frame` 的运行策略不写迁移历史。迁移后在持有 advisory lock 的单个事务中比对 TimescaleDB 的分块间隔与压缩作业，仅在不一致时调整，失败整体回滚，已匹配时保留原压缩作业。
 同基线升级继续按顺序应用 `0010_policy_recovery`（结清改绑前遗留的告警、清退过期同步源）、`0011_vpn_config_intent`（保留尚未下发的配置版本和操作人）、`0012_edge_task_delivery`（索引待下发任务及 IO 回执截止）、`0013_command_order`（同设备在途命令顺序）、`0014_local_edge_tasks`（退休旧的 Edge 任务唤醒，不删除任务或死信）和 `0015_io_ownership`（按节点及通道保护 IO 控制权）。旧告警按原设备生成恢复通知，不改写已确认的历史。
 额外的取消源通过地址稳定的 `ruvia::stop_group` / `linked_operation_options` 组合，其寿命覆盖使用其 token 的等待与 join。`with_options` 替换用户取消源而非累加；请求作用域的数据库、Redis 和 HTTP 能力仍保留框架绑定的请求取消，不能被覆盖。
@@ -184,11 +184,12 @@ Redis 稳态连接预算为 `WORKERS × (REDIS_POOL_SIZE_PER_WORKER + 1)`，默�
 复杂查询使用公开的无实体 LATERAL JOIN 与 `db_selection::star()`，保持关联条件、星号展开和原子提交边界。
 Ruvia 的 mimalloc 依赖由根 `vcpkg.json` 统一提供；仅在非 Windows 平台启用 `override`，并由 Ruvia 整体链接静态库以替换进程的 `malloc` / `new`。Windows 保持原有分配器集成。
 Ruvia 已移除 `request_memory`、`process_resource()` 及上下文的 `arena()` / `pool()`；Model、查询、结果与任务使用各自拥有的存储。应用仅为自身临时容器保留操作级标准 PMR arena，普通 PMR 容器使用标准默认资源，序列化响应不借用 arena。业务运行状态、连接及异步操作仍归所属 Worker。
-Model 的数值与布尔字段使用原生 C++ 类型。非空且必填或有默认值的字段直接读取，其他字段仍通过可选值及 `is_present` / `is_null` 区分缺失与显式 `null`。原字符串长度约束用 `RUVIA_MIN_BYTES` / `RUVIA_MAX_BYTES` 保留 UTF-8 字节界限。
-`json_value::parse()` / `json_object::parse()` 返回 `tl::expected<值类型, model_parse_error>`；借用左值输入，或在解析成功后接管 `std::string` 右值。动态 token 的移动保留借用关系，跨输入寿命用 `clone()` 或 `take_owned()`；临时字段查找结果用 `take_value()` 提取，字段本身仍可能借用原 token。`parse_json<Model>()` 拥有模型中的字符串与动态字段；`from_json<Model>()` 接收已有 token，返回需检查或提取的解析结果。
+Model 的数值与布尔字段使用原生 C++ 类型。`is_present` 只表示输入中实际出现的字段，默认值和程序赋值不改变它；用 `is_null` 区分显式 `null`。`apply_model_patch` 只更新输入中出现的可写列，创建时需另行写入业务默认值。字符串长度约束用 `RUVIA_MIN_BYTES` / `RUVIA_MAX_BYTES` 保留 UTF-8 字节界限。
+`json_value::parse()` / `json_object::parse()` 返回 `tl::expected<值类型, model_parse_error>`，复制或接管根值；仅在输入保持有效且不变时用 `json_value_view` / `json_object_view` 借用原文。`get<json_value>()` 提取的子值可独立留存。用 `json_value::from()` 从标量或模型直接构造 JSON；传入字符串会生成 JSON 字符串，不解析其内容。`parse_json<Model>()` 与 `from_json<Model>()` 分别从原文、已有令牌或视图解析拥有型模型。
 
 SQL 实体使用 `column<"字段">()` 构造条件和赋值，纯列名通过 `column_name<"字段">()` 读取，Redis 实体列名通过 `column_index<...>()`、`columns_type` 和列描述的 `name.view()` 读取；数据库操作通过 `in_transaction` 获得事务，正常返回自动提交、异常回滚；事务级排他锁使用 `pg_transaction` 的 `advisory_lock` 与 `try_advisory_lock`。
 `db_field::as<T>()` 按结果类型解码，SQL NULL 返回空值；仅文本列使用 `std::string_view`，并在结果集生命周期内消费。
+列表可用 `project_as<Out>(std::move(rows))` 持有行集，编码时仅输出 `Out` 声明的字段。需要补充业务字段时，用 `from_entity<Out>(std::move(row))` 移出已匹配的列。`for_each_borrowed` 的行视图只在同步回调内使用；`std::span<const T>` 等借用输出须在源存储失效前完成编码。
 `c.file()` / `c.static_file()` 在调用时取得路径选项的所有权，返回的异步任务必须 `co_await`；
 `firmware-download` 回归测试覆盖路径生命周期、中文文件名、完整下载、HEAD 和 Range。
 
@@ -214,7 +215,7 @@ JWT 通过 `verify_jwt_claims` 校验签名和自定义字段；失败保持既�
 
 `PUBLIC_IP_ENDPOINT`、开放接入 Webhook 与 MQTT 推送在连接前逐个校验 DNS 解析地址。默认禁止私网、回环、CGNAT 和 IPv6 ULA；内网部署须显式设置 `IOT_ALLOW_PRIVATE_OUTBOUND=true`。此开关不放行未指定地址、链路本地或组播地址。Webhook 不跟随重定向。自定义请求头不得重名（忽略大小写），值不得含制表符。
 
-认证入口拒绝重复凭证。Edge 调试 WebSocket 单条消息上限为 64 KiB，分片合并或解压后超限以 `1009` 断开。调试信封拒绝未知字段和重复字段。
+认证入口拒绝重复凭证。Edge 网关和调试 WebSocket 各连接使用容量为 1 的 `async_semaphore` 串行写入，许可由接入 Worker 持有至整帧发送完成；关闭时不撤销在途写入。调试 WebSocket 单条消息上限为 64 KiB，分片合并或解压后超限以 `1009` 断开。调试信封拒绝未知字段和重复字段。
 
 ### Worker 装配与启动顺序
 

@@ -43,6 +43,6 @@ RUVIA_MODEL(UserPageDataDto, RUVIA_OPTIONAL_FIELD(list, ruvia::model_boxed_array
 
 RUVIA_MODEL(UserPageResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, UserPageDataDto));
 
-RUVIA_MODEL(UserOptionsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, ruvia::model_boxed_array<identity::UserOptionDto>));
+RUVIA_MODEL(UserOptionsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, identity::UserOptions));
 
 } // namespace service::user

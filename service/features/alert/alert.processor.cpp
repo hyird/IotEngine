@@ -31,7 +31,7 @@ namespace sql = common::database;
 
 std::string scalarText(const ruvia::json_value& value) {
     if (value.is_string()) {
-        return value.get<ruvia::model_string>().value().take_string();
+        return value.get<std::string>().value();
     }
     return std::string(value.view());
 }
@@ -265,7 +265,7 @@ ruvia::json_value detailOf(std::span<const telemetry::FramePtr> frames) {
             values.insert_or_assign(reading.point().get<"id">().view(), message::telemetry::framePoint(reading));
         }
     }
-    return ruvia::json_value(detail);
+    return ruvia::json_value::from(detail);
 }
 
 Expr deviceCode() {
@@ -364,7 +364,7 @@ PointValues pointValues(const DeviceRules& rules, const std::map<std::string, te
             if (token.size() >= 2 && token.back() == '"' && token.find('\\') == std::string_view::npos) {
                 result.emplace(key, token.substr(1, token.size() - 2));
             } else {
-                result.emplace(key, scalarText(ruvia::json_value::parse(token).value()));
+                result.emplace(key, ruvia::parse_json<ruvia::model_string>(token).value().take_string());
             }
         } else if (token.front() != 'n' && token.front() != '{' && token.front() != '[') {
             result.emplace(key, token);
@@ -407,7 +407,7 @@ void AlertBatch::add(Transition transition, const Rule& rule, std::string_view d
     }
     auto& wave = waves_[position];
     auto& row = (triggered ? wave.triggered : wave.resolved).emplace_back();
-    row.set<"id">(id).set<"event_id">(ruvia::uuid{ infra::nextUuidV7(uuids_) }).set<"rule_id">(ruvia::uuid{ rule.id }).set<"device_id">(ruvia::uuid{ deviceId }).set<"version">(rule.version).set<"severity">(rule.severity).set<"message">(rule.name + " 触发告警").set<"detail">(detail.clone()).set<"payload">(payload.to_json_value()).set<"at">(nowMs).set<"occurred">(occurredAtMs);
+    row.set<"id">(id).set<"event_id">(ruvia::uuid{ infra::nextUuidV7(uuids_) }).set<"rule_id">(ruvia::uuid{ rule.id }).set<"device_id">(ruvia::uuid{ deviceId }).set<"version">(rule.version).set<"severity">(rule.severity).set<"message">(rule.name + " 触发告警").set<"detail">(detail.get<ruvia::json_value>().value()).set<"payload">(payload.to_json_value()).set<"at">(nowMs).set<"occurred">(occurredAtMs);
 }
 
 std::int64_t AlertBatch::defer(DeferredRules& rules, std::int64_t retryAt, std::int64_t splitAt) const {

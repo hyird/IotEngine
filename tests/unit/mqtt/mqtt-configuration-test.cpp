@@ -225,17 +225,17 @@ void testTemplates() {
     const auto typed = std::move(parsedMetadata).value();
     require(typed.get<"reportTemplate">() && typed.get<"reportTemplate">()->view() == report, "report template metadata was dropped or normalized");
     const auto serializedText = ruvia::to_json(typed);
-    const auto serialized = ruvia::json_value::parse(serializedText).value();
-    const auto storedReport = serialized.get<ruvia::model_string>("reportTemplate").take_value();
-    require(storedReport && storedReport->view() == report, "preview serialization lost report template");
+    const auto serialized = ruvia::json_value_view::parse(serializedText).value();
+    const auto storedReport = serialized.get<std::string>("reportTemplate").take_value();
+    require(storedReport == report, "preview serialization lost report template");
     const auto metadataResult = preview(metadata, "devices", R"({"temperature":8})", "D001");
     require(metadataResult.get<"records">()[0].get<"points">()[0].get<"value">().view() == "8", "report metadata altered canonical preview");
 
     ruvia::model_map<ruvia::json_value> nested;
-    auto value = ruvia::json_value::parse(R"("$point:温度")").value();
+    auto value = ruvia::json_value::from("$point:温度");
     for (int i = 0; i < 33; ++i) {
         nested.insert_or_assign("nested", std::move(value));
-        value = ruvia::json_value::parse(ruvia::to_json(nested)).value();
+        value = ruvia::json_value::from(nested);
     }
     ruvia::model_map<ruvia::model_string> oversized;
     oversized.insert_or_assign("constant", std::string(16384, 'x'));
@@ -338,7 +338,9 @@ void testTemplateValueSemantics() {
         const std::string input = R"({"z":{"items":[{"target":"$point:温度","optional":"$optional"},[true,null,{}]]},"a":[],"escaped\"key":"$param:serial"})";
         return Template(input, { "$point:温度", "$optional", "$param:serial" }, { "$optional" });
     };
-    const Template::Values values{ { "$point:温度", "12.5" }, { "$param:serial", R"("D001")" } };
+    Template::Values values;
+    values.emplace("$point:温度", ruvia::json_value::from(12.5));
+    values.emplace("$param:serial", ruvia::json_value::from("D001"));
     constexpr std::string_view expected = R"({"z":{"items":[{"target":12.5},[true,null,{}]]},"a":[],"escaped\"key":"D001"})";
     const auto verify = [&](const Template& value) {
         require(value.render(values) == expected, "template ownership, member order, or nested rendering changed");
@@ -356,6 +358,10 @@ void testTemplateValueSemantics() {
     original = std::move(moved);
     verify(original);
     verify(copied);
+
+    const Template lexical(R"({"n":1.20e+3,"s":"\u0061","param":"$param:serial","other":"$param:serial"})", { "$param:serial" });
+    values.at("$param:serial") = ruvia::json_value::parse(R"([null,1.0,"\u005C"])").value();
+    require(lexical.render(values) == R"({"n":1.20e+3,"s":"\u0061","param":[null,1.0,"\u005C"],"other":[null,1.0,"\u005C"]})", "template changed raw literals or consumed a reused JSON parameter");
 }
 
 void testCommandResponseConfiguration() {
@@ -421,8 +427,8 @@ void testMultipleReports() {
         auto fields = root.get<ruvia::model_map<ruvia::json_value>>().value();
         ruvia::model_array<service::common::MqttReport> messages;
         (messages.push_back(reports), ...);
-        fields.insert_or_assign("reports", ruvia::json_value::parse(ruvia::to_json(messages)).value());
-        return ruvia::json_value::parse(ruvia::to_json(fields)).value();
+        fields.insert_or_assign("reports", ruvia::json_value::from(messages));
+        return ruvia::json_value::from(fields);
     };
     const auto first = report("00000000-0000-4000-8000-000000000002", "温度", "devices/{param:serial}/temperature", "/value");
     const auto second = report("00000000-0000-4000-8000-000000000003", "另一映射", "devices/{param:serial}/alternate", "/value");
@@ -430,7 +436,7 @@ void testMultipleReports() {
     for (const auto invalid : { "null", R"("legacy")", "{}" }) {
         auto fields = legacy.get<ruvia::model_map<ruvia::json_value>>().value();
         fields.insert_or_assign("reports", ruvia::json_value::parse(invalid).value());
-        const auto res = tryPreview(ruvia::json_value::parse(ruvia::to_json(fields)).value(), "devices", R"({"temperature":2})", "D001");
+        const auto res = tryPreview(ruvia::json_value::from(fields), "devices", R"({"temperature":2})", "D001");
         require(!res, "invalid reports fell back to the legacy topic");
         require(res.error().code == 16004, "invalid list lost MQTT validation code");
     }

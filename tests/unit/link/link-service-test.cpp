@@ -22,10 +22,8 @@ void require(bool condition, std::string_view message) {
     }
 }
 
-service::link::LinkEndpointDto readEndpoint(std::string endpoint, std::string_view execution = "collector") {
-    service::link::entities::LinkDetails row;
-    row.set<"execution">(execution).set<"endpoint">(std::move(endpoint));
-    return service::link::LinkTargetService::readEndpoint(row, {});
+service::link::LinkEndpointDto readEndpoint(std::string_view endpoint, std::string_view execution = "collector") {
+    return service::link::LinkTargetService::readEndpoint(execution, endpoint, {});
 }
 
 void verifyMqttTargetPasswordEncryptionAndMasking() {

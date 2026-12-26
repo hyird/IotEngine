@@ -8,9 +8,9 @@
 #include <string>
 #include <string_view>
 
+#include <ruvia/async_semaphore.h>
 #include <ruvia/context.h>
 #include <ruvia/lane_lease.h>
-#include <ruvia/pool_lease.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 #include <ruvia/task_group.h>
@@ -51,7 +51,7 @@ class GatewayRuntime final {
         const EgressQueues queues;
         QueueSet queuesPending;
         QueueSet draining;
-        ruvia::pool_lease_scheduler writer;
+        ruvia::async_semaphore writer{ 1 };
         bool flushing{};
         // 只预读有限数量的已验界帧，保留业务顺序，探活 Pong 不依赖数据库投影。
         static constexpr std::size_t kReadAhead = 32;

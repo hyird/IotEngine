@@ -22,15 +22,6 @@
 #include "service/infra/worker/uuid_v7.h"
 
 namespace service::edge::gateway {
-namespace {
-
-struct WriteTurn final {
-    ruvia::pool_lease_scheduler& writer;
-
-    ~WriteTurn() { writer.release(0); }
-};
-
-} // namespace
 
 void GatewayRuntime::InFlight::clear() noexcept {
     timer.cancel();
@@ -46,7 +37,7 @@ GatewayRuntime::LiveSession::LiveSession(ruvia::upgraded_context& connection, ru
           }
           abort();
       }),
-      queues(GatewayProcessor::egressQueues(owner.nodeId)), writer(1, connection.worker()), projectionFinished(connection.worker()) {}
+      queues(GatewayProcessor::egressQueues(owner.nodeId)), projectionFinished(connection.worker()) {}
 
 bool GatewayRuntime::LiveSession::running() const noexcept {
     return !scope.stop_requested() && !connectionStop.stop_requested() && !workerStop.stop_requested();
@@ -54,7 +45,7 @@ bool GatewayRuntime::LiveSession::running() const noexcept {
 
 void GatewayRuntime::LiveSession::stop() noexcept {
     scope.request_stop();
-    (void)writer.close();
+    writer.close();
     projectionFinished.notify();
     heartbeatTimer.cancel();
     commandProbeTimer.cancel();
@@ -549,15 +540,12 @@ auto GatewayRuntime::startCommandProbe(const std::shared_ptr<LiveSession>& live)
 ruvia::task<void> GatewayRuntime::failSession(LiveSession& live, std::exception_ptr failure) {
     if (live.running()) {
         LOG_ERROR << "edge session failed: node=" << live.identity.nodeId << " error=" << ruvia::exception_text(failure);
-        if ((co_await live.writer.acquire()).has_value()) {
-            const WriteTurn turn{ live.writer };
-            if (live.running()) {
-                live.stop();
-                try {
-                    co_await live.socket.close({ .code_ = ruvia::websocket_close_status::internal_error, .reason_ = "edge session failed" });
-                } catch (...) {
-                    live.socket.abort();
-                }
+        if (const auto turn = co_await live.writer.acquire(live.context.worker()); turn.has_value() && live.running()) {
+            live.stop();
+            try {
+                co_await live.socket.close({ .code_ = ruvia::websocket_close_status::internal_error, .reason_ = "edge session failed" });
+            } catch (...) {
+                live.socket.abort();
             }
         }
     }
@@ -568,8 +556,7 @@ auto GatewayRuntime::flushEgress(std::shared_ptr<LiveSession> live, ruvia::lane_
     const auto active = std::move(lease);
     std::exception_ptr failure;
     try {
-        if ((co_await live->writer.acquire()).has_value()) {
-            const WriteTurn turn{ live->writer };
+        if (const auto turn = co_await live->writer.acquire(live->context.worker()); turn.has_value()) {
             co_await flushReplies(*live);
         }
     } catch (...) {
@@ -686,9 +673,15 @@ ruvia::task<void> GatewayRuntime::drainQueue(const std::shared_ptr<LiveSession>&
         bool writeStarted = false;
         try {
             // 等待写通道时还没有分配序号；接管或停机则按确定未发送结算。
-            const bool waited = live->writer.leased_count() != 0;
-            if ((co_await live->writer.acquire()).has_value()) {
-                const WriteTurn turn{ live->writer };
+            auto turn = live->writer.try_acquire();
+            const bool waited = !turn;
+            if (waited) {
+                auto pending = co_await live->writer.acquire(c.worker());
+                if (pending.has_value()) {
+                    turn.emplace(std::move(pending).take_value());
+                }
+            }
+            if (turn) {
                 const bool recheck = waited || queue == Queue::Task || queue == Queue::Command || queue == Queue::Vpn || !session.outbound.empty();
                 if (!session.outbound.empty()) {
                     co_await flushReplies(*live);

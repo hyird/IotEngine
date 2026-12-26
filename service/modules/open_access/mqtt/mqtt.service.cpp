@@ -64,13 +64,12 @@ ruvia::task<service::common::Result<ruvia::model_boxed_array<MqttItem>>> MqttSer
     if (const auto& key = filters.get<"accessKeyId">(); key) {
         query.and_where(Target::column<"access_key_id">("m").to_expr() == sql::uuid(key->view()));
     }
-    const auto rows = co_await query.get_many<entities::MqttListRow>();
+    auto rows = co_await query.get_many<entities::MqttListRow>();
     ruvia::model_boxed_array<MqttItem> result;
     result.reserve(rows.size());
-    for (const auto& row : rows) {
-        auto item = ruvia::from_entity<MqttItem>(row);
-        item.set<"events">(accessStrings(parseStringArray(row.get<"event_types">())));
-        result.push_back(std::move(item));
+    for (auto& row : rows) {
+        auto events = accessStrings(parseStringArray(row.get<"event_types">()));
+        result.emplace_back(ruvia::from_entity<MqttItem>(std::move(row))).set<"events">(std::move(events));
     }
     co_return result;
 }

@@ -8,7 +8,6 @@
 #include <utility>
 
 #include <ruvia/context.h>
-#include <ruvia/http_error.h>
 #include <ruvia/http_response.h>
 #include <ruvia/http_status.h>
 #include <ruvia/model_json.h>
@@ -79,8 +78,6 @@ inline constexpr bool kIsResult = IsResult<std::remove_cvref_t<T>>::value;
 [[nodiscard]] inline tl::unexpected<DomainError> err(std::int64_t code, std::string_view message, std::uint16_t status = 400) {
     return tl::unexpected<DomainError>(DomainError::of(code, message, status));
 }
-
-[[nodiscard]] ruvia::http_error_value resolveError(const ruvia::context& context, ruvia::http_error_view fallback);
 
 [[nodiscard]] Result<Page> tryNormalizePage(std::int64_t page, std::int64_t pageSize, std::int64_t maxPageSize = 100);
 [[nodiscard]] Result<Page> tryPage(const ruvia::context_request& request);

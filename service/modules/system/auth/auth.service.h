@@ -260,18 +260,18 @@ class ResourceAcl final {
         if (actions.empty()) {
             return service::common::err(service::common::kValidationErrorCode, "授权动作不能为空", 400);
         }
-        ruvia::model_array<ruvia::model_string> unique;
-        unique.reserve(std::min(actions.size(), kSupportedActions.size()));
+        std::array<std::string_view, kSupportedActions.size()> unique{};
+        auto next = unique.begin();
         for (const auto& entry : actions) {
             const auto view = entry.view();
             if (!isSupportedAction(view)) {
                 return service::common::err(service::common::kValidationErrorCode, "不支持的授权动作: " + std::string(view), 400);
             }
-            if (std::find(unique.begin(), unique.end(), view) == unique.end()) {
-                unique.emplace_back(view);
+            if (std::find(unique.begin(), next, view) == next) {
+                *next++ = view;
             }
         }
-        return ruvia::to_json(unique);
+        return ruvia::to_json(std::span<const std::string_view>(unique.begin(), next));
     }
 
     [[nodiscard]] static ruvia::db_predicate actionsMatchExpr(const ruvia::db_expr& actionsCol, std::string_view requiredAction);

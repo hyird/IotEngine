@@ -53,6 +53,8 @@ void testLatestPoints() {
     };
     require(shows(point("false", "BOOL"), "0", "0") && shows(point("true", "BOOL"), "1", "1"), "BOOL was not shown as 0/1");
     require(shows(point(R"("true")", "BOOL"), "1", R"("1")"), "textual BOOL was not shown as 0/1");
+    require(shows(point(R"("f\u0061lse")", "BOOL"), "0", R"("0")"), "escaped textual BOOL was not decoded as a string");
+    require(shows(point(R"("\u0031")", "BOOL"), "1", R"("\u0031")") && shows(point("1.00", "BOOL"), "1.00", "1.00"), "BOOL coercion rewrote a numeric token");
     require(shows(point("18446744073709551615", "UINT64"), "18446744073709551615", "18446744073709551615"), "open access changed numeric precision or type");
     require(shows(point(R"("0001")", "STRING"), "0001", R"("0001")"), "text was converted");
     require(shows(point(R"([1,true,{"n":42}])", "JSON"), R"([1,true,{"n":42}])", R"([1,true,{"n":42}])"), "compound point was converted");
@@ -205,12 +207,18 @@ void testRestore() {
     // jsonb 以自己的空白格式返回。
     const auto spaced = restore(R"(["a", null, 1, {"x": [1.50, null]}])", {});
     require(spaced.value(0) == R"("a")" && spaced.value(2) == "1" && spaced.quality(1) == "missing", "database formatting shifted the readings");
-    for (const auto* values : { "[]", "[1,2,3]", "[1,2,3,4,5]" }) {
+    for (const auto* values : { "[]", "[1,2,3]", "[1,2,3,4,5]", "[1,2,3,4] trailing" }) {
         require(fails([&] {
                     (void)restore(values, {});
                 }),
                 "readings that do not fit the layout were accepted");
     }
+    wire::Frame empty;
+    empty.layout = std::make_shared<wire::FrameLayout>();
+    require(fails([&] {
+                empty.restore("{}", {});
+            }),
+            "an object was accepted as a frame with no readings");
 }
 
 void testObservedTime() {

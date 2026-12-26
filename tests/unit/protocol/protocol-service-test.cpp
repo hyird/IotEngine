@@ -13,6 +13,7 @@
 #include "service/common/http/http.h"
 #include "service/features/collector/mqtt/mqtt.protocol.h"
 #include "service/features/derived/derived.protocol.h"
+#include "service/modules/protocol/config/write.internal.h"
 #include "service/modules/protocol/derived/derived.service.h"
 #include "service/modules/protocol/external_io/external_io.service.h"
 #include "service/modules/protocol/protocol.types.h"
@@ -127,6 +128,10 @@ void testTimingFields() {
                  { protocol, R"({"readInterval":1,"commandFastReadDuration":0,"commandFastReadInterval":1})", false, kAccepted },
                  { protocol, R"({"readInterval":3600,"commandFastReadDuration":3600,"commandFastReadInterval":3600})", false, kAccepted },
                  { protocol, R"({"readInterval":"10"})", false, kAccepted },
+                 { protocol, R"({"readInterval":"\u0031\u0030"})", false, kAccepted },
+                 { protocol, R"({"readInterval":true})", false, readInterval },
+                 { protocol, R"({"readInterval":"000010"})", false, readInterval },
+                 { protocol, R"({"readInterval":0,"readInterval":36e2})", false, kAccepted },
                  { protocol, R"({"readInterval":0})", false, readInterval },
                  { protocol, R"({"readInterval":3601})", false, readInterval },
                  { protocol, R"({"readInterval":1.5})", false, readInterval },
@@ -623,10 +628,10 @@ void testExternalIo() {
     const auto migrated = service::protocol::ProtocolExternalIoService::externalIoConfigJson(
         ruvia::json_value::parse(R"({"points":[],"vendor\"key":[null,{"value":1.234567890123456789e+30}],"unused":null})").value()
     );
-    const auto model = migrated.get<ruvia::model_string>("edgeNodeModel").take_value();
+    const auto model = migrated.get<std::string>("edgeNodeModel").take_value();
     const auto vendor = migrated.get<ruvia::json_value>("vendor\"key").take_value();
     const auto unused = migrated.get<ruvia::json_value>("unused").take_value();
-    require(model && model->view() == service::protocol::kLegacyExternalIoModel, "legacy IO model not exposed");
+    require(model && *model == service::protocol::kLegacyExternalIoModel, "legacy IO model not exposed");
     require(vendor && vendor->view() == R"([null,{"value":1.234567890123456789e+30}])" && unused && unused->is_null(), "legacy IO migration changed dynamic values");
 
     const std::string point = R"({"id":"00000000-0000-4000-8000-000000000001","name":"输入","kind":"DI","channel":"di0"})";
@@ -642,6 +647,28 @@ void testExternalIo() {
 }
 
 // ---- 请求模型 ----
+void testCreateConfiguration() {
+    using service::protocol::CreateProtocolBody;
+    using service::protocol::internal::configurationForInsert;
+
+    auto body = ruvia::parse_json<CreateProtocolBody>(R"({"protocol":"SL651","name":"test","config":{"storagePolicy":"report","responseMode":"M3","funcs":[]}})").value();
+    const auto defaults = configurationForInsert(body);
+    require(defaults.get<"enabled">() && defaults.is_null<"remark">(), "omitted create fields must enable the protocol and clear the remark");
+
+    body.set<"enabled">(false).set<"remark">("assigned");
+    const auto assigned = configurationForInsert(body);
+    require(!assigned.get<"enabled">() && assigned.get<"remark">() == "assigned", "create lost assigned fields missing from the input");
+
+    const auto legacy = configurationForInsert(ruvia::parse_json<CreateProtocolBody>(R"({"protocol":"ExternalIO","name":"io","enabled":null,"remark":"","config":{"storagePolicy":"report","points":[],"vendor":1.234567890123456789e+30}})").value());
+    const auto config = ruvia::json_object_view::parse(legacy.get<"config">()).value();
+    const auto vendor = config.get<ruvia::json_value>("vendor").take_value();
+    require(legacy.get<"enabled">() && legacy.is_null<"remark">(), "null enabled and empty remark were not normalized");
+    require(config.get<std::string>("edgeNodeModel").take_value() == service::protocol::kLegacyExternalIoModel && vendor && vendor->view() == "1.234567890123456789e+30", "insert lost the legacy IO model upgrade or changed vendor precision");
+
+    const auto disabled = configurationForInsert(ruvia::parse_json<CreateProtocolBody>(R"({"protocol":"ExternalIO","name":"io","enabled":false,"remark":"keep","config":{"storagePolicy":"report","points":[]}})").value());
+    require(!disabled.get<"enabled">() && disabled.get<"remark">() == "keep", "legacy IO upgrade overrode explicit create values");
+}
+
 void testUpdateBodyTypes() {
     for (const auto text : { R"({"name":5})", R"({"protocol":1})" }) {
         const auto parsed = ruvia::parse_json<service::protocol::UpdateProtocolBody>(text);
@@ -667,6 +694,7 @@ int main() {
         testMqtt();
         testDerivedPoints();
         testExternalIo();
+        testCreateConfiguration();
         testUpdateBodyTypes();
         std::cout << "protocol service tests passed\n";
         return 0;

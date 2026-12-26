@@ -76,8 +76,8 @@ set(RUVIA_ENABLE_HTTP3 OFF CACHE BOOL "" FORCE)
 # Ruvia resolves its packages from this project's vcpkg manifest.
 # Ruvia v2.0.0 was reissued. Pin the release commit, not the movable tag.
 FetchContent_Declare(ruvia
-    URL https://github.com/hyird/Ruvia/archive/1638fcc5d9cb1c7bd1bea7f6b41f9dcdce35aa27.tar.gz
-    URL_HASH SHA256=73e7bceaea4907cff85b0c8967b5b39994f64bd190ef845024bdd560bd682830)
+    URL https://github.com/hyird/Ruvia/archive/e251100ba8c0800f34f7ae1459aeebc9a9a8e8dd.tar.gz
+    URL_HASH SHA256=2cf59757b3bc1b130f736ab38b974a35733ad23808c20698091760bda8025c25)
 FetchContent_MakeAvailable(ruvia)
 
 FetchContent_Declare(nanopb

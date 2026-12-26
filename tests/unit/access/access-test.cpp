@@ -17,6 +17,7 @@
 #include "service/features/open_access/event_publisher.h"
 #include "service/features/open_access/webhook.transport.h"
 #include "service/infra/security/password.h"
+#include "service/modules/open_access/catalog/catalog.internal.h"
 #include "service/modules/open_access/key/key.service.h"
 #include "service/modules/open_access/open_access.types.h"
 #include "service/modules/system/auth/auth.service.h"
@@ -25,6 +26,15 @@
 void require(bool condition, const char* message) {
     if (!condition) {
         throw std::runtime_error(message);
+    }
+}
+
+void testAccessStringArray() {
+    using service::open_access::parseStringArray;
+    const auto scopes = parseStringArray(R"(["device:history","device:\u0068istory","device:realtime"])");
+    require(scopes.size() == 2 && scopes.contains("device:history") && scopes.contains("device:realtime"), "access scopes must decode JSON escapes before deduplication");
+    for (const auto invalid : { R"(["device:history",1])", R"(["device:history",null])", R"(["device:history",true])", R"("device:history")", R"(["device:history",)" }) {
+        require(parseStringArray(invalid).empty(), "malformed scope list granted partial access");
     }
 }
 
@@ -102,6 +112,7 @@ int main() {
         require(!service::infra::comparePassword("password", "pbkdf2_sha256$1$7Z$12"), "malformed legacy salt was accepted");
         using service::access::delivery::retryDelay;
         require(retryDelay(1) == std::chrono::seconds(1) && retryDelay(2) == std::chrono::seconds(2) && retryDelay(11) == std::chrono::seconds(1024) && retryDelay(12) == std::chrono::minutes(30) && retryDelay(2147483647) == std::chrono::minutes(30), "delivery backoff did not double and saturate at 30 minutes");
+        testAccessStringArray();
         testWebhookEnvelope();
         testReportEligibility();
         require(service::utils::sha256Hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256 contract changed");
@@ -147,6 +158,15 @@ int main() {
             invalidSessionExpirationRejected = true;
         }
         require(invalidSessionExpirationRejected, "projected AccessKey session accepted a non-decimal expiration");
+        for (const auto invalid : { "{}", "null", R"(["device:realtime",true])", "[42]" }) {
+            bool rejected = false;
+            try {
+                (void)service::message::access::session::decode(service::message::access::session::encode("id", "key", "enabled", "0", invalid, "[]"));
+            } catch (const std::runtime_error&) {
+                rejected = true;
+            }
+            require(rejected, "projected AccessKey session accepted a malformed scope list");
+        }
         const auto queryOnlyUrl = service::access::parseWebhookUrl(
             "https://example.test?token=delivery"
         );

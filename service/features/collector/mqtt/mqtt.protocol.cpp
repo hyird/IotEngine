@@ -16,6 +16,13 @@ using common::MqttReport;
 using common::MqttReportLayout;
 using common::MqttReportRecord;
 
+ruvia::json_value payloadScalarValue(const utils::PayloadScalar& value) {
+    return std::visit([](const auto& item) {
+        return ruvia::json_value::from(item);
+    },
+                      value);
+}
+
 RUVIA_MODEL(SavedPublish, RUVIA_REQUIRED_FIELD(header, unsigned), RUVIA_REQUIRED_FIELD(body, ruvia::model_string), RUVIA_REQUIRED_FIELD(messageId, ruvia::model_string), RUVIA_REQUIRED_FIELD(time, std::int64_t));
 
 // 先按 reports 分流，points 留给对应的 Config / ReportDevice 强类型模型读取，
@@ -27,11 +34,11 @@ RUVIA_MODEL(ReportPoint, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_RE
 RUVIA_MODEL(ReportDevice, RUVIA_REQUIRED_FIELD(identityProperty, ruvia::model_string), RUVIA_OPTIONAL_FIELD(commandTopic, ruvia::model_string), RUVIA_OPTIONAL_FIELD(commandTemplate, ruvia::model_string), RUVIA_OPTIONAL_FIELD(commands, ruvia::model_array<CommandMessage>), RUVIA_REQUIRED_FIELD(points, ruvia::model_array<ReportPoint>));
 
 std::string mqttDeviceIdentifier(std::string_view name, const ruvia::json_value& properties) {
-    const auto value = properties.get<ruvia::model_string>(name).take_value();
-    if (name.empty() || !value || value->view().empty()) {
+    auto value = properties.get<std::string>(name).take_value();
+    if (name.empty() || !value || value->empty()) {
         throw std::invalid_argument("设备标识固有属性不能为空: " + std::string(name));
     }
-    return std::string(value->view());
+    return std::move(*value);
 }
 
 std::string mqttPropertyTopic(std::string_view topic, const ruvia::json_value& properties, bool controlPoints = false) {
@@ -47,8 +54,8 @@ std::string mqttPropertyTopic(std::string_view topic, const ruvia::json_value& p
             const auto value = properties.get<ruvia::json_value>(name).take_value();
             std::optional<utils::PayloadScalar> scalar;
             if (value) {
-                if (const auto text = value->get<ruvia::model_string>()) {
-                    scalar = std::string(text->view());
+                if (value->is_string()) {
+                    scalar = value->get<std::string>();
                 } else if (const auto number = value->get<double>()) {
                     scalar = *number;
                 } else if (const auto flag = value->get<bool>()) {
@@ -58,7 +65,7 @@ std::string mqttPropertyTopic(std::string_view topic, const ruvia::json_value& p
             if (!scalar) {
                 throw std::invalid_argument("Topic 固有属性缺失或不是标量: " + std::string(name));
             }
-            const auto text = utils::payloadScalarText(*scalar);
+            const auto text = utils::payloadScalarText(std::move(*scalar));
             if (text.empty() || text.find_first_of("/+#\0", 0, 4) != std::string::npos) {
                 throw std::invalid_argument("Topic 固有属性值无效: " + std::string(name));
             }
@@ -94,8 +101,8 @@ std::string deviceTopic(std::string_view input, const ruvia::json_value& propert
 }
 
 // 缺少 reports 表示旧版单条消息。存在时，每条消息必须有唯一的标识、名称和可区分的 Topic。
-ruvia::model_array<MqttReport> decodeMqttReports(const ruvia::json_value& config) {
-    auto selection = config.get<ReportSelection>();
+ruvia::model_array<MqttReport> decodeMqttReports(const auto& config) {
+    std::optional<ReportSelection> selection = config.template get<ReportSelection>();
     if (!selection) {
         throw std::invalid_argument("MQTT 上报消息须为 1–32 条，并定义设备属性");
     }
@@ -148,45 +155,31 @@ std::map<std::string_view, std::string_view> mqttReportFields(const MqttReport& 
 }
 
 // 裸键和指向同一键的 JSON Pointer 必须比较为同一个关联字段。
-std::string pointerKey(std::string_view key) {
-    std::string result{ "/" };
-    for (const auto ch : key) {
-        if (ch == '~') {
-            result += "~0";
-        } else if (ch == '/') {
-            result += "~1";
-        } else {
-            result += ch;
-        }
-    }
-    return result;
-}
-
 std::string canonicalSelector(std::string_view selector) {
     if (selector.empty() || selector.starts_with('/')) {
         utils::parseJsonFieldPath(selector, nullptr);
         return std::string(selector);
     }
-    return pointerKey(selector);
+    return utils::jsonPointerKey(selector);
 }
 
-void findMqttTimeField(const ruvia::json_value& value, const std::string& path, std::string& result, unsigned depth = 0) {
+void findMqttTimeField(const ruvia::json_value_view& value, const std::string& path, std::string& result, unsigned depth = 0) {
     if (depth > 32) {
         throw std::invalid_argument("JSON 不能超过 32 层");
     }
-    if (const auto text = value.get<ruvia::model_string>(); text && text->view() == "$time") {
+    if (value.get<std::string>() == "$time") {
         if (!result.empty()) {
             throw std::invalid_argument("$time 只能出现一次");
         }
         result = path;
     } else if (value.is_object()) {
-        (void)value.for_each_field([&](std::string_view key, const ruvia::json_value& child) {
-            findMqttTimeField(child, path + pointerKey(key), result, depth + 1);
+        (void)value.for_each_field([&](std::string_view key, const ruvia::json_value_view& child) {
+            findMqttTimeField(child, path + utils::jsonPointerKey(key), result, depth + 1);
             return true;
         });
     } else if (value.is_array()) {
         std::size_t index = 0;
-        (void)value.for_each_element([&](const ruvia::json_value& child) {
+        (void)value.for_each_element([&](const ruvia::json_value_view& child) {
             findMqttTimeField(child, path + '/' + std::to_string(index++), result, depth + 1);
             return true;
         });
@@ -199,7 +192,7 @@ std::string mqttReportTimeField(const std::optional<ruvia::model_string>& source
     const auto field = configured ? configured->view() : std::string_view{};
     std::string marker;
     if (text) {
-        const auto parsed = ruvia::json_value::parse(text->view());
+        const auto parsed = ruvia::json_value_view::parse(text->view());
         if (!parsed.has_value()) {
             throw std::invalid_argument("上报模板 JSON 无效");
         }
@@ -238,7 +231,7 @@ MqttReportLayout mqttReportLayout(const Options& config, const ruvia::model_arra
     layout.recordsPath = option(config.recordsPath, "");
     layout.deviceCodeField = option(config.deviceCodeField, "");
     layout.identitySource = option(config.identitySource, layout.deviceCodeField.empty() ? "bound" : "payload");
-    layout.timeField = std::move(timeField);
+    layout.timeField = layout.format == "json" ? canonicalSelector(timeField) : std::move(timeField);
     layout.timeFormat = option(config.timeFormat, "unix_ms");
     layout.topicDeviceSegment = static_cast<std::size_t>(config.topicDeviceSegment.value_or(1));
     if constexpr (std::same_as<PointModel, ReportPoint>) {
@@ -264,7 +257,7 @@ MqttReportLayout mqttReportLayout(const Options& config, const ruvia::model_arra
         auto& mapped = layout.points.emplace_back();
         mapped.id = id;
         mapped.name = point.template get<"name">().view();
-        mapped.field = field;
+        mapped.field = layout.format == "json" ? canonicalSelector(field) : std::string(field);
         mapped.dataType = point.template get<"dataType">().view();
         mapped.unit = option(point.template get<"unit">(), "");
         if (const auto& mappings = point.template get<"enumValues">(); mappings) {
@@ -376,7 +369,7 @@ TargetRules::TargetRules(const LinkTargetDefinition& target, std::span<const Dev
     brokerIdentity_ = utils::sha256Hex(utils::mqtt::brokerHostKey(target.ip) + '\0' + std::to_string(target.port) + '\0' + std::string(clientId));
     subscriptions_.reserve(devices.size());
     for (const auto* device : devices) {
-        const auto parsedConfiguration = ruvia::json_value::parse(device->calculationConfig);
+        const auto parsedConfiguration = ruvia::json_value_view::parse(device->calculationConfig);
         if (!parsedConfiguration.has_value()) {
             throw std::invalid_argument("invalid MQTT configuration");
         }
@@ -398,7 +391,7 @@ TargetRules::TargetRules(const LinkTargetDefinition& target, std::span<const Dev
             throw std::invalid_argument("固有属性必须是 JSON 对象");
         }
         (void)parameters.for_each_field([&](std::string_view name, const ruvia::json_value& value) {
-            subscription.parameters.emplace("$param:" + std::string(name), value.view());
+            subscription.parameters.emplace("$param:" + std::string(name), value.get<ruvia::json_value>().value());
             return true;
         });
         const auto& controlTopic = legacy ? legacy->get<"commandTopic">() : multi->get<"commandTopic">();
@@ -531,17 +524,17 @@ TargetRules::TargetRules(const LinkTargetDefinition& target, std::span<const Dev
                     }
                 }
                 auto compiled = compileTemplate(message.get<"templateText">().view(), false, required);
-                service::utils::JsonValueTemplate::Values requiredValues = subscription.parameters;
+                service::utils::JsonValueTemplate::Values requiredValues;
                 for (const auto& token : compiled.references()) {
                     if (token.starts_with("$param:")) {
-                        requiredValues.emplace(token, "null");
+                        requiredValues.try_emplace(token);
                     }
                 }
                 for (const auto& token : required) {
                     if (!compiled.references(token) && !topicTokens.contains(token)) {
                         throw std::invalid_argument("必填控制点不属于当前消息");
                     }
-                    requiredValues.emplace(token, "null");
+                    requiredValues.try_emplace(token);
                 }
                 (void)compiled.render(requiredValues);
                 std::optional<Response> response;
@@ -959,8 +952,12 @@ auto Session::execute(ProtocolCommand request) -> std::vector<ProtocolAction> {
         const auto* commandTemplate = selected ? &selected->payload : (subscription->commandTemplate ? &*subscription->commandTemplate : nullptr);
         PayloadObject payloadObject;
         service::utils::JsonValueTemplate::Values namedValues;
-        for (const auto& [token, value] : subscription->parameters) {
-            namedValues.emplace(token, value);
+        if (commandTemplate) {
+            for (const auto& token : commandTemplate->references()) {
+                if (const auto param = subscription->parameters.find(token); param != subscription->parameters.end()) {
+                    namedValues.emplace(token, param->second.get<ruvia::json_value>().value());
+                }
+            }
         }
         std::map<std::string, std::string, std::less<>> topicValues;
         const bool fieldPayload = !commandTemplate;
@@ -972,7 +969,7 @@ auto Session::execute(ProtocolCommand request) -> std::vector<ProtocolAction> {
         std::vector<bool> occupied;
         const auto assign = [&](std::string_view field, const service::utils::PayloadScalar& value) {
             if (layout.format == "json") {
-                payloadObject.assign(field, service::utils::payloadScalarJson(value));
+                payloadObject.assign(field, value);
             } else if (layout.format == "text") {
                 const auto text = service::utils::payloadScalarText(value);
                 if (text.find(layout.delimiter) != std::string::npos || text.find(layout.recordDelimiter) != std::string::npos) {
@@ -1016,7 +1013,7 @@ auto Session::execute(ProtocolCommand request) -> std::vector<ProtocolAction> {
                 throw std::invalid_argument("请求点位未出现在指令模板中: " + mapping->name);
             }
             if (commandTemplate && commandTemplate->references(token)) {
-                namedValues.emplace(token, service::utils::payloadScalarJson(*value));
+                namedValues.emplace(token, payloadScalarValue(*value));
             }
             if (selected && selected->topicTokens.contains(token)) {
                 auto textValue = service::utils::payloadScalarText(*value);
@@ -1036,7 +1033,7 @@ auto Session::execute(ProtocolCommand request) -> std::vector<ProtocolAction> {
             if (commandTemplate) {
                 payload = commandTemplate->render(namedValues);
             } else {
-                payload = std::move(payloadObject).json(true);
+                payload = std::move(payloadObject).json(true).to_json_string();
             }
         } else if (layout.format == "text" && !columns.empty()) {
             if (columns.rbegin()->first > 4096) {
@@ -1511,7 +1508,7 @@ auto Session::publishRecord(const DeviceDefinition& device, const TargetRules::R
         const auto& point = item.layout.points[index];
         values.insert_or_assign(point.id)
             .set<"name">(point.name)
-            .set<"value">(ruvia::json_value::parse(service::utils::payloadScalarJson(*value)).value())
+            .set<"value">(payloadScalarValue(*value))
             .set<"unit">(point.unit);
     }
     if (values.empty()) {

@@ -23,7 +23,7 @@ class UserService final {
         std::optional<std::string_view> status
     );
 
-    static ruvia::task<ruvia::model_boxed_array<identity::UserOptionDto>> options(
+    static ruvia::task<identity::UserOptions> options(
         ruvia::db_executor database,
         std::optional<std::string_view> keyword
     );

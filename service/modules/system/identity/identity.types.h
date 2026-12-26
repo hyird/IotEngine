@@ -5,14 +5,22 @@
 #include <string>
 #include <string_view>
 
+#include <ruvia/entity_interop.h>
 #include <ruvia/model_containers.h>
 #include <ruvia/model_schema.h>
 
+#include "service/entities/identity.entity.h"
+
 namespace service::identity {
 
-RUVIA_MODEL(RoleOptionDto, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(code, ruvia::model_string));
+template <typename Text>
+RUVIA_TEMPLATE_MODEL(RoleOption, RoleOption<Text>, RUVIA_OPTIONAL_FIELD(id, Text), RUVIA_OPTIONAL_FIELD(name, Text), RUVIA_OPTIONAL_FIELD(code, Text));
 
-RUVIA_MODEL(UserOptionDto, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(username, ruvia::model_string), RUVIA_OPTIONAL_FIELD(nickname, ruvia::model_string, RUVIA_OMIT_EMPTY));
+using RoleOptionDto = RoleOption<ruvia::model_string>;
+
+RUVIA_MODEL(UserOptionDto, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(username, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(nickname, ruvia::model_string_view, RUVIA_OMIT_EMPTY));
+
+using UserOptions = ruvia::entity_projection<UserOptionDto, ruvia::entity_rows<service::entities::UserEntity>>;
 
 RUVIA_MODEL(UserItemDto, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(username, ruvia::model_string), RUVIA_OPTIONAL_FIELD(nickname, ruvia::model_string, RUVIA_OMIT_EMPTY), RUVIA_OPTIONAL_FIELD(phone, ruvia::model_string, RUVIA_OMIT_EMPTY), RUVIA_OPTIONAL_FIELD(email, ruvia::model_string, RUVIA_OMIT_EMPTY), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string), RUVIA_OPTIONAL_FIELD(department_id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(department_name, ruvia::model_string, RUVIA_OMIT_EMPTY), RUVIA_OPTIONAL_FIELD(roles, ruvia::model_boxed_array<RoleOptionDto>), RUVIA_OPTIONAL_FIELD(created_at, ruvia::model_string), RUVIA_OPTIONAL_FIELD(updated_at, ruvia::model_string));
 

@@ -96,7 +96,7 @@ void validateCommand(const MqttCommandMessage& message, const utils::JsonValueTe
     utils::JsonValueTemplate::Values requiredValues;
     for (const auto& token : parsed.references()) {
         if (token.starts_with("$param:")) {
-            requiredValues.emplace(token, "null");
+            requiredValues.try_emplace(token);
         }
     }
     for (const auto& id : message.get<"requiredPointIds">()) {
@@ -105,7 +105,7 @@ void validateCommand(const MqttCommandMessage& message, const utils::JsonValueTe
         }
         for (const auto& point : points) {
             if (point.get<"id">().view() == id.view()) {
-                requiredValues.emplace("$point:" + std::string(point.get<"name">().view()), "null");
+                requiredValues.try_emplace("$point:" + std::string(point.get<"name">().view()));
             }
         }
     }

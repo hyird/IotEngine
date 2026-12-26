@@ -899,7 +899,7 @@ auto Session::decodeValues(const DeviceDefinition& device, const ParsedFrame& fr
         }
         auto& point = values.insert_or_assign(element.id);
         point.set<"name">(element.name)
-            .set<"value">(message::stringToken(detail::elementValue(std::span<const std::uint8_t>(frame.body).subspan(valueOffset, length), element)))
+            .set<"value">(ruvia::json_value::from(detail::elementValue(std::span<const std::uint8_t>(frame.body).subspan(valueOffset, length), element)))
             .set<"unit">(element.unit)
             .set<"type">(element.encoding);
         if (sampleAt) {

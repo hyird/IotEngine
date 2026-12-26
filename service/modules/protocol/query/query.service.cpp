@@ -1,6 +1,5 @@
 #include "service/modules/protocol/query/query.service.h"
 
-#include <array>
 #include <utility>
 
 #include <ruvia/db_executor.h>
@@ -26,9 +25,9 @@ auto protocolSelect(Database&& database) {
     return queryBuilder;
 }
 
-ProtocolItemDto protocolItem(const service::entities::ProtocolConfigEntity& row) {
-    auto item = ruvia::from_entity<ProtocolItemDto>(row);
-    if (row.get<"protocol">() == "ExternalIO") {
+ProtocolItemDto protocolItem(service::entities::ProtocolConfigEntity&& row) {
+    auto item = ruvia::from_entity<ProtocolItemDto>(std::move(row));
+    if (item.get<"protocol">().view() == "ExternalIO") {
         item.set<"config">(ProtocolExternalIoService::externalIoConfigJson(std::move(item).take<"config">()));
     }
     return item;
@@ -53,12 +52,12 @@ ruvia::task<service::common::Result<ProtocolPageDto>> ProtocolQueryService::list
     query.order_by(ruvia::db_expr::column(service::entities::ProtocolConfigEntity::column_name<"id">()), ruvia::order_direction::desc)
         .limit(static_cast<std::uint64_t>(paging->pageSize))
         .offset(static_cast<std::uint64_t>(paging->offset));
-    const auto [rows, total] = co_await query.get_many_and_count();
+    auto [rows, total] = co_await query.get_many_and_count();
     ProtocolPageDto result;
     auto& list = result.ensure<"list">();
     list.reserve(rows.size());
-    for (const auto& row : rows) {
-        list.push_back(protocolItem(row));
+    for (auto& row : rows) {
+        list.push_back(protocolItem(std::move(row)));
     }
     result.set<"total">(total).set<"page">(paging->page).set<"pageSize">(paging->pageSize).set<"totalPages">(total == 0 ? 0 : 1 + (total - 1) / static_cast<std::uint64_t>(paging->pageSize));
     co_return result;
@@ -67,11 +66,11 @@ ruvia::task<service::common::Result<ProtocolPageDto>> ProtocolQueryService::list
 ruvia::task<service::common::Result<ProtocolItemDto>> ProtocolQueryService::detail(service::middleware::RequestContext& c, std::string_view id) {
     auto query = protocolSelect(db(c));
     query.and_where(service::entities::ProtocolConfigEntity::column<"id">() == id);
-    const auto row = co_await query.get_first();
+    auto row = co_await query.get_first();
     if (!row) {
         co_return service::common::err(16001, "协议配置不存在", 404);
     }
-    co_return protocolItem(*row);
+    co_return protocolItem(std::move(*row));
 }
 
 ruvia::task<service::common::Result<ProtocolOptionsDto>> ProtocolQueryService::options(service::middleware::RequestContext& c, std::string_view protocol, std::int64_t page, std::int64_t pageSize) {
@@ -79,21 +78,20 @@ ruvia::task<service::common::Result<ProtocolOptionsDto>> ProtocolQueryService::o
     if (!paging) {
         co_return service::common::err(paging.error());
     }
-    ruvia::db_find_options options;
-    options.where_ = service::entities::ProtocolConfigEntity::column<"deleted_at">().is_null() &&
-        service::entities::ProtocolConfigEntity::column<"protocol">() == protocol &&
-        service::entities::ProtocolConfigEntity::column<"enabled">() == true;
-    const std::array<ruvia::db_order_term, 1> findOrder1{ { { service::entities::ProtocolConfigEntity::column<"name">() } } };
-    options.order_ = findOrder1;
-    options.limit_ = paging->pageSize;
-    options.offset_ = paging->offset;
-    const auto [rows, total] = co_await db(c).repository<service::entities::ProtocolConfigEntity>().find_and_count(options);
+    using Config = service::entities::ProtocolConfigEntity;
+    auto query = db(c).repository<Config>().query_builder();
+    query.select({ Config::column<"id">().select(), Config::column<"name">().select(), Config::column<"config">().select() })
+        .where(Config::column<"deleted_at">().is_null() && Config::column<"protocol">() == protocol && Config::column<"enabled">() == true)
+        .order_by(Config::column<"name">().asc())
+        .limit(static_cast<std::uint64_t>(paging->pageSize))
+        .offset(static_cast<std::uint64_t>(paging->offset));
+    auto [rows, total] = co_await query.get_many_and_count();
     ProtocolOptionsDto result;
     auto& list = result.ensure<"list">();
     list.reserve(rows.size());
-    for (const auto& row : rows) {
-        auto option = ruvia::from_entity<ProtocolOptionDto>(row);
+    for (auto& row : rows) {
         auto config = ruvia::parse_json<DeviceParameterConfiguration>(row.get<"config">()).value();
+        auto option = ruvia::from_entity<ProtocolOptionDto>(std::move(row));
         if (auto identity = std::move(config).take<"identityProperty">()) {
             option.set<"identityProperty">(std::move(*identity));
         }

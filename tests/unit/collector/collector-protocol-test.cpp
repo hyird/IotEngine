@@ -1604,17 +1604,17 @@ void testModbusTypesAndPriority() {
     element.dataType = "UINT64";
     element.byteOrder = "BIG_ENDIAN";
     const std::array<std::uint8_t, 8> maximum{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
-    require(collector::register_value::numericJson(maximum, element) == "18446744073709551615", "Modbus UINT64 lost integer precision");
+    require(collector::register_value::numericJson(maximum, element).value().take_string() == "18446744073709551615", "Modbus UINT64 lost integer precision");
     element.decimals = 2;
-    require(collector::register_value::numericJson(maximum, element) == "18446744073709551615", "Modbus rounded a 64-bit integer through floating point");
+    require(collector::register_value::numericJson(maximum, element).value().take_string() == "18446744073709551615", "Modbus rounded a 64-bit integer through floating point");
     element.decimals = -1;
     element.dataType = "UINT32";
     element.byteOrder = "BIG_ENDIAN_BYTE_SWAP";
     const std::array<std::uint8_t, 4> bigSwap{ 0x34, 0x12, 0x78, 0x56 };
-    require(collector::register_value::numericJson(bigSwap, element) == "305419896", "Modbus BIG_ENDIAN_BYTE_SWAP was decoded incorrectly");
+    require(collector::register_value::numericJson(bigSwap, element).value().take_string() == "305419896", "Modbus BIG_ENDIAN_BYTE_SWAP was decoded incorrectly");
     element.byteOrder = "LITTLE_ENDIAN_BYTE_SWAP";
     const std::array<std::uint8_t, 4> littleSwap{ 0x56, 0x78, 0x12, 0x34 };
-    require(collector::register_value::numericJson(littleSwap, element) == "305419896", "Modbus LITTLE_ENDIAN_BYTE_SWAP was decoded incorrectly");
+    require(collector::register_value::numericJson(littleSwap, element).value().take_string() == "305419896", "Modbus LITTLE_ENDIAN_BYTE_SWAP was decoded incorrectly");
 
     collector::RuntimeSnapshot snapshot;
     collector::LinkDefinition link{ .id = "priority-link",
@@ -1677,6 +1677,8 @@ void testModbusAllDataTypesAndByteOrders() {
         TypeCase{ "INT32", { 0xFF, 0xFF, 0xFF, 0xFE }, "-2" },
         TypeCase{ "UINT32", { 0x12, 0x34, 0x56, 0x78 }, "305419896" },
         TypeCase{ "FLOAT32", { 0x3F, 0xC0, 0x00, 0x00 }, "1.5" },
+        TypeCase{ "FLOAT32", { 0x3D, 0xCC, 0xCC, 0xCD }, "0.10000000149011612" },
+        TypeCase{ "FLOAT32", { 0x7F, 0x80, 0x00, 0x00 }, "null" },
         TypeCase{ "INT64", { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE }, "-2" },
         TypeCase{ "UINT64", { 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF }, "81985529216486895" },
         TypeCase{ "DOUBLE", { 0x3F, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, "1.5" },
@@ -1689,7 +1691,7 @@ void testModbusAllDataTypesAndByteOrders() {
             element.byteOrder = order;
             const auto wire = collector::register_value::orderedBytes(current.canonical, order);
             const auto decoded = collector::register_value::numericJson(wire, element);
-            require(decoded && *decoded == current.expected, "Modbus data type or byte order matrix failed");
+            require(decoded && decoded->view() == current.expected, "Modbus data type or byte order matrix failed");
         }
     }
 
@@ -1699,7 +1701,7 @@ void testModbusAllDataTypesAndByteOrders() {
     scaled.decimals = 1;
     const std::array<std::uint8_t, 2> raw{ 0x04, 0xD2 };
     const auto numeric = collector::register_value::numericJson(raw, scaled);
-    require(numeric && ruvia::parse_json<double>(*numeric).value() == 1234.0, "Modbus native numeric value must remain unscaled");
+    require(numeric && numeric->get<double>() == 1234.0, "Modbus native numeric value must remain unscaled");
 }
 
 void testModbusAllFunctionCodes(bool tcp) {
@@ -2110,10 +2112,10 @@ void testS7() {
     collector::ElementDefinition decoded;
     decoded.dataType = "LREAL";
     const std::array<std::uint8_t, 8> one{ 0x3F, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-    require(collector::s7::detail::decodeJson(one, decoded) == "1", "S7 LREAL was not decoded");
+    require(collector::s7::detail::decodeJson(one, decoded).value().take_string() == "1", "S7 LREAL was not decoded");
     decoded.dataType = "STRING";
     const std::array<std::uint8_t, 4> text{ 'A', 'B', 'C', 0x00 };
-    require(collector::s7::detail::decodeJson(text, decoded) == "\"ABC\"", "S7 STRING was not decoded");
+    require(collector::s7::detail::decodeJson(text, decoded).value().take_string() == "\"ABC\"", "S7 STRING was not decoded");
 
     collector::RuntimeSnapshot serverSnapshot;
     serverSnapshot.links.push_back({ .id = "s7-server", .name = "S7 Server", .mode = "TCP Server", .protocol = "S7", .status = "enabled" });
@@ -2199,15 +2201,14 @@ void testS7AllDataTypes() {
         element.dataType = current.type;
         element.startBit = current.startBit;
         const auto decoded = collector::s7::detail::decodeJson(current.bytes, element);
-        require(decoded && *decoded == current.expected, "S7 data type matrix failed");
+        require(decoded && decoded->view() == current.expected, "S7 data type matrix failed");
     }
     // STRING 保留控制字符和合法 UTF-8，非法序列由 Ruvia 替换，NUL 截断。
     collector::ElementDefinition text;
     text.dataType = "STRING";
     const std::vector<std::uint8_t> textBytes{ 'A', 0x01, '\n', 0xC0, '"', '\\', 0xE4, 0xB8, 0xAD, 0x00, 'Z' };
     const auto escaped = collector::s7::detail::decodeJson(textBytes, text);
-    const auto decoded = ruvia::parse_json<ruvia::model_string>(escaped.value());
-    require(decoded && decoded->view() == "A\x01\n\uFFFD\"\\中", "S7 string did not produce valid JSON escapes");
+    require(escaped && escaped->get<std::string>() == "A\x01\n\uFFFD\"\\中", "S7 string did not produce valid JSON escapes");
 }
 
 void testProtocolJsonEscaping() {

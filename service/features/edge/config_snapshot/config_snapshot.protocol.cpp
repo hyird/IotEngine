@@ -26,7 +26,6 @@ namespace service::edge {
 namespace {
 
 RUVIA_MODEL(DeclaredProtocols, RUVIA_OPTIONAL_FIELD(protocols, ruvia::model_array<ruvia::model_string>, RUVIA_NULLABLE));
-RUVIA_MODEL(StorageIntervalConfig, RUVIA_OPTIONAL_FIELD(storageIntervalSeconds, std::int64_t, RUVIA_NULLABLE));
 
 } // namespace
 
@@ -285,7 +284,7 @@ void ConfigSnapshotCodec::requireSupport(std::string_view capability, const std:
         }
     }
     if (!required.empty()) {
-        const auto document = ruvia::json_value::parse(capability);
+        const auto document = ruvia::json_value_view::parse(capability);
         const auto declared = document ? service::common::derivedRecord<DeclaredProtocols>(*document) : DeclaredProtocols{};
         if (const auto& protocols = declared.get<"protocols">()) {
             for (const auto& protocol : *protocols) {
@@ -356,8 +355,7 @@ std::int64_t ConfigSnapshotCodec::storageIntervalSeconds(std::string_view field)
 }
 
 std::int64_t ConfigSnapshotCodec::storageIntervalSeconds(const ruvia::json_value& config) {
-    const auto fields = config.get<StorageIntervalConfig>();
-    const auto value = fields ? fields->get<"storageIntervalSeconds">().value_or(0) : 0;
+    const auto value = config.get<std::int64_t>("storageIntervalSeconds").take_value().value_or(0);
     return std::clamp<std::int64_t>(value, 0, service::message::kStorageIntervalSecondsMaximum);
 }
 

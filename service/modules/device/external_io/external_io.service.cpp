@@ -36,13 +36,13 @@ ruvia::task<std::optional<DeviceExternalIoBody>> DeviceExternalIoService::load(r
     auto builder = sources.query_builder();
     builder.select({ { "protocol_config_id", sql::text(Source::column<"protocol_config_id">().to_expr()) }, Source::column<"derived_config">().select() })
         .where(Source::column<"device_id">() == id);
-    const std::optional<Source> source = co_await builder.get_first();
+    std::optional<Source> source = co_await builder.get_first();
     if (!source) {
         co_return std::nullopt;
     }
     DeviceExternalIoBody result{};
-    result.set<"protocolConfigId">(source->get<"protocol_config_id">());
-    auto derived = std::move(ruvia::parse_json<service::protocol::DerivedPointsConfig>(source->get<"derived_config">())).value();
+    result.set<"protocolConfigId">(std::move(*source).take<"protocol_config_id">());
+    auto derived = ruvia::parse_json<service::protocol::DerivedPointsConfig>(source->get<"derived_config">()).value();
     if (derived.get<"derivedPoints">()) {
         result.set<"derivedPoints">(*std::move(derived).take<"derivedPoints">());
     }
@@ -84,13 +84,12 @@ ruvia::task<service::common::Result<void>> DeviceExternalIoService::save(const c
     modelsBuilder.select({ { "id", sql::text(Model::column<"id">().to_expr()) }, Model::column<"protocol">().select(), Model::column<"config">().select() })
         .where(((Model::column<"id">() == primaryModelId) || (Model::column<"id">() == std::string_view(ioModelId))) && Model::column<"deleted_at">().is_null() && (Model::column<"enabled">() == true))
         .lock({ .mode_ = ruvia::db_row_lock::share });
-    const auto models = co_await modelsBuilder.get_many();
-    std::string_view primaryConfig = primaryId == ioModelId ? "{}" : "", ioConfig;
-    for (const auto& row : models) {
+    std::string primaryConfig = primaryId == ioModelId ? "{}" : "", ioConfig;
+    for (auto& row : co_await modelsBuilder.get_many()) {
         if (row.get<"id">() == ioModelId && row.get<"protocol">() == "ExternalIO") {
-            ioConfig = row.get<"config">();
+            ioConfig = std::move(row).take<"config">();
         } else if (row.get<"id">() == primaryId) {
-            primaryConfig = row.get<"config">();
+            primaryConfig = std::move(row).take<"config">();
         }
     }
     if (primaryConfig.empty() || ioConfig.empty()) {
@@ -104,7 +103,7 @@ ruvia::task<service::common::Result<void>> DeviceExternalIoService::save(const c
             co_return service::common::err(18002, "节点固件不支持独立外部 IO，请先升级固件", 400);
         }
     }
-    const std::array sources{ ruvia::json_value::parse(primaryConfig).value(), ruvia::json_value::parse(ioConfig).value() };
+    const std::array sources{ ruvia::json_value::parse(std::move(primaryConfig)).value(), ruvia::json_value::parse(std::move(ioConfig)).value() };
     const auto io = ruvia::from_json<service::protocol::ExternalIoConfig>(sources[1]).value();
     if (auto valid = service::protocol::ProtocolExternalIoService::validateExternalIoCapability(io, node->get<"model">(), capability->get<"externalIo">()); !valid) {
         co_return service::common::err(std::move(valid.error()));
@@ -116,12 +115,12 @@ ruvia::task<service::common::Result<void>> DeviceExternalIoService::save(const c
     if (input.get<"derivedPoints">()) {
         derived.set<"derivedPoints">(*input.get<"derivedPoints">());
     }
-    const auto derivedValue = ruvia::json_value(derived);
+    auto derivedValue = ruvia::json_value::from(derived);
     if (auto valid = service::protocol::ProtocolDerivedService::validateDerivedPoints(rules, derivedValue, sources); !valid) {
         co_return service::common::err(std::move(valid.error()));
     }
     Source source;
-    source.set<"device_id">(id).set<"link_id">(linkId).set<"node_id">(nodeId).set<"protocol_config_id">(ioModelId).set<"derived_config">(derivedValue.view());
+    source.set<"device_id">(id).set<"link_id">(linkId).set<"node_id">(nodeId).set<"protocol_config_id">(ioModelId).set<"derived_config">(std::move(derivedValue).take_string());
     (void)co_await transaction.repository<Source>().insert(source);
     co_return service::common::Result<void>{};
 }

@@ -183,24 +183,24 @@ void selectItemColumns(ruvia::db_query_builder<service::entities::DeviceEntity>&
         .join<service::entities::DeviceModelEntity>(ruvia::db_join_type::inner, "p", service::entities::DeviceModelEntity::column<"device_id">("p") == service::entities::DeviceEntity::column<"id">("d"));
 }
 
-DeviceItemDto deviceItem(const entities::DeviceDetails& row, const DeviceActor& actor, MqttPointBindings* bindings = nullptr) {
-    auto item = ruvia::from_entity<DeviceItemDto>(row);
+DeviceItemDto deviceItem(entities::DeviceDetails&& row, const DeviceActor& actor, MqttPointBindings* bindings = nullptr) {
+    auto item = ruvia::from_entity<DeviceItemDto>(std::move(row));
     item.set<"debugEnabled">(row.get<"debug_enabled">());
     item.set<"linkDebugEnabled">(row.get<"link_debug_enabled">());
-    item.set<"deviceCode">(row.get<"device_code">());
-    item.set<"linkId">(row.get<"link_id">());
+    item.set<"deviceCode">(std::move(row).take<"device_code">());
+    item.set<"linkId">(std::move(row).take<"link_id">());
     if (!row.is_null<"target_id">()) {
-        item.set<"targetId">(row.get<"target_id">());
+        item.set<"targetId">(std::move(row).take<"target_id">());
     }
-    item.set<"protocolConfigId">(row.get<"protocol_config_id">());
+    item.set<"protocolConfigId">(std::move(row).take<"protocol_config_id">());
     if (!row.is_null<"group_id">()) {
-        item.set<"groupId">(row.get<"group_id">());
+        item.set<"groupId">(std::move(row).take<"group_id">());
     }
     item.set<"sortOrder">(row.get<"sort_order">());
     item.set<"onlineTimeout">(row.get<"online_timeout">());
     item.set<"remoteControl">(row.get<"remote_control">());
     if (!row.is_null<"modbus_mode">()) {
-        item.set<"modbusMode">(row.get<"modbus_mode">());
+        item.set<"modbusMode">(std::move(row).take<"modbus_mode">());
     }
     if (!row.is_null<"slave_id">()) {
         item.set<"slaveId">(row.get<"slave_id">());
@@ -208,38 +208,38 @@ DeviceItemDto deviceItem(const entities::DeviceDetails& row, const DeviceActor& 
     {
         DevicePacketDto heartbeat{};
         if (!row.is_null<"heartbeat_mode">()) {
-            heartbeat.set<"mode">(row.get<"heartbeat_mode">());
+            heartbeat.set<"mode">(std::move(row).take<"heartbeat_mode">());
         }
         if (!row.is_null<"heartbeat_content">()) {
-            heartbeat.set<"content">(row.get<"heartbeat_content">());
+            heartbeat.set<"content">(std::move(row).take<"heartbeat_content">());
         }
         item.set<"heartbeat">(std::move(heartbeat));
     }
     if (row.is_null<"edge_node_id">()) {
         DevicePacketDto registration{};
         if (!row.is_null<"registration_mode">()) {
-            registration.set<"mode">(row.get<"registration_mode">());
+            registration.set<"mode">(std::move(row).take<"registration_mode">());
         }
         if (!row.is_null<"registration_content">()) {
-            registration.set<"content">(row.get<"registration_content">());
+            registration.set<"content">(std::move(row).take<"registration_content">());
         }
         item.set<"registration">(std::move(registration));
     }
-    item.set<"createdBy">(row.get<"created_by">());
-    item.set<"createdAt">(row.get<"created_at">());
-    item.set<"updatedAt">(row.get<"updated_at">());
-    item.set<"linkName">(row.get<"link_name">());
-    item.set<"linkMode">(row.get<"link_mode">());
-    item.set<"linkProtocol">(row.get<"protocol">());
-    item.set<"protocolName">(row.get<"protocol_name">());
-    item.set<"protocolType">(row.get<"protocol_type">());
+    item.set<"createdBy">(std::move(row).take<"created_by">());
+    item.set<"createdAt">(std::move(row).take<"created_at">());
+    item.set<"updatedAt">(std::move(row).take<"updated_at">());
+    item.set<"linkName">(std::move(row).take<"link_name">());
+    item.set<"linkMode">(std::move(row).take<"link_mode">());
+    item.set<"linkProtocol">(std::move(row).take<"protocol">());
+    item.set<"protocolName">(std::move(row).take<"protocol_name">());
+    item.set<"protocolType">(std::move(row).take<"protocol_type">());
     if (!row.is_null<"read_interval">()) {
         if (const auto value = parseDouble(row.get<"read_interval">())) {
             item.set<"readInterval">(*value);
         }
     }
     if (!row.is_null<"storage_policy">()) {
-        item.set<"storagePolicy">(row.get<"storage_policy">());
+        item.set<"storagePolicy">(std::move(row).take<"storage_policy">());
     }
     const auto capabilities = DeviceAccessPolicy::capabilities(
         actor,
@@ -254,7 +254,7 @@ DeviceItemDto deviceItem(const entities::DeviceDetails& row, const DeviceActor& 
             item.set<"parameterDefinitions">(std::move(*definitions));
         }
     };
-    if (row.get<"protocol_type">() == "MQTT") {
+    if (item.get<"protocolType">()->view() == "MQTT") {
         auto config = ruvia::parse_json<DeviceMqttCardConfiguration>(row.get<"config">()).value();
         auto points = mqttCardPointIds(config, bindings, capabilities.canCommand);
         item.set<"elementCount">(points.size()).set<"cardPointIds">(std::move(points));
@@ -274,21 +274,21 @@ DeviceItemDto deviceItem(const entities::DeviceDetails& row, const DeviceActor& 
     item.set<"canCommand">(capabilities.canCommand);
     item.set<"accessLevel">(capabilities.accessLevel);
     if (!row.is_null<"edge_node_id">()) {
-        item.set<"edgeNodeId">(row.get<"edge_node_id">());
-        item.set<"edgeNodeName">(row.get<"edge_node_name">());
-        item.set<"edgeNodeImei">(row.get<"imei">());
+        item.set<"edgeNodeId">(std::move(row).take<"edge_node_id">());
+        item.set<"edgeNodeName">(std::move(row).take<"edge_node_name">());
+        item.set<"edgeNodeImei">(std::move(row).take<"imei">());
     }
     if (!row.is_null<"edge_transport">()) {
-        item.set<"edgeTransport">(row.get<"edge_transport">());
+        item.set<"edgeTransport">(std::move(row).take<"edge_transport">());
     }
     if (!row.is_null<"edge_interface">()) {
-        item.set<"edgeInterface">(row.get<"edge_interface">());
+        item.set<"edgeInterface">(std::move(row).take<"edge_interface">());
     }
     if (!row.is_null<"edge_mode">()) {
-        item.set<"edgeMode">(row.get<"edge_mode">());
+        item.set<"edgeMode">(std::move(row).take<"edge_mode">());
     }
     if (!row.is_null<"edge_ip">()) {
-        item.set<"edgeIp">(row.get<"edge_ip">());
+        item.set<"edgeIp">(std::move(row).take<"edge_ip">());
     }
     if (!row.is_null<"edge_port">()) {
         item.set<"edgePort">(row.get<"edge_port">());
@@ -303,7 +303,7 @@ DeviceItemDto deviceItem(const entities::DeviceDetails& row, const DeviceActor& 
         item.set<"serialStopBits">(row.get<"serial_stop_bits">());
     }
     if (!row.is_null<"serial_parity">()) {
-        item.set<"serialParity">(row.get<"serial_parity">());
+        item.set<"serialParity">(std::move(row).take<"serial_parity">());
     }
     return item;
 }
@@ -490,16 +490,18 @@ ruvia::task<service::common::Result<DevicePageDataDto>> DeviceQueryService::list
     if (onlyIds) {
         queryBuilder.and_where(service::entities::DeviceEntity::column<"id">("d").in(ids));
     }
-    const auto rows = co_await queryBuilder.get_many<entities::DeviceDetails>();
     ruvia::model_boxed_array<DeviceItemDto> items{};
-    items.reserve(rows.size());
-    for (const auto& row : rows) {
-        items.emplace_back(deviceItem(row, *actor));
+    {
+        auto rows = co_await queryBuilder.get_many<entities::DeviceDetails>();
+        items.reserve(rows.size());
+        for (auto& row : rows) {
+            items.emplace_back(deviceItem(std::move(row), *actor));
+        }
     }
     if (auto filled = co_await fillLatest(c, items, subscription, onlyIds); !filled) {
         co_return service::common::err(std::move(filled.error()));
     }
-    result.set<"list">(std::move(items)).set<"total">(static_cast<std::int64_t>(rows.size()));
+    result.set<"total">(static_cast<std::int64_t>(items.size())).set<"list">(std::move(items));
     co_return result;
 }
 
@@ -529,17 +531,17 @@ ruvia::task<service::common::Result<DeviceRealtimePageDto>> DeviceQueryService::
         const auto status = service::entities::DeviceEntity::column<"status">("d").to_expr();
         queryBuilder.and_where(status == ruvia::db_expr::value("enabled"));
     }
-    const auto rows = co_await queryBuilder.get_many<entities::DeviceRealtime>();
+    auto rows = co_await queryBuilder.get_many<entities::DeviceRealtime>();
     ruvia::model_boxed_array<DeviceRealtimeDto> items{};
     items.reserve(rows.size());
-    for (const auto& row : rows) {
+    for (auto& row : rows) {
         const auto capabilities = DeviceAccessPolicy::capabilities(
             *actor,
             DeviceAccessPolicy::rank(row.get<"access_rank">()),
             row.get<"remote_control">()
         );
-        auto& item = items.emplace_back(ruvia::from_entity<DeviceRealtimeDto>(row));
-        item.set<"deviceCode">(row.get<"device_code">())
+        auto& item = items.emplace_back(ruvia::from_entity<DeviceRealtimeDto>(std::move(row)));
+        item.set<"deviceCode">(std::move(row).take<"device_code">())
             .set<"connected">(false)
             .set<"connectionState">("disconnected")
             .set<"runtimeState">("offline")
@@ -550,10 +552,10 @@ ruvia::task<service::common::Result<DeviceRealtimePageDto>> DeviceQueryService::
             .set<"canCommand">(capabilities.canCommand)
             .set<"accessLevel">(capabilities.accessLevel);
         if (!row.is_null<"edge_node_id">()) {
-            item.set<"edgeNodeId">(row.get<"edge_node_id">());
+            item.set<"edgeNodeId">(std::move(row).take<"edge_node_id">());
         }
         if (!row.is_null<"edge_transport">()) {
-            item.set<"edgeTransport">(row.get<"edge_transport">());
+            item.set<"edgeTransport">(std::move(row).take<"edge_transport">());
         }
     }
     if (auto filled = co_await fillLatest(c, items, &subscription, onlyIds); !filled) {
@@ -628,11 +630,11 @@ ruvia::task<service::common::Result<DeviceItemDto>> DeviceQueryService::load(ser
     auto queryBuilder = DeviceScopeQuery::visibleDevices(db(c), *actor, "d");
     selectItemColumns(queryBuilder);
     queryBuilder.where(service::entities::DeviceEntity::column<"id">("d").to_expr() == sql::uuid(id));
-    const auto row = co_await queryBuilder.get_first<entities::DeviceDetails>();
+    auto row = co_await queryBuilder.get_first<entities::DeviceDetails>();
     if (!row) {
         co_return service::common::err(18001, "设备不存在", 404);
     }
-    auto item = deviceItem(*row, *actor, bindings);
+    auto item = deviceItem(std::move(*row), *actor, bindings);
     if (auto io = co_await DeviceExternalIoService::load(db(c).repository<service::entities::ExternalIoSourceEntity>(), id)) {
         item.set<"externalIo">(std::move(*io));
     }
@@ -655,23 +657,25 @@ ruvia::task<service::common::Result<ruvia::model_boxed_array<DeviceOptionDto>>> 
     queryBuilder.select({ { "id", sql::text(Device::column<"id">("d").to_expr()) }, Device::column<"name">("d").select(), { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(params, "device_code"), ruvia::db_expr::value("") }) }, { "remote_control", DeviceScopeQuery::remoteControlEnabled(params) }, { "access_rank", DeviceScopeQuery::accessRank("d") } })
         .where(Device::column<"status">("d").to_expr() == ruvia::db_expr::value("enabled"))
         .order_by(Device::column<"name">("d").asc());
-    const auto rows = co_await queryBuilder.get_many<entities::DeviceOption>();
+    const auto rows = co_await queryBuilder.get_raw_many();
     ruvia::model_boxed_array<DeviceOptionDto> result{};
     result.reserve(rows.size());
-    for (const auto& row : rows) {
+    rows.for_each_borrowed<entities::DeviceOption>([&](const ruvia::db_projection_view<entities::DeviceOption>& row) {
         const auto capabilities = DeviceAccessPolicy::capabilities(
             *actor,
             DeviceAccessPolicy::rank(row.get<"access_rank">()),
             row.get<"remote_control">()
         );
-        auto& item = result.emplace_back(ruvia::from_entity<DeviceOptionDto>(row));
-        item.set<"deviceCode">(row.get<"device_code">())
+        result.emplace_back()
+            .set<"id">(row.get<"id">())
+            .set<"name">(row.get<"name">())
+            .set<"deviceCode">(row.get<"device_code">())
             .set<"canEdit">(capabilities.canEdit)
             .set<"canDelete">(capabilities.canDelete)
             .set<"canShare">(capabilities.canShare)
             .set<"canCommand">(capabilities.canCommand)
             .set<"accessLevel">(capabilities.accessLevel);
-    }
+    });
     co_return result;
 }
 

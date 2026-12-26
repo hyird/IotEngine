@@ -108,12 +108,12 @@ class DeviceController final {
 
     ruvia::task<ruvia::http_response> shares(ruvia::buffered_context& c, const DeviceIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::respondOk<DeviceSharesResponse>(c, co_await DeviceShareService::list(request, params.get<"id">().view()));
+        co_return service::common::respondData(c, co_await DeviceShareService::list(request, params.get<"id">().view()));
     }
 
     ruvia::task<ruvia::http_response> shareTargets(ruvia::buffered_context& c, const DeviceIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::respondOk<DeviceShareTargetsResponse>(c, co_await DeviceShareService::targets(request, params.get<"id">().view()));
+        co_return service::common::respondData(c, co_await DeviceShareService::targets(request, params.get<"id">().view()));
     }
 
     ruvia::task<ruvia::http_response> replaceShares(ruvia::buffered_context& c, const DeviceIdParams& params, const ReplaceDeviceSharesBody& body) {
@@ -125,12 +125,12 @@ class DeviceController final {
 
     ruvia::task<ruvia::http_response> groupShares(ruvia::buffered_context& c, const DeviceIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::respondOk<DeviceSharesResponse>(c, co_await DeviceShareService::listGroup(request, params.get<"id">().view()));
+        co_return service::common::respondData(c, co_await DeviceShareService::listGroup(request, params.get<"id">().view()));
     }
 
     ruvia::task<ruvia::http_response> groupShareTargets(ruvia::buffered_context& c, const DeviceIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::respondOk<DeviceShareTargetsResponse>(c, co_await DeviceShareService::groupTargets(request, params.get<"id">().view()));
+        co_return service::common::respondData(c, co_await DeviceShareService::groupTargets(request, params.get<"id">().view()));
     }
 
     ruvia::task<ruvia::http_response> replaceGroupShares(ruvia::buffered_context& c, const DeviceIdParams& params, const ReplaceDeviceSharesBody& body) {

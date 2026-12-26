@@ -17,7 +17,7 @@
 #include <utility>
 
 #include <ruvia/decimal_text.h>
-#include <ruvia/json_value.h>
+#include <ruvia/model_json.h>
 
 #include "service/common/telemetry/frame.message.h"
 #include "service/features/collector/collector.protocol.h"
@@ -101,8 +101,7 @@ inline std::optional<SourceValue> sourceValue(const message::telemetry::Reading&
         case 'f':
             return SourceValue{ "0", 0.0 };
         case '"': {
-            const auto value = ruvia::json_value::parse(token).value();
-            const auto text = value.get<ruvia::model_string>().value();
+            const auto text = ruvia::parse_json<ruvia::model_string>(token).value();
             return sourceValueFromText(text.view());
         }
         case 'n':

@@ -15,12 +15,15 @@
 #include "service/common/http/http.h"
 #include "service/entities/protocol.entity.h"
 #include "service/middleware/request_context.h"
+#include "service/modules/protocol/protocol.types.h"
 
 namespace service::protocol::internal {
 
 ruvia::task<service::common::Result<std::string>> ownedProtocol(middleware::RequestContext& c, std::string_view id, ruvia::db_transaction* transaction = nullptr);
 
 service::common::Result<void> validateNewConfig(middleware::RequestContext& c, std::string_view protocol, const ruvia::json_value& config);
+
+service::entities::ProtocolConfigEntity configurationForInsert(const CreateProtocolBody& body);
 
 ruvia::task<service::common::Result<service::entities::ProtocolConfigEntity>> lockConfig(ruvia::db_transaction& transaction, std::string_view id);
 

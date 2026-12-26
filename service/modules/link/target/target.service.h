@@ -8,7 +8,6 @@
 
 #include "service/common/collector/collector.port.h"
 #include "service/common/http/http.h"
-#include "service/modules/link/link.entity.h"
 #include "service/modules/link/link.types.h"
 
 namespace service::link {
@@ -26,7 +25,7 @@ class LinkTargetService final {
         const ruvia::model_array<LinkTargetBody>& targets,
         const std::map<std::string, std::string, std::less<>>* existingPasswords = nullptr
     );
-    static LinkEndpointDto readEndpoint(const entities::LinkDetails& row, const common::CollectorLink& runtime);
+    static LinkEndpointDto readEndpoint(std::string_view execution, std::string_view json, const common::CollectorLink& runtime);
     static std::string mqttPasswordAad(std::string_view linkId, std::string_view targetId);
     static std::map<std::string, std::string, std::less<>> extractStoredMqttPasswords(std::string_view endpointJson);
     static std::string serializeEndpoint(

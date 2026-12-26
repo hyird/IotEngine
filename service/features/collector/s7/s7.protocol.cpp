@@ -1374,7 +1374,7 @@ auto Session::decodeValues(const DeviceDefinition& device, const std::vector<std
                 interpretation.startBit = (elementAddress - item.bitAddress) % 8;
             }
             const auto bytes = std::span<const std::uint8_t>(payload).subspan(byteOffset, width);
-            std::optional<std::string> value;
+            std::optional<ruvia::json_value> value;
             if (edgeValues && width >= 2 && interpretation.dataType != "BOOL" &&
                 interpretation.dataType != "STRING" && interpretation.dataType != "BYTE" &&
                 interpretation.dataType != "UINT8" && interpretation.dataType != "INT8") {
@@ -1394,7 +1394,7 @@ auto Session::decodeValues(const DeviceDefinition& device, const std::vector<std
             }
             values.insert_or_assign(element.id)
                 .set<"name">(element.name)
-                .set<"value">(ruvia::json_value::parse(std::move(*value)).value())
+                .set<"value">(std::move(*value))
                 .set<"unit">(element.unit);
         }
     }

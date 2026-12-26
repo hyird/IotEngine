@@ -119,19 +119,19 @@ ruvia::task<bool> revokeSession(ruvia::db_transaction& tx, service::common::Uuid
 template <typename Database>
 ruvia::task<service::common::Result<AuthUserInfoDto>> buildUser(
     Database& database,
-    std::string_view userId,
-    std::string_view username,
-    std::string_view nickname,
-    std::string_view status
+    identity::Account account
 ) {
     AuthUserInfoDto user;
-    user.set<"id">(userId).set<"username">(username).set<"nickname">(nickname).set<"status">(status);
-
-    const auto authority = co_await role::RoleService::authority(database, userId, role::RoleService::Scope::Active, &user.ensure<"roles">());
+    const auto authority = co_await role::RoleService::authority(database, account.id, role::RoleService::Scope::Active, &user.ensure<"roles">());
     if (!authority) {
         co_return service::common::err(authority.error());
     }
+    user.set<"id">(std::move(account.id))
+        .set<"username">(std::move(account.username))
+        .set<"nickname">(std::move(account.nickname))
+        .set<"status">(std::move(account.status));
     auto& permissionItems = user.ensure<"permissions">();
+    permissionItems.reserve(authority->permissions.size());
     for (const auto& permission : authority->permissions) {
         permissionItems.emplace_back(permission);
     }
@@ -333,14 +333,14 @@ ruvia::task<service::common::Result<LoginResultDto>> AuthService::login(
     });
     auto database = db(c);
     co_return co_await infra::database::inTransaction(database, [&userId, tokenVersion, &cols, &values, &accessToken, &refreshToken](ruvia::db_transaction& tx) -> ruvia::task<service::common::Result<LoginResultDto>> {
-        const auto owner = co_await identity::lockSessionOwner(tx, userId, tokenVersion);
+        auto owner = co_await identity::lockSessionOwner(tx, userId, tokenVersion);
         if (!owner) {
             co_return service::common::err(kInvalidCredentialsErrorCode, "用户名或密码错误", 401);
         }
         auto insertSession = tx.repository<Session>().insert_builder();
         insertSession.insert_from(cols, values.query());
         (void)co_await insertSession.execute();
-        auto builtUser = co_await buildUser(tx, owner->id, owner->username, owner->nickname, owner->status);
+        auto builtUser = co_await buildUser(tx, std::move(*owner));
         if (!builtUser) {
             co_return service::common::err(std::move(builtUser.error()));
         }
@@ -390,7 +390,7 @@ ruvia::task<service::common::Result<LoginResultDto>> AuthService::refresh(
     auto rotation = co_await infra::database::commitAndNotify(
         infra::database::onRow<Session>(c, payload.sessionId),
         [&c, &payload, &presentedHash, &revoked](ruvia::db_transaction& tx) -> ruvia::task<service::common::Result<RefreshResult>> {
-            const auto user = co_await identity::lockSessionOwner(tx, payload.userId, payload.tokenVersion);
+            auto user = co_await identity::lockSessionOwner(tx, payload.userId, payload.tokenVersion);
             auto sessionBuilder = tx.repository<Session>().query_builder("s");
             sessionBuilder.select({
                                       { "user_id", Session::column<"user_id">("s").to_expr().cast(Type::text) },
@@ -439,7 +439,7 @@ ruvia::task<service::common::Result<LoginResultDto>> AuthService::refresh(
                 revoked = co_await revokeSession(tx, c.worker_state<service::common::UuidV7State>(), payload);
                 co_return RefreshResult{ RefreshFailure::Conflict };
             }
-            auto builtUser = co_await buildUser(tx, user->id, user->username, user->nickname, user->status);
+            auto builtUser = co_await buildUser(tx, std::move(*user));
             if (!builtUser) {
                 co_return service::common::err(std::move(builtUser.error()));
             }
@@ -502,13 +502,13 @@ ruvia::task<service::common::Result<void>> AuthService::logout(
 }
 
 ruvia::task<service::common::Result<AuthUserInfoDto>> AuthService::current(ruvia::db_executor database, std::string_view userId) {
-    const auto user = co_await identity::account(database, userId);
+    auto user = co_await identity::account(database, userId);
     if (!user) {
         co_return service::common::err(kRefreshTokenNotFoundErrorCode, "用户不存在", 404);
     }
     if (user->status != "enabled") {
         co_return service::common::err(kAccountDisabledErrorCode, "用户已被禁用", 403);
     }
-    co_return co_await buildUser(database, user->id, user->username, user->nickname, user->status);
+    co_return co_await buildUser(database, std::move(*user));
 }
 } // namespace service::auth

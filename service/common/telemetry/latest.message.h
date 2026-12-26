@@ -59,8 +59,7 @@ inline ruvia::model_string latestPointText(const LatestPoint& point) {
     if (token.front() != '"') {
         return ruvia::model_string(canonicalPointText(token, point.dataType()));
     }
-    const auto value = ruvia::json_value::parse(token).value();
-    auto text = value.get<ruvia::model_string>().value();
+    auto text = ruvia::parse_json<ruvia::model_string>(token).value();
     if (point.dataType() == "BOOL") {
         return ruvia::model_string(canonicalPointText(text.view(), "BOOL"));
     }
@@ -68,7 +67,10 @@ inline ruvia::model_string latestPointText(const LatestPoint& point) {
 }
 
 inline ruvia::json_value latestPointValue(const LatestPoint& point) {
-    return point.reading ? canonicalPointValue(ruvia::json_value::parse(point.reading.value()).value(), point.dataType()) : ruvia::json_value{};
+    if (!point.reading || point.reading.missing()) {
+        return {};
+    }
+    return canonicalPointValue(ruvia::json_value::parse(point.reading.value()).value(), point.dataType());
 }
 
 struct LiveDevice final {

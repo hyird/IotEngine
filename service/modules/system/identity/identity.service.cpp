@@ -30,8 +30,14 @@ namespace sql = service::common::database;
 using User = service::entities::UserEntity;
 using Membership = service::entities::UserRoleEntity;
 
-Account accountOf(const User& row) {
-    return { row.get<"id">(), row.get<"username">(), row.is_null<"nickname">() ? std::string{} : row.get<"nickname">(), row.get<"status">(), row.get<"token_version">() };
+Account accountOf(User&& row) {
+    return {
+        std::move(row).take<"id">(),
+        std::move(row).take<"username">(),
+        row.is_null<"nickname">() ? std::string{} : std::move(row).take<"nickname">(),
+        std::move(row).take<"status">(),
+        row.get<"token_version">(),
+    };
 }
 
 ruvia::db_predicate sessionOwner(std::string_view id, std::int64_t version) {
@@ -70,21 +76,21 @@ ruvia::task<std::optional<LoginCredentials>> loginCredentials(ruvia::db_executor
     auto query = database.repository<User>().query_builder();
     query.select({ { "id" }, { "password_hash" }, { "token_version" }, { "status" } })
         .where(User::column<"username">() == username && User::column<"deleted_at">().is_null());
-    const auto row = co_await query.get_first();
+    auto row = co_await query.get_first();
     if (!row) {
         co_return std::nullopt;
     }
-    co_return LoginCredentials{ row->get<"id">(), row->get<"password_hash">(), row->get<"token_version">(), row->get<"status">() == "enabled" };
+    co_return LoginCredentials{ std::move(*row).take<"id">(), std::move(*row).take<"password_hash">(), row->get<"token_version">(), row->get<"status">() == "enabled" };
 }
 
 ruvia::task<std::optional<Account>> account(ruvia::db_executor database, std::string_view userId) {
     auto query = database.repository<User>().query_builder();
     query.select({ { "id" }, { "username" }, { "nickname" }, { "status" }, { "token_version" } }).where(sql::activeId<User>(userId));
-    const auto row = co_await query.get_first();
+    auto row = co_await query.get_first();
     if (!row) {
         co_return std::nullopt;
     }
-    co_return accountOf(*row);
+    co_return accountOf(std::move(*row));
 }
 
 ruvia::task<service::common::Result<Account>> lockAccount(ruvia::db_transaction& tx, std::string_view userId) {
@@ -92,11 +98,11 @@ ruvia::task<service::common::Result<Account>> lockAccount(ruvia::db_transaction&
     query.select({ { "id" }, { "username" }, { "nickname" }, { "status" }, { "token_version" } })
         .where(sql::activeId<User>(userId))
         .lock({ .mode_ = ruvia::db_row_lock::update });
-    const auto row = co_await query.get_first();
+    auto row = co_await query.get_first();
     if (!row) {
         co_return service::common::err(12001, "用户不存在", 404);
     }
-    co_return accountOf(*row);
+    co_return accountOf(std::move(*row));
 }
 
 // 口令校验在事务外完成。写会话前重新验证版本，并始终先锁用户再锁会话。
@@ -105,11 +111,11 @@ ruvia::task<std::optional<Account>> lockSessionOwner(ruvia::db_transaction& tx, 
     query.select({ { "id" }, { "username" }, { "nickname" }, { "status" }, { "token_version" } })
         .where(sessionOwner(userId, tokenVersion))
         .lock({ .mode_ = ruvia::db_row_lock::share });
-    const auto row = co_await query.get_first();
+    auto row = co_await query.get_first();
     if (!row) {
         co_return std::nullopt;
     }
-    co_return accountOf(*row);
+    co_return accountOf(std::move(*row));
 }
 
 ruvia::db_query sessionOwnerQuery(std::string_view userId, std::int64_t tokenVersion) {
@@ -176,17 +182,17 @@ ruvia::task<UserPage> userPage(ruvia::db_executor database, std::int64_t limit, 
     query.select({ User::column<"id">("u").select(), User::column<"username">("u").select(), User::column<"nickname">("u").coalesce_text(), User::column<"phone">("u").coalesce_text(), User::column<"email">("u").coalesce_text(), User::column<"status">("u").select(), User::column<"department_id">("u").coalesce_text(), { "department_name", sql::emptyText("name", "d") }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { User::column<"created_at">("u").to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { User::column<"updated_at">("u").to_expr() }) } });
     query.left_join(departmentNames, "d", ruvia::db_expr::table_column("d", "id") == User::column<"department_id">("u").to_expr());
     query.where(std::move(where)).order_by(User::column<"id">("u").desc()).limit(limit).offset(offset);
-    const auto [rows, count] = co_await query.get_many_and_count<entities::UserDetails>();
+    auto [rows, count] = co_await query.get_many_and_count<entities::UserDetails>();
     UserPage page;
     page.total = static_cast<std::int64_t>(count);
     page.users.reserve(rows.size());
-    for (const auto& row : rows) {
-        page.users.emplace_back(ruvia::from_entity<UserItemDto>(row));
+    for (auto& row : rows) {
+        page.users.emplace_back(ruvia::from_entity<UserItemDto>(std::move(row)));
     }
     co_return page;
 }
 
-ruvia::task<ruvia::model_boxed_array<UserOptionDto>> enabledUsers(ruvia::db_executor database, std::optional<std::string_view> keyword, std::int64_t limit) {
+ruvia::task<UserOptions> enabledUsers(ruvia::db_executor database, std::optional<std::string_view> keyword, std::int64_t limit) {
     auto where = User::column<"deleted_at">().is_null() &&
         User::column<"status">() == "enabled";
     if (keyword && !keyword->empty()) {
@@ -198,13 +204,7 @@ ruvia::task<ruvia::model_boxed_array<UserOptionDto>> enabledUsers(ruvia::db_exec
         .where(std::move(where))
         .order_by(User::column<"username">().asc())
         .limit(limit);
-    const auto rows = co_await query.get_many();
-    ruvia::model_boxed_array<UserOptionDto> result;
-    result.reserve(rows.size());
-    for (const auto& row : rows) {
-        result.emplace_back(ruvia::from_entity<UserOptionDto>(row));
-    }
-    co_return result;
+    co_return ruvia::project_as<UserOptionDto>(co_await query.get_many());
 }
 
 ruvia::task<service::common::Result<void>> createAccount(ruvia::db_transaction& tx, std::string_view id, const NewAccount& account) {

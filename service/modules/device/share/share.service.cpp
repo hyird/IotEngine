@@ -63,16 +63,7 @@ void selectShares(auto& queryBuilder, const ruvia::db_query& shares) {
     queryBuilder.select({ { "id", ruvia::db_expr::table_column("device_share", "id") }, { "subject_type", ruvia::db_expr::table_column("device_share", "subject_type") }, { "subject_id", ruvia::db_expr::table_column("device_share", "subject_id") }, { "subject_name", ruvia::db_expr::table_column("device_share", "subject_name") }, { "access_level", ruvia::db_expr::table_column("device_share", "access_level") }, { "source_type", ruvia::db_expr::table_column("device_share", "source_type") }, { "source_group_id", ruvia::db_expr::table_column("device_share", "source_group_id") }, { "source_group_name", ruvia::db_expr::table_column("device_share", "source_group_name") }, { "inherited", ruvia::db_expr::table_column("device_share", "inherited") }, { "created_at", ruvia::db_expr::table_column("device_share", "created_at") }, { "updated_at", ruvia::db_expr::table_column("device_share", "updated_at") } }).from_cte("device_share").order_by(ruvia::db_expr::table_column("device_share", kSubjectTypeColumn)).add_order_by(ruvia::db_expr::table_column("device_share", kSubjectNameColumn)).add_order_by(ruvia::db_expr::table_column("device_share", kInheritedColumn)).add_order_by(ruvia::db_expr::table_column("device_share", "id"));
 }
 
-ruvia::model_boxed_array<DeviceShareItemDto> shareItems(const ruvia::entity_rows<entities::DeviceShare>& rows) {
-    ruvia::model_boxed_array<DeviceShareItemDto> result{};
-    result.reserve(rows.size());
-    for (const auto& row : rows) {
-        result.push_back(ruvia::from_entity<DeviceShareItemDto>(row));
-    }
-    return result;
-}
-
-ruvia::task<ruvia::model_boxed_array<DeviceShareTargetDto>> loadShareTargets(service::middleware::RequestContext& c, const ruvia::db_query& owner) {
+ruvia::task<DeviceShareTargets> loadShareTargets(service::middleware::RequestContext& c, const ruvia::db_query& owner) {
     auto users = auth::ResourceAcl::shareTargets(owner);
     const std::array<ruvia::borrowed_text, 3> sourceColumns{ { "subject_type", "subject_id", "subject_name" } };
     auto queryBuilder = db(c).repository<service::entities::DeviceEntity>().query_builder("share_target");
@@ -82,13 +73,7 @@ ruvia::task<ruvia::model_boxed_array<DeviceShareTargetDto>> loadShareTargets(ser
         .order_by(ruvia::db_expr::table_column("share_target", kSubjectTypeColumn))
         .add_order_by(ruvia::db_expr::table_column("share_target", kSubjectNameColumn))
         .add_order_by(ruvia::db_expr::table_column("share_target", kSubjectIdColumn));
-    const auto rows = co_await queryBuilder.get_many<entities::DeviceShareTarget>();
-    ruvia::model_boxed_array<DeviceShareTargetDto> result{};
-    result.reserve(rows.size());
-    for (const auto& row : rows) {
-        result.push_back(ruvia::from_entity<DeviceShareTargetDto>(row));
-    }
-    co_return result;
+    co_return ruvia::project_as<DeviceShareTargetDto>(co_await queryBuilder.get_many<entities::DeviceShareTarget>());
 }
 
 service::common::Result<std::vector<auth::ResourceAcl::Share>> normalizeShares(const ReplaceDeviceSharesBody& body) {
@@ -158,7 +143,7 @@ ruvia::task<bool> replaceResourceShares(
 
 } // namespace
 
-ruvia::task<service::common::Result<ruvia::model_boxed_array<DeviceShareItemDto>>> DeviceShareService::list(service::middleware::RequestContext& c, std::string_view deviceId) {
+ruvia::task<service::common::Result<DeviceShareItems>> DeviceShareService::list(service::middleware::RequestContext& c, std::string_view deviceId) {
     if (auto access = co_await DeviceAccessService::require(c, deviceId, DeviceAccessLevel::owner); !access) {
         co_return service::common::err(std::move(access.error()));
     }
@@ -186,10 +171,10 @@ ruvia::task<service::common::Result<ruvia::model_boxed_array<DeviceShareItemDto>
     const std::array<ruvia::borrowed_text, 3> columns{ { "id", "parent_id", "name" } };
     queryBuilder.with("current_device", currentDevice).with("ancestor_group", ancestor, { .recursive_ = true, .columns_ = columns });
     selectShares(queryBuilder, direct);
-    co_return shareItems(co_await queryBuilder.get_many<entities::DeviceShare>());
+    co_return ruvia::project_as<DeviceShareItemDto>(co_await queryBuilder.get_many<entities::DeviceShare>());
 }
 
-ruvia::task<service::common::Result<ruvia::model_boxed_array<DeviceShareTargetDto>>> DeviceShareService::targets(service::middleware::RequestContext& c, std::string_view deviceId) {
+ruvia::task<service::common::Result<DeviceShareTargets>> DeviceShareService::targets(service::middleware::RequestContext& c, std::string_view deviceId) {
     if (auto access = co_await DeviceAccessService::require(c, deviceId, DeviceAccessLevel::owner); !access) {
         co_return service::common::err(std::move(access.error()));
     }
@@ -241,7 +226,7 @@ ruvia::task<service::common::Result<void>> DeviceShareService::replace(service::
     co_return service::common::Result<void>{};
 }
 
-ruvia::task<service::common::Result<ruvia::model_boxed_array<DeviceShareItemDto>>> DeviceShareService::listGroup(service::middleware::RequestContext& c, std::string_view groupId) {
+ruvia::task<service::common::Result<DeviceShareItems>> DeviceShareService::listGroup(service::middleware::RequestContext& c, std::string_view groupId) {
     if (auto owned = co_await DeviceAccessService::requireGroupOwner(c, groupId); !owned) {
         co_return service::common::err(std::move(owned.error()));
     }
@@ -249,10 +234,10 @@ ruvia::task<service::common::Result<ruvia::model_boxed_array<DeviceShareItemDto>
     direct.where(ruvia::db_expr::table_column("s", "resource_id") == sql::text(sql::uuid(groupId)));
     auto queryBuilder = db(c).repository<service::entities::DeviceGroupEntity>().query_builder("device_share");
     selectShares(queryBuilder, direct);
-    co_return shareItems(co_await queryBuilder.get_many<entities::DeviceShare>());
+    co_return ruvia::project_as<DeviceShareItemDto>(co_await queryBuilder.get_many<entities::DeviceShare>());
 }
 
-ruvia::task<service::common::Result<ruvia::model_boxed_array<DeviceShareTargetDto>>> DeviceShareService::groupTargets(service::middleware::RequestContext& c, std::string_view groupId) {
+ruvia::task<service::common::Result<DeviceShareTargets>> DeviceShareService::groupTargets(service::middleware::RequestContext& c, std::string_view groupId) {
     if (auto owned = co_await DeviceAccessService::requireGroupOwner(c, groupId); !owned) {
         co_return service::common::err(std::move(owned.error()));
     }

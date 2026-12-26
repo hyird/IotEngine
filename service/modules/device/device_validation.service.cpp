@@ -178,7 +178,7 @@ ruvia::task<service::common::Result<void>> validateImpl(service::middleware::Req
     using Model = service::entities::ProtocolConfigEntity;
     auto relationQueryBuilder = linkProtocolQuery(transaction, linkId, configId);
     relationQueryBuilder.select({ Model::column<"protocol">("p").select(), Model::column<"config">("p").select() });
-    const auto relation = co_await relationQueryBuilder.template get_first<Model>();
+    auto relation = co_await relationQueryBuilder.template get_first<Model>();
     if (!relation) {
         co_return service::common::err(18003, "通道或设备类型不存在，或协议不一致", 400);
     }
@@ -205,8 +205,8 @@ ruvia::task<service::common::Result<void>> validateImpl(service::middleware::Req
             co_return service::common::err(mqtt.error());
         }
         try {
-            const auto values = std::move(ruvia::json_value::parse(body.template get<"parameters">()->view())).value();
-            const auto config = std::move(ruvia::json_value::parse(relation->template get<"config">())).value();
+            const auto values = body.template get<"parameters">()->template get<ruvia::json_value>().value();
+            const auto config = ruvia::json_value::parse(std::move(*relation).template take<"config">()).value();
             service::protocol::ProtocolMqttService::validateMqttDeviceValues(**mqtt, config, values);
         } catch (const std::invalid_argument& error) {
             co_return service::common::err(18002, error.what(), 400);

@@ -5,10 +5,12 @@
 #include <string_view>
 #include <utility>
 
+#include <ruvia/entity_interop.h>
 #include <ruvia/model_json.h>
 #include <ruvia/model_schema.h>
 
 #include "service/common/http/http.h"
+#include "service/entities/identity.entity.h"
 #include "service/modules/system/identity/identity.types.h"
 
 namespace service::role {
@@ -64,6 +66,9 @@ RUVIA_MODEL(RolePageDataDto, RUVIA_OPTIONAL_FIELD(list, ruvia::model_boxed_array
 
 RUVIA_MODEL(RolePageResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, RolePageDataDto));
 
-RUVIA_MODEL(RoleOptionsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, ruvia::model_boxed_array<identity::RoleOptionDto>));
+using RoleOptionView = identity::RoleOption<ruvia::model_string_view>;
+using RoleOptions = ruvia::entity_projection<RoleOptionView, ruvia::entity_rows<service::entities::RoleEntity>>;
+
+RUVIA_MODEL(RoleOptionsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, RoleOptions));
 
 } // namespace service::role

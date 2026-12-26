@@ -56,13 +56,13 @@ bool sl651ElementValid(const Sl651Element& element) {
         const auto offset = position ? kSl651ByteOffset.value(*position) : std::nullopt;
         return offset && *length >= 1 && *offset + *length <= 8388608;
     }
-    const auto guide = position ? position->get<ruvia::model_string>() : std::nullopt;
+    const auto guide = position ? position->get<std::string>() : std::nullopt;
     std::array<std::byte, 3> bytes{};
-    if (!guide || (guide->view().size() != 4 && guide->view().size() != 6) || !ruvia::decode_hex(guide->view(), bytes)) {
+    if (!guide || (guide->size() != 4 && guide->size() != 6) || !ruvia::decode_hex(*guide, bytes)) {
         return false;
     }
     const auto lead = std::to_integer<unsigned>(bytes.front());
-    if ((lead == 0xFF) != (guide->view().size() == 6)) {
+    if ((lead == 0xFF) != (guide->size() == 6)) {
         return false;
     }
     const auto definition = std::to_integer<unsigned>(bytes[lead == 0xFF ? 2 : 1]);

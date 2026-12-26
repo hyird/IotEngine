@@ -181,7 +181,7 @@ std::string Checkpoint::encode() const {
         return "{}";
     }
     persistence::StoredCalculation stored;
-    stored.set<"plan">(program_->configuration).set<"trigger">(trigger_->clone()).set<"state">(ruvia::json_value::parse(StateCodec::encode(state_)).value());
+    stored.set<"plan">(program_->configuration).set<"trigger">(trigger_->clone()).set<"state">(StateCodec::encodeValue(state_));
     return ruvia::to_json(stored);
 }
 

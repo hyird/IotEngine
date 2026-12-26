@@ -151,12 +151,7 @@ class JsonNumericText final {
         if (value.is_number()) {
             return canonical(value.view());
         }
-        if (strings && value.is_string()) {
-            if (const auto decoded = value.get<ruvia::model_string>()) {
-                return std::string(decoded->view());
-            }
-        }
-        return std::nullopt;
+        return strings ? value.get<std::string>() : std::nullopt;
     }
 
     // 两个规范十进制文本的精确比较。
@@ -268,7 +263,7 @@ struct HexText {
 // pointVisibility：点位 UUID 到布尔值的映射。
 inline bool pointVisibilityValid(const ruvia::json_value& visibility) {
     return visibility.is_object() && visibility.for_each_field([](std::string_view id, const ruvia::json_value& visible) {
-        return ruvia::uuid::try_parse(id) && (visible.view() == "true" || visible.view() == "false");
+        return ruvia::uuid::try_parse(id) && visible.is_boolean();
     });
 }
 
@@ -359,7 +354,7 @@ inline bool isValidDeviceParameterName(std::string_view name) {
 
 inline bool deviceParameterValueMatches(std::string_view type, const ruvia::json_value& value) {
     return value.is_null() || type == "JSON" ||
-        (type == "STRING" && value.get<ruvia::model_string>().has_value()) ||
+        (type == "STRING" && value.get<std::string>().has_value()) ||
         (type == "DOUBLE" && value.get<double>().has_value()) ||
         (type == "BOOL" && value.get<bool>().has_value());
 }

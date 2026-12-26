@@ -79,12 +79,12 @@ ruvia::task<service::common::Result<ruvia::model_boxed_array<VpnDesktopDevice>>>
         queryBuilder.and_where(((netOwner || netGrant) || edgeOwner) || edgeGrant);
     }
     queryBuilder.order_by(ruvia::db_expr::coalesce({ service::entities::EdgeNodeEntity::column<"name">("edge").to_expr(), ruvia::db_expr::value("") })).add_order_by(service::entities::EdgeNodeEntity::column<"id">("edge").asc());
-    const auto rows = co_await queryBuilder.get_many<entities::DesktopDevice>();
+    auto rows = co_await queryBuilder.get_many<entities::DesktopDevice>();
     ruvia::model_boxed_array<VpnDesktopDevice> result;
     result.reserve(rows.size());
-    for (const auto& row : rows) {
-        auto& device = result.emplace_back(ruvia::from_entity<VpnDesktopDevice>(row));
-        device.set<"online">(edge.connected(row.get<"id">()));
+    for (auto& row : rows) {
+        auto& device = result.emplace_back(ruvia::from_entity<VpnDesktopDevice>(std::move(row)));
+        device.set<"online">(edge.connected(device.get<"id">().view()));
     }
     co_return result;
 }

@@ -23,11 +23,6 @@
 #include "service/infra/redis/commands.h"
 
 namespace service::edge::acquisition {
-namespace {
-
-RUVIA_MODEL(ExternalIoKind, RUVIA_REQUIRED_FIELD(kind, ruvia::model_string));
-
-} // namespace
 
 pb::TelemetryRecord TelemetryUploads::assemble(const std::vector<pb::TelemetryRecord>& parts) {
     if (parts.empty() || parts.size() > 256) {
@@ -181,9 +176,8 @@ SampleDecoder::ExternalIo SampleDecoder::compileExternalIo(const std::string& de
     }
     // AI 在线上固定以 mA 传输，入库沿用方案配置的单位。
     (void)service::configuration::visitExternalIoPoints(*config, [&](std::string_view id, const ruvia::json_value& point) {
-        const auto kind = point.get<ExternalIoKind>();
         const auto bound = result.points.find(id);
-        if (bound != result.points.end() && kind && kind->get<"kind">().view() == "AI") {
+        if (bound != result.points.end() && point.get<std::string>("kind").take_value() == "AI") {
             bound->second.unit = service::configuration::externalIoUnit(point, true);
         }
     });

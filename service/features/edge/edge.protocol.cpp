@@ -1,6 +1,5 @@
 #include "service/features/edge/edge.protocol.h"
 
-#include <charconv>
 #include <cmath>
 #include <utility>
 
@@ -21,37 +20,22 @@ ruvia::json_value decimalValue(std::string_view text) {
     return std::move(*number);
 }
 
-template <typename Int>
-ruvia::json_value integerJsonValue(Int value) {
-    char buffer[32];
-    const auto [end, ec] = std::to_chars(buffer, buffer + sizeof(buffer), value);
-    if (ec != std::errc{}) {
-        return ruvia::json_value::parse(ruvia::to_json(value)).value();
-    }
-    return ruvia::json_value::parse(std::string(buffer, static_cast<std::size_t>(end - buffer))).value();
-}
-
 ruvia::json_value projectedScalar(const pb::ScalarValue& value, bool nativeBoolean) {
-    static const auto kTrue = ruvia::json_value::parse("true").value();
-    static const auto kFalse = ruvia::json_value::parse("false").value();
-    static const auto kOne = ruvia::json_value::parse("1").value();
-    static const auto kZero = ruvia::json_value::parse("0").value();
     switch (value.value_case()) {
         case pb::ScalarValue::kBoolValue:
-            return nativeBoolean ? (value.bool_value() ? kTrue.clone() : kFalse.clone())
-                                 : (value.bool_value() ? kOne.clone() : kZero.clone());
+            return nativeBoolean ? ruvia::json_value::from(value.bool_value()) : ruvia::json_value::from(value.bool_value() ? 1 : 0);
         case pb::ScalarValue::kSignedValue:
-            return integerJsonValue(value.signed_value());
+            return ruvia::json_value::from(value.signed_value());
         case pb::ScalarValue::kUnsignedValue:
-            return integerJsonValue(value.unsigned_value());
+            return ruvia::json_value::from(value.unsigned_value());
         case pb::ScalarValue::kDoubleValue:
-            return ruvia::json_value::parse(ruvia::to_json(value.double_value())).value();
+            return ruvia::json_value::from(value.double_value());
         case pb::ScalarValue::kStringValue:
-            return ruvia::json_value::parse(ruvia::to_json(ruvia::model_string(value.string_value()))).value();
+            return ruvia::json_value::from(value.string_value());
         case pb::ScalarValue::kDecimalValue:
             return decimalValue(value.decimal_value());
         case pb::ScalarValue::kBytesValue:
-            return ruvia::json_value::parse(ruvia::to_json(ruvia::model_string(ruvia::encode_lower_hex(value.bytes_value())))).value();
+            return ruvia::json_value::from(ruvia::encode_lower_hex(value.bytes_value()));
         default:
             return {};
     }
@@ -81,7 +65,7 @@ ruvia::json_value projectedValue(pb::Protocol protocol, const pb::TelemetryValue
     } else {
         throw std::runtime_error("unsupported edge binary encoding");
     }
-    return ruvia::json_value::parse(ruvia::to_json(ruvia::model_string(std::move(decoded)))).value();
+    return ruvia::json_value::from(decoded);
 }
 
 } // namespace

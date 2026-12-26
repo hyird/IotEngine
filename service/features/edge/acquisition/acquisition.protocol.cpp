@@ -40,13 +40,9 @@ std::uint16_t le16(std::span<const std::uint8_t> wire, std::size_t offset) {
 // 不同分片顺序重放时也必须得到同一布局。
 using OrderedPoints = std::map<std::string, message::ReportedPoint>;
 
-message::ReportedPoint decodedPoint(const collector::ElementDefinition& point, std::string value) {
-    auto scalar = ruvia::json_value::parse(std::move(value));
-    if (!scalar) {
-        throw std::invalid_argument("invalid decoded acquisition value");
-    }
+message::ReportedPoint decodedPoint(const collector::ElementDefinition& point, ruvia::json_value value) {
     message::ReportedPoint decoded;
-    decoded.set<"name">(point.name).set<"unit">(point.unit).set<"value">(std::move(*scalar));
+    decoded.set<"name">(point.name).set<"unit">(point.unit).set<"value">(std::move(value));
     return decoded;
 }
 

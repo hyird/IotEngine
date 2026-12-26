@@ -307,7 +307,7 @@ std::optional<ruvia::json_value> SynchronizationProcessor::capture(std::string_v
     if (sources.empty()) {
         return std::nullopt;
     }
-    return ruvia::json_value::parse(ruvia::to_json(sources)).value();
+    return ruvia::json_value::from(sources);
 }
 
 void SynchronizationProcessor::compare(const std::shared_ptr<const RouteDefinition>& definition, SourceQueue::Candidate value, SubmissionWindow::Time now) {

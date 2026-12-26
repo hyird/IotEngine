@@ -43,11 +43,18 @@ std::vector<std::string> jsonFieldSegments(std::string_view path) {
     return result;
 }
 
-std::optional<ruvia::json_value> jsonField(const ruvia::json_value& root, std::string_view path) {
-    std::optional<ruvia::json_value> result;
-    visitJsonField(root, path, [&](const ruvia::json_value& value) {
-        result.emplace(value.clone());
-    });
+std::string jsonPointerKey(std::string_view key) {
+    std::string result{ "/" };
+    result.reserve(key.size() + 1);
+    for (const auto ch : key) {
+        if (ch == '~') {
+            result += "~0";
+        } else if (ch == '/') {
+            result += "~1";
+        } else {
+            result += ch;
+        }
+    }
     return result;
 }
 
@@ -55,7 +62,7 @@ JsonValueTemplate::JsonValueTemplate(std::string_view input, const Tokens& allow
     if (input.empty() || input.size() > maxBytes) {
         throw std::invalid_argument("JSON 模板字节长度无效");
     }
-    const auto root = ruvia::json_value::parse(input);
+    const auto root = ruvia::json_value_view::parse(input);
     if (!root.has_value() || !root.value().is_object()) {
         throw std::invalid_argument("JSON 模板根节点必须是对象");
     }
@@ -63,10 +70,12 @@ JsonValueTemplate::JsonValueTemplate(std::string_view input, const Tokens& allow
 }
 
 std::string JsonValueTemplate::render(const Values& values) const {
-    return ruvia::to_json(renderObject(root_, values));
+    std::string output;
+    appendValue(output, root_, values);
+    return output;
 }
 
-JsonValueTemplate::Node JsonValueTemplate::parse(const ruvia::json_value& raw, const Tokens& allowed, const Tokens& sparse, bool unique, unsigned depth, unsigned maxDepth, const Tokens& prefixes) {
+JsonValueTemplate::Node JsonValueTemplate::parse(const ruvia::json_value_view& raw, const Tokens& allowed, const Tokens& sparse, bool unique, unsigned depth, unsigned maxDepth, const Tokens& prefixes) {
     if (depth > maxDepth) {
         throw std::invalid_argument("JSON 模板嵌套层数过多");
     }
@@ -74,7 +83,7 @@ JsonValueTemplate::Node JsonValueTemplate::parse(const ruvia::json_value& raw, c
     if (raw.is_object()) {
         node.kind = Node::Kind::Object;
         Tokens keys;
-        (void)raw.for_each_field([&](std::string_view key, const ruvia::json_value& child) {
+        (void)raw.for_each_field([&](std::string_view key, const ruvia::json_value_view& child) {
             if (!keys.emplace(key).second) {
                 throw std::invalid_argument("JSON 模板对象键重复");
             }
@@ -83,69 +92,73 @@ JsonValueTemplate::Node JsonValueTemplate::parse(const ruvia::json_value& raw, c
         });
     } else if (raw.is_array()) {
         node.kind = Node::Kind::Array;
-        (void)raw.for_each_element([&](const ruvia::json_value& child) {
+        (void)raw.for_each_element([&](const ruvia::json_value_view& child) {
             node.elements.push_back(parse(child, allowed, sparse, unique, depth + 1, maxDepth, prefixes));
             return true;
         });
-    } else if (const auto text = raw.get<ruvia::model_string>(); text && text->view().starts_with('$')) {
-        const auto token = text->view();
+    } else if (auto text = raw.get<std::string>(); text && text->starts_with('$')) {
+        const auto& token = *text;
         const bool named = std::any_of(prefixes.begin(), prefixes.end(), [&](const auto& prefix) {
             return token.starts_with(prefix) && token.size() > prefix.size();
         });
         if (!allowed.contains(token) && !named) {
-            throw std::invalid_argument("JSON 模板包含未知占位符: " + std::string(token));
+            throw std::invalid_argument("JSON 模板包含未知占位符: " + token);
         }
         if (!references_.emplace(token).second && unique) {
             throw std::invalid_argument("JSON 模板占位符重复");
         }
         node.kind = Node::Kind::Token;
-        node.value = token;
         node.sparse = sparse.contains(token);
+        node.value = std::move(*text);
     } else {
         node.value = raw.view();
     }
     return node;
 }
 
-ruvia::model_map<ruvia::json_value> JsonValueTemplate::renderObject(const Node& node, const Values& values) {
-    ruvia::model_map<ruvia::json_value> result;
-    result.reserve(node.members.size());
-    for (const auto& [key, child] : node.members) {
-        if (child.kind == Node::Kind::Token && child.sparse && !values.contains(child.value)) {
-            continue;
-        }
-        result.insert_or_assign(key, renderValue(child, values));
-    }
-    return result;
-}
-
-ruvia::json_value JsonValueTemplate::renderValue(const Node& node, const Values& values) {
+void JsonValueTemplate::appendValue(std::string& output, const Node& node, const Values& values) {
     switch (node.kind) {
         case Node::Kind::Scalar:
-            return ruvia::json_value::parse(node.value).value();
+            // 编译时已校验的字面量，保留数值及转义原文。
+            output += node.value;
+            break;
         case Node::Kind::Token: {
             const auto value = values.find(node.value);
             if (value == values.end()) {
                 throw std::invalid_argument("JSON 模板占位符缺少值: " + node.value);
             }
-            auto parsed = ruvia::json_value::parse(value->second);
-            if (!parsed) {
-                throw std::invalid_argument("JSON 模板占位符的值无效: " + node.value);
-            }
-            return std::move(*parsed);
+            ruvia::append_json(output, value->second);
+            break;
         }
-        case Node::Kind::Object:
-            return ruvia::json_value::parse(ruvia::to_json(renderObject(node, values))).value();
-        case Node::Kind::Array: {
-            ruvia::model_array<ruvia::json_value> items;
-            items.reserve(node.elements.size());
-            for (const auto& child : node.elements) {
-                items.push_back(renderValue(child, values));
+        case Node::Kind::Object: {
+            output += '{';
+            bool first = true;
+            for (const auto& [key, child] : node.members) {
+                if (child.sparse && !values.contains(child.value)) {
+                    continue;
+                }
+                if (!first) {
+                    output += ',';
+                }
+                first = false;
+                ruvia::append_json_string(output, key);
+                output += ':';
+                appendValue(output, child, values);
             }
-            return ruvia::json_value::parse(ruvia::to_json(items)).value();
+            output += '}';
+            break;
         }
+        case Node::Kind::Array:
+            output += '[';
+            for (std::size_t i = 0; i < node.elements.size(); ++i) {
+                if (i) {
+                    output += ',';
+                }
+                appendValue(output, node.elements[i], values);
+            }
+            output += ']';
+            break;
     }
-    throw std::invalid_argument("JSON 模板节点无效");
 }
 
 } // namespace service::utils

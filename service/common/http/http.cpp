@@ -37,10 +37,6 @@ DomainError DomainError::internal(std::string_view text, std::int64_t errorCode)
     return of(errorCode, text, 500);
 }
 
-ruvia::http_error_value resolveError(const ruvia::context&, ruvia::http_error_view fallback) {
-    return fallback.to_owned();
-}
-
 Result<Page> tryNormalizePage(std::int64_t page, std::int64_t pageSize, std::int64_t maxPageSize) {
     Page result;
     result.page = (std::max)(std::int64_t{ 1 }, page);

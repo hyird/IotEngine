@@ -143,11 +143,11 @@ service::common::Result<LinkTargetService::MqttClients> LinkTargetService::valid
     return clients;
 }
 
-LinkEndpointDto LinkTargetService::readEndpoint(const entities::LinkDetails& row, const common::CollectorLink& runtime) {
+LinkEndpointDto LinkTargetService::readEndpoint(std::string_view execution, std::string_view json, const common::CollectorLink& runtime) {
     LinkEndpointDto endpoint{};
     auto& targets = endpoint.ensure<"targets">();
-    if (row.get<"execution">() == "edge") {
-        const auto settings = ruvia::parse_json<LinkEndpointBody>(row.get<"endpoint">()).value();
+    if (execution == "edge") {
+        const auto settings = ruvia::parse_json<LinkEndpointBody>(json).value();
         endpoint.set<"mode">(settings.get<"mode">() ? settings.get<"mode">()->view() : std::string_view{})
             .set<"ip">(settings.get<"ip">() ? settings.get<"ip">()->view() : std::string_view{})
             .set<"port">(settings.get<"port">().value_or(0))
@@ -159,7 +159,7 @@ LinkEndpointDto LinkTargetService::readEndpoint(const entities::LinkDetails& row
             .set<"parity">(settings.get<"parity">() ? settings.get<"parity">()->view() : std::string_view("none"))
             .set<"rs485">(settings.get<"rs485">().value_or(false));
     } else {
-        auto settings = parseCollectorEndpoint(row.get<"endpoint">());
+        auto settings = parseCollectorEndpoint(json);
         endpoint.set<"mode">(std::move(settings).take<"mode">())
             .set<"ip">(std::move(settings).take<"ip">())
             .set<"port">(settings.get<"port">());

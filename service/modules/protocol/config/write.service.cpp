@@ -33,7 +33,7 @@ ruvia::task<service::common::Result<std::string>> ownedProtocol(middleware::Requ
         }
         return query.get_first();
     };
-    const auto existing = co_await (transaction ? loadOwner(*transaction) : loadOwner(db(c)));
+    auto existing = co_await (transaction ? loadOwner(*transaction) : loadOwner(db(c)));
     if (!existing) {
         co_return common::err(kNotFoundErrorCode, "协议配置不存在", 404);
     }
@@ -51,7 +51,7 @@ ruvia::task<service::common::Result<std::string>> ownedProtocol(middleware::Requ
             co_return common::err(kPermissionDeniedErrorCode, "只能修改或删除自己创建的协议配置", 403);
         }
     }
-    co_return existing->get<"protocol">();
+    co_return std::move(*existing).take<"protocol">();
 }
 
 service::common::Result<void> validateNewConfig(middleware::RequestContext& c, std::string_view protocol, const ruvia::json_value& config) {

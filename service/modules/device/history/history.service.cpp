@@ -139,11 +139,11 @@ void selectRecords(ruvia::db_query_builder<Frame>& query, const HistoryRange& ra
     }
 }
 
-void append(ruvia::model_boxed_array<HistoryRecordDto>& list, const HistoryRecord& record) {
+void append(ruvia::model_boxed_array<HistoryRecordDto>& list, HistoryRecord& record) {
     const auto& frame = *record.frame;
     const auto& layout = *frame.layout;
     auto& item = list.emplace_back();
-    item.set<"id">(frame.id).set<"protocol">(layout.protocol).set<"reportTime">(record.reportTime).set<"source">(layout.source).set<"rawPayloadHex">(ruvia::json_value::parse(record.rawPayloads).value());
+    item.set<"id">(frame.id).set<"protocol">(layout.protocol).set<"reportTime">(record.reportTime).set<"source">(layout.source).set<"rawPayloadHex">(ruvia::json_value::parse(std::move(record.rawPayloads)).value());
     if (layout.functionCode.empty()) {
         item.set_null<"functionCode">();
     } else {
@@ -174,7 +174,7 @@ ruvia::task<service::common::Result<HistoryPageDto>> readPage(ruvia::db_executor
     const auto total = co_await DeviceHistoryService::count(database, range);
     HistoryPageDto result;
     auto& list = result.ensure<"list">();
-    for (const auto& record : co_await DeviceHistoryService::records(database, range, window, &reader)) {
+    for (auto& record : co_await DeviceHistoryService::records(database, range, window, &reader)) {
         append(list, record);
     }
     result.set<"total">(total).set<"page">(page->page).set<"pageSize">(page->pageSize).set<"totalPages">((total + page->pageSize - 1) / page->pageSize);
@@ -195,7 +195,7 @@ ruvia::task<service::common::Result<HistoryPageDto>> readRange(ruvia::db_executo
     bool more = total > 0;
     while (more) {
         auto records = co_await DeviceHistoryService::records(database, range, window, &reader);
-        for (const auto& record : records) {
+        for (auto& record : records) {
             append(list, record);
         }
         more = records.size() == static_cast<std::size_t>(kRangeChunk);

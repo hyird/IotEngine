@@ -68,31 +68,31 @@ inline std::uint64_t be64(std::span<const std::uint8_t> bytes) {
     return register_value::readBe64(bytes);
 }
 
-inline std::optional<std::string> decodeJson(std::span<const std::uint8_t> bytes, const ElementDefinition& element) {
+inline std::optional<ruvia::json_value> decodeJson(std::span<const std::uint8_t> bytes, const ElementDefinition& element) {
     if (element.dataType == "BOOL") {
         if (bytes.empty()) {
             return std::nullopt;
         }
         const auto bit = static_cast<unsigned>(std::clamp<std::int64_t>(element.startBit, 0, 7));
-        return ruvia::to_json((bytes[0] & (1U << bit)) != 0 ? 1 : 0);
+        return ruvia::json_value::from((bytes[0] & (1U << bit)) != 0 ? 1 : 0);
     }
     if ((element.dataType == "BYTE" || element.dataType == "UINT8") && !bytes.empty()) {
-        return ruvia::to_json(bytes[0]);
+        return ruvia::json_value::from(bytes[0]);
     }
     if (element.dataType == "INT8" && !bytes.empty()) {
-        return ruvia::to_json(static_cast<std::int8_t>(bytes[0]));
+        return ruvia::json_value::from(static_cast<std::int8_t>(bytes[0]));
     }
     if ((element.dataType == "WORD" || element.dataType == "UINT16") && bytes.size() >= 2) {
-        return ruvia::to_json(be16(bytes, 0));
+        return ruvia::json_value::from(be16(bytes, 0));
     }
     if (element.dataType == "INT16" && bytes.size() >= 2) {
-        return ruvia::to_json(static_cast<std::int16_t>(be16(bytes, 0)));
+        return ruvia::json_value::from(static_cast<std::int16_t>(be16(bytes, 0)));
     }
     if ((element.dataType == "DWORD" || element.dataType == "UINT32") && bytes.size() >= 4) {
-        return ruvia::to_json(be32(bytes));
+        return ruvia::json_value::from(be32(bytes));
     }
     if (element.dataType == "INT32" && bytes.size() >= 4) {
-        return ruvia::to_json(static_cast<std::int32_t>(be32(bytes)));
+        return ruvia::json_value::from(static_cast<std::int32_t>(be32(bytes)));
     }
     if ((element.dataType == "REAL" || element.dataType == "FLOAT" ||
          element.dataType == "FLOAT32") &&
@@ -104,7 +104,7 @@ inline std::optional<std::string> decodeJson(std::span<const std::uint8_t> bytes
     }
     if (element.dataType == "STRING" && !bytes.empty()) {
         const std::string_view value(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        return ruvia::to_json(ruvia::model_string(value.substr(0, value.find('\0'))));
+        return ruvia::json_value::from(value.substr(0, value.find('\0')));
     }
     return std::nullopt;
 }

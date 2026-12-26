@@ -116,7 +116,7 @@ ruvia::task<service::common::Result<UserPageDataDto>> UserService::list(
     co_return result;
 }
 
-ruvia::task<ruvia::model_boxed_array<identity::UserOptionDto>> UserService::options(
+ruvia::task<identity::UserOptions> UserService::options(
     ruvia::db_executor database,
     std::optional<std::string_view> keyword
 ) {

@@ -1,10 +1,12 @@
 #pragma once
 #include <cstdint>
 
-#include <ruvia/model_containers.h>
+#include <ruvia/entity_interop.h>
 #include <ruvia/model_schema.h>
 
 #include "service/common/types/uuid.h"
+#include "service/entities/identity.entity.h"
+#include "service/modules/system/dept/dept.entity.h"
 
 namespace service::dept {
 
@@ -19,14 +21,17 @@ RUVIA_MODEL(DeptListQuery, RUVIA_OPTIONAL_FIELD(page, std::int64_t, decltype(kDe
 
 RUVIA_MODEL(DeptIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_UUID("id 必须是 UUID")));
 
-RUVIA_MODEL(DeptOptionDto, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(parent_id, ruvia::model_string));
+RUVIA_MODEL(DeptOptionDto, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(parent_id, ruvia::model_string_view));
 
-RUVIA_MODEL(DeptItemDto, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(code, ruvia::model_string, RUVIA_OMIT_EMPTY), RUVIA_OPTIONAL_FIELD(parent_id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(parent_name, ruvia::model_string, RUVIA_OMIT_EMPTY), RUVIA_OPTIONAL_FIELD(leader_id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(leader_name, ruvia::model_string, RUVIA_OMIT_EMPTY), RUVIA_OPTIONAL_FIELD(sort_order, std::int64_t), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string), RUVIA_OPTIONAL_FIELD(created_at, ruvia::model_string), RUVIA_OPTIONAL_FIELD(updated_at, ruvia::model_string));
+RUVIA_MODEL(DeptItemDto, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(code, ruvia::model_string_view, RUVIA_OMIT_EMPTY), RUVIA_OPTIONAL_FIELD(parent_id, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(parent_name, ruvia::model_string_view, RUVIA_OMIT_EMPTY), RUVIA_OPTIONAL_FIELD(leader_id, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(leader_name, ruvia::model_string_view, RUVIA_OMIT_EMPTY), RUVIA_OPTIONAL_FIELD(sort_order, std::int64_t), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(created_at, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(updated_at, ruvia::model_string_view));
 
-RUVIA_MODEL(DeptPageDataDto, RUVIA_OPTIONAL_FIELD(list, ruvia::model_boxed_array<DeptItemDto>), RUVIA_OPTIONAL_FIELD(total, std::int64_t), RUVIA_OPTIONAL_FIELD(page, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("pageSize", pageSize, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("totalPages", totalPages, std::int64_t));
+using DeptOptions = ruvia::entity_projection<DeptOptionDto, ruvia::entity_rows<service::entities::DeptEntity>>;
+using DeptItems = ruvia::entity_projection<DeptItemDto, ruvia::entity_rows<entities::DepartmentDetails>>;
+
+RUVIA_MODEL(DeptPageDataDto, RUVIA_OPTIONAL_FIELD(list, DeptItems), RUVIA_OPTIONAL_FIELD(total, std::int64_t), RUVIA_OPTIONAL_FIELD(page, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("pageSize", pageSize, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("totalPages", totalPages, std::int64_t));
 
 RUVIA_MODEL(DeptPageResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, DeptPageDataDto));
 
-RUVIA_MODEL(DeptOptionsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, ruvia::model_boxed_array<DeptOptionDto>));
+RUVIA_MODEL(DeptOptionsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, DeptOptions));
 
 } // namespace service::dept

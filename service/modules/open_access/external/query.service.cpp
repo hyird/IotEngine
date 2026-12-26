@@ -130,7 +130,7 @@ ruvia::task<service::common::Result<ruvia::json_value>> ExternalQueryService::re
         item.set<"time">(common::utcTimestampFromMilliseconds(current->reading.frame->at));
         item.set<"value">(message::telemetry::latestPointValue(*current));
     }
-    co_return ruvia::json_value(data);
+    co_return ruvia::json_value::from(data);
 }
 
 ruvia::task<service::common::Result<std::string>> ExternalQueryService::alerts(service::middleware::RequestContext& c, const AccessSession& session) {

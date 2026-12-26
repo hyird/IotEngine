@@ -942,19 +942,8 @@ auto Session::parsedAction(const ProtocolInput& input, const DeviceDefinition& d
 }
 
 auto Session::decodeValues(const DeviceDefinition& device, const ResponseFrame& frame, const RequestDescriptor& request) -> message::ReportPtr {
-    static const std::array<ruvia::json_value, 5> kFunctionCodes{
-        ruvia::json_value::parse("0").value(),
-        ruvia::json_value::parse("1").value(),
-        ruvia::json_value::parse("2").value(),
-        ruvia::json_value::parse("3").value(),
-        ruvia::json_value::parse("4").value(),
-    };
     auto report = std::make_shared<message::PointReport>();
-    report->set<"function_code">(
-        frame.functionCode < kFunctionCodes.size()
-            ? kFunctionCodes[frame.functionCode].clone()
-            : ruvia::json_value::parse(std::to_string(frame.functionCode)).value()
-    );
+    report->set<"function_code">(ruvia::json_value::from(frame.functionCode));
     auto& values = report->ensure<"values">();
     const auto data = frame.data.empty() ? std::span<const std::uint8_t>{}
                                          : std::span<const std::uint8_t>(frame.data).subspan(1);
@@ -975,7 +964,7 @@ auto Session::decodeValues(const DeviceDefinition& device, const ResponseFrame& 
             const bool set = (data[bitOffset / 8] & (1U << (bitOffset % 8))) != 0;
             values.insert_or_assign(element.id)
                 .set<"name">(element.name)
-                .set<"value">(kFunctionCodes[set ? 1U : 0U].clone())
+                .set<"value">(ruvia::json_value::from(set ? 1 : 0))
                 .set<"unit">(element.unit);
             continue;
         }
@@ -992,7 +981,7 @@ auto Session::decodeValues(const DeviceDefinition& device, const ResponseFrame& 
         }
         values.insert_or_assign(element.id)
             .set<"name">(element.name)
-            .set<"value">(ruvia::json_value::parse(std::move(*numeric)).value())
+            .set<"value">(std::move(*numeric))
             .set<"unit">(element.unit);
     }
     return report;

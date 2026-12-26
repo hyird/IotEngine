@@ -5,6 +5,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "service/features/collector/fins/fins.types.h"
@@ -206,16 +207,16 @@ class Exchange final {
         return register_value::encodeValue(element, value);
     }
 
-    std::string decode(const ElementDefinition& element, std::span<const std::uint8_t> data) const {
+    ruvia::json_value decode(const ElementDefinition& element, std::span<const std::uint8_t> data) const {
         if (data.size() != register_value::width(element.dataType)) {
             throw std::invalid_argument("fins_point_size_invalid");
         }
-        const auto result = register_value::numericJson(data, element);
+        auto result = register_value::numericJson(data, element);
         if (!result) {
             throw std::invalid_argument("fins_point_type_invalid");
         }
-        (void)command::decimal(*result, element.id);
-        return *result;
+        (void)command::decimal(result->view(), element.id);
+        return std::move(*result);
     }
 
   private:

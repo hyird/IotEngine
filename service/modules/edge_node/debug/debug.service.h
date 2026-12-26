@@ -13,9 +13,9 @@
 #include <unordered_set>
 #include <utility>
 
+#include <ruvia/async_semaphore.h>
 #include <ruvia/context.h>
 #include <ruvia/model_json.h>
-#include <ruvia/pool_lease.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 #include <ruvia/task_group.h>
@@ -154,7 +154,7 @@ class DebugConnection final {
 
     ruvia::upgraded_context& context_;
     ruvia::websocket& socket_;
-    ruvia::pool_lease_scheduler writes_;
+    ruvia::async_semaphore writes_{ 1 };
     service::infra::WakeLatch authWake_;
     service::infra::WakeLatch nodeWake_;
     ruvia::task_group tasks_;

@@ -139,11 +139,9 @@ std::optional<std::int64_t> payloadTimestamp(const PayloadScalar& value, std::st
 std::optional<PayloadScalar> PayloadRecord::field(std::string_view selector) const {
     if (json_) {
         std::optional<PayloadScalar> result;
-        visitJsonField(*json_, selector, [&](const ruvia::json_value& value) {
+        visitJsonField(*json_, selector, [&](const ruvia::json_value_view& value) {
             if (value.is_string()) {
-                if (auto text = value.get<ruvia::model_string>()) {
-                    result.emplace(std::move(*text).take_string());
-                }
+                result = value.get<std::string>();
             } else if (value.is_boolean()) {
                 result = value.get<bool>();
             } else if (value.is_number()) {
@@ -184,9 +182,9 @@ std::optional<PayloadScalar> PayloadRecord::field(std::string_view selector) con
     return std::isfinite(number) ? std::optional(PayloadScalar{ number }) : std::nullopt;
 }
 
-const ruvia::json_value& PayloadMessage::json(const char* error) & {
+const ruvia::json_value_view& PayloadMessage::json(const char* error) & {
     if (!parsed_) {
-        parsed_.emplace(ruvia::json_value::parse(input_));
+        parsed_.emplace(ruvia::json_value_view::parse(input_));
     }
     if (!*parsed_) {
         throw std::invalid_argument(error);

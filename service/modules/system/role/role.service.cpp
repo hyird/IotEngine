@@ -50,8 +50,8 @@ service::common::Result<void> collectAuthority(Authority& result, std::string_vi
     if (!parsed) {
         return service::common::err(std::move(parsed.error()));
     }
-    for (const auto& entry : *parsed) {
-        result.permissions.emplace(entry.view());
+    for (auto& entry : *parsed) {
+        result.permissions.emplace(std::move(entry).take_string());
     }
     return {};
 }
@@ -79,7 +79,7 @@ ruvia::task<service::common::Result<Authority>> loadAuthority(Database database,
     if (roles) {
         query.order_by(Role::column<"id">("r").asc());
     }
-    const auto rows = co_await query.template get_many<entities::GrantedRole>();
+    auto rows = co_await query.template get_many<entities::GrantedRole>();
     if (rows.empty()) {
         if (scope == Scope::Device) {
             co_return service::common::err(service::common::kTokenInvalidErrorCode, "用户状态无效", 401);
@@ -87,10 +87,10 @@ ruvia::task<service::common::Result<Authority>> loadAuthority(Database database,
         co_return service::common::err(service::common::kPermissionDeniedErrorCode, "无权限", 403);
     }
     Authority result;
-    result.departmentId = rows[0].template get<"department_id">();
-    result.departmentPath = rows[0].template get<"department_path">();
-    result.enabledDepartmentPath = rows[0].template get<"enabled_department_path">();
-    for (const auto& row : rows) {
+    result.departmentId = std::move(rows.front()).template take<"department_id">();
+    result.departmentPath = std::move(rows.front()).template take<"department_path">();
+    result.enabledDepartmentPath = std::move(rows.front()).template take<"enabled_department_path">();
+    for (auto& row : rows) {
         const auto& code = row.template get<"code">();
         if (code.empty()) {
             continue;
@@ -99,7 +99,7 @@ ruvia::task<service::common::Result<Authority>> loadAuthority(Database database,
             co_return service::common::err(std::move(collected.error()));
         }
         if (roles) {
-            roles->emplace_back(ruvia::from_entity<identity::RoleOptionDto>(row));
+            roles->emplace_back(ruvia::from_entity<identity::RoleOptionDto>(std::move(row)));
         }
     }
     co_return result;
@@ -255,9 +255,10 @@ ruvia::task<void> RoleService::fillAssignments(ruvia::db_executor database, ruvi
         .and_where(Role::column<"deleted_at">("r").is_null())
         .order_by(userId)
         .add_order_by(Role::column<"id">("r").asc());
-    const auto rows = co_await query.get_many<entities::UserRoleRow>();
-    for (const auto& row : rows) {
-        byId.at(row.get<"user_id">())->ensure<"roles">().emplace_back(ruvia::from_entity<identity::RoleOptionDto>(row));
+    auto rows = co_await query.get_many<entities::UserRoleRow>();
+    for (auto& row : rows) {
+        auto& roles = byId.at(row.get<"user_id">())->ensure<"roles">();
+        roles.emplace_back(ruvia::from_entity<identity::RoleOptionDto>(std::move(row)));
     }
 }
 
@@ -287,13 +288,13 @@ ruvia::task<service::common::Result<RolePageDataDto>> RoleService::list(
         .order_by(ruvia::db_expr::column(service::entities::RoleEntity::column_name<"id">()), ruvia::order_direction::desc)
         .limit(pageSize)
         .offset(paging->offset);
-    const auto [rows, count] = co_await query.get_many_and_count();
+    auto [rows, count] = co_await query.get_many_and_count();
     const auto total = static_cast<std::int64_t>(count);
 
-    ruvia::model_boxed_array<RoleItemDto> roles;
+    RolePageDataDto result;
+    auto& roles = result.ensure<"list">();
     roles.reserve(rows.size());
-    for (const auto& row : rows) {
-        auto& role = roles.emplace_back(ruvia::from_entity<RoleItemDto>(row));
+    for (auto& row : rows) {
         auto permissions = parsePermissions(row.get<"permissions">());
         if (!permissions) {
             co_return service::common::err(std::move(permissions.error()));
@@ -301,29 +302,22 @@ ruvia::task<service::common::Result<RolePageDataDto>> RoleService::list(
         std::sort(permissions->begin(), permissions->end(), [](const auto& lhs, const auto& rhs) {
             return lhs.view() < rhs.view();
         });
+        auto& role = roles.emplace_back(ruvia::from_entity<RoleItemDto>(std::move(row)));
         role.set<"permissionCodes">(std::move(*permissions));
     }
-    RolePageDataDto result;
-    result.set<"list">(std::move(roles))
-        .set<"total">(total)
+    result.set<"total">(total)
         .set<"page">(page)
         .set<"pageSize">(pageSize)
         .set<"totalPages">(total == 0 ? 0 : 1 + (total - 1) / pageSize);
     co_return result;
 }
 
-ruvia::task<ruvia::model_boxed_array<identity::RoleOptionDto>> RoleService::options(ruvia::db_executor database) {
+ruvia::task<RoleOptions> RoleService::options(ruvia::db_executor database) {
     auto query = database.repository<Role>().query_builder();
     query.select({ { "id" }, { "name" }, { "code" } })
         .where(Role::column<"status">() == "enabled" && Role::column<"deleted_at">().is_null())
         .order_by(Role::column<"id">().asc());
-    const auto rows = co_await query.get_many();
-    ruvia::model_boxed_array<identity::RoleOptionDto> result;
-    result.reserve(rows.size());
-    for (const auto& row : rows) {
-        result.emplace_back(ruvia::from_entity<identity::RoleOptionDto>(row));
-    }
-    co_return result;
+    co_return ruvia::project_as<RoleOptionView>(co_await query.get_many());
 }
 
 ruvia::task<service::common::Result<void>> RoleService::create(service::middleware::RequestContext& c, const CreateRoleBody& body) {
@@ -370,11 +364,6 @@ ruvia::task<service::common::Result<void>> RoleService::update(service::middlewa
         }
     }
 
-    Role patchTemplate;
-    ruvia::apply_model_patch(patchTemplate, body);
-    if (body.is_present<"description">() && (!body.get<"description">() || body.get<"description">()->empty())) {
-        patchTemplate.set_null<"description">();
-    }
     std::optional<std::string> nextPermissions;
     if (body.get<"permissionCodes">()) {
         auto encoded = permissionsJson(body.get<"permissionCodes">());
@@ -391,7 +380,7 @@ ruvia::task<service::common::Result<void>> RoleService::update(service::middlewa
 
     const auto outcome = co_await infra::database::commitAndNotify(
         infra::database::onRow<Role>(c, id),
-        [&c, id, &body, &patchTemplate, &nextPermissions](ruvia::db_transaction& tx) -> ruvia::task<service::common::Result<RoleUpdateOutcome>> {
+        [&c, id, &body, &nextPermissions](ruvia::db_transaction& tx) -> ruvia::task<service::common::Result<RoleUpdateOutcome>> {
             const auto vpnChanged = co_await verifyRoleChange(tx, id, c.userId, &body);
             if (!vpnChanged) {
                 co_return service::common::err(vpnChanged.error());
@@ -399,7 +388,11 @@ ruvia::task<service::common::Result<void>> RoleService::update(service::middlewa
             auto currentQuery = tx.repository<Role>().query_builder();
             currentQuery.where(Role::column<"id">() == id).and_where(Role::column<"deleted_at">().is_null());
             const auto current = co_await currentQuery.get_first();
-            auto patch = patchTemplate.clone();
+            Role patch;
+            ruvia::apply_model_patch(patch, body);
+            if (patch.has_value<"description">() && patch.get<"description">().empty()) {
+                patch.set_null<"description">();
+            }
             if (current) {
                 service::common::discardUnchangedColumns(patch, *current);
             }

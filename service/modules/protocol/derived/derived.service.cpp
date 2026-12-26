@@ -234,18 +234,18 @@ service::common::Result<bool> ProtocolDerivedService::validateDerivedPoints(cons
 }
 
 ruvia::task<std::optional<ProtocolDerivedService::EdgeDerivedGap>> ProtocolDerivedService::deviceEdgeDerivedGap(const common::DerivedPointPort& derived, ruvia::db_transaction& transaction, std::string_view deviceId) {
-    const auto rows = co_await edgeDerivedDevices(transaction, deviceId, {});
-    for (const auto& row : rows) {
-        auto points = derived.decode(std::move(ruvia::json_value::parse(row.get<"primary_config">())).value());
-        const auto append = [&](std::string_view config) {
-            auto more = derived.decode(std::move(ruvia::json_value::parse(config)).value());
+    auto rows = co_await edgeDerivedDevices(transaction, deviceId, {});
+    for (auto& row : rows) {
+        auto points = derived.decode(ruvia::json_value::parse(std::move(row).take<"primary_config">()).value());
+        const auto append = [&](std::string config) {
+            auto more = derived.decode(ruvia::json_value::parse(std::move(config)).value());
             points.insert(points.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
         };
         if (!row.is_null<"io_id">() && row.get<"io_id">() != row.get<"primary_id">() && !row.is_null<"io_config">()) {
-            append(row.get<"io_config">());
+            append(std::move(row).take<"io_config">());
         }
         if (!row.is_null<"derived">()) {
-            append(row.get<"derived">());
+            append(std::move(row).take<"derived">());
         }
         if (auto gap = edgeDerivedGap(derived, row, points)) {
             co_return gap;

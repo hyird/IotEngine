@@ -39,21 +39,6 @@ namespace {
 
 RUVIA_MODEL(ErrorEnvelope, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(error, service::common::ErrorResponse));
 
-class WriteSlot final {
-  public:
-    WriteSlot(ruvia::pool_lease_scheduler& scheduler, std::size_t slot) noexcept
-        : scheduler_(scheduler), slot_(slot) {}
-
-    WriteSlot(const WriteSlot&) = delete;
-    WriteSlot& operator=(const WriteSlot&) = delete;
-
-    ~WriteSlot() { scheduler_.release(slot_); }
-
-  private:
-    ruvia::pool_lease_scheduler& scheduler_;
-    std::size_t slot_;
-};
-
 service::common::Result<const service::middleware::AuthPort*> debugAuth(ruvia::upgraded_context& context) {
     const auto auth = service::middleware::authPort(context);
     if (!auth) {
@@ -112,7 +97,7 @@ ruvia::task<service::common::Result<debug::EventResult>> DebugService::authentic
 }
 
 DebugConnection::DebugConnection(ruvia::upgraded_context& context, ruvia::websocket& socket, const debug::EventRegistry<debug::EventContext>& registry)
-    : context_(context), socket_(socket), writes_(1, context.worker()), authWake_(context.worker()), nodeWake_(context.worker()), tasks_(context.worker()), stop_({ context.stop_token(), tasks_.token() }),
+    : context_(context), socket_(socket), authWake_(context.worker()), nodeWake_(context.worker()), tasks_(context.worker()), stop_({ context.stop_token(), tasks_.token() }),
       registry_(registry),
       identity_{ service::infra::nextUuidV7(context.worker_state<service::common::UuidV7State>()) } {}
 
@@ -205,12 +190,11 @@ ruvia::task<void> DebugConnection::close(ruvia::websocket_close_options options)
     try {
         // Close queues behind the active frame, never behind a cancelled reply.
         // If the Worker is stopping, run() still joins the outstanding writer.
-        const auto slot = co_await writes_.acquire();
-        (void)writes_.close();
+        const auto slot = co_await writes_.acquire(context_.worker());
+        writes_.close();
         if (!slot.has_value()) {
             co_return;
         }
-        const WriteSlot held(writes_, slot.value());
         // The protocol layer already sent Close for rejected frames (including 1009).
         if (socket_.termination() == ruvia::websocket_termination::none) {
             co_await socket_.close(options);
@@ -225,11 +209,10 @@ ruvia::task<void> DebugConnection::reply(std::string wire, ruvia::stop_token sto
     if (!stop.has_state()) {
         stop = stop_.token();
     }
-    const auto slot = co_await writes_.acquire({ .stop_token_ = stop });
+    const auto slot = co_await writes_.acquire(context_.worker(), { .stop_token_ = stop });
     if (!slot.has_value()) {
         co_return;
     }
-    const WriteSlot held(writes_, slot.value());
     // A handoff may precede cancellation but resume after it. Once started,
     // the frame must finish: passing this token to text() could abort the socket.
     if (!closing_ && !stop.stop_requested()) {

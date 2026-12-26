@@ -54,9 +54,9 @@ struct BinaryPayloadField {
 // A record borrows its token or bytes for the duration of field extraction.
 class PayloadRecord {
   public:
-    explicit PayloadRecord(const ruvia::json_value& json) : json_(&json) {}
+    explicit PayloadRecord(const ruvia::json_value_view& json) : json_(&json) {}
 
-    PayloadRecord(ruvia::json_value&&) = delete;
+    PayloadRecord(ruvia::json_value_view&&) = delete;
 
     explicit PayloadRecord(std::string_view bytes) : input_(bytes) {}
 
@@ -65,7 +65,7 @@ class PayloadRecord {
     [[nodiscard]] std::optional<PayloadScalar> field(std::string_view selector) const;
 
   private:
-    const ruvia::json_value* json_ = nullptr;
+    const ruvia::json_value_view* json_ = nullptr;
     std::string_view input_;
     std::vector<std::string_view> columns_;
 };
@@ -74,9 +74,9 @@ class PayloadRecord {
 // responses share its lazy JSON index, including the result of a failed parse.
 class PayloadMessage {
   public:
-    explicit PayloadMessage(std::string_view input) : input_(input) {}
+    explicit PayloadMessage(ruvia::borrowed_text input) : input_(input) {}
 
-    const ruvia::json_value& json(const char* error = "JSON 无效") &;
+    const ruvia::json_value_view& json(const char* error = "JSON 无效") &;
 
     template <typename Visitor>
     void visitRecords(std::string_view format, std::string_view recordsPath, std::string_view recordDelimiter, std::size_t recordLength, std::string_view delimiter, Visitor&& visitor) {
@@ -90,9 +90,9 @@ class PayloadMessage {
         };
         if (format == "json") {
             constexpr auto invalid = "JSON 无效或记录路径不存在";
-            const bool found = visitJsonField(json(invalid), recordsPath, [&](const ruvia::json_value& records) {
+            const bool found = visitJsonField(json(invalid), recordsPath, [&](const ruvia::json_value_view& records) {
                 if (records.is_array()) {
-                    (void)records.for_each_element([&](const ruvia::json_value& record) {
+                    (void)records.for_each_element([&](const ruvia::json_value_view& record) {
                         emit(PayloadRecord(record));
                         return true;
                     });
@@ -126,7 +126,7 @@ class PayloadMessage {
 
   private:
     std::string_view input_;
-    std::optional<decltype(ruvia::json_value::parse(input_))> parsed_;
+    std::optional<decltype(ruvia::json_value_view::parse(input_))> parsed_;
 };
 
 void writeBinaryPayloadField(std::string& output, std::vector<bool>& occupied, std::string_view selector, const PayloadScalar& input);

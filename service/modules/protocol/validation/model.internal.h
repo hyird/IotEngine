@@ -48,7 +48,7 @@ auto parseLastValue(const ruvia::json_value& config, bool lastValue = true) {
         })) {
         ruvia::model_map<ruvia::json_value> fields;
         overlayConfig(fields, config);
-        parsed = ruvia::parse_json<Model>(ruvia::to_json(fields));
+        parsed = ruvia::from_json<Model>(ruvia::json_value::from(fields));
     }
     return parsed;
 }

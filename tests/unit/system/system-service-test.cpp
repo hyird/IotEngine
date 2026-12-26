@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <ruvia/controller.h>
 #include <ruvia/env.h>
@@ -34,8 +35,10 @@
 #include "service/modules/alert/alert.types.h"
 #include "service/modules/system/auth/auth.controller.h"
 #include "service/modules/system/auth/auth.service.h"
+#include "service/modules/system/dept/dept.types.h"
 #include "service/modules/system/operations/operations.controller.h"
 #include "service/modules/system/role/role.types.h"
+#include "service/modules/system/user/user.types.h"
 #include "service/utils/crypto.h"
 #include "service/utils/network.h"
 #include "service/utils/text.h"
@@ -80,9 +83,7 @@ ruvia::task<service::common::Result<std::string>> probeUserSnapshot(service::mid
 }
 
 ruvia::task<ruvia::http_response> renderError(ruvia::context& c, ruvia::http_error_view info) {
-    const auto resolved = service::common::resolveError(c, info);
-    const auto body = std::string(resolved.code()) + ":" + std::string(resolved.message());
-    co_return c.text(std::string_view(body), { .status_ = resolved.status() });
+    co_return c.text(std::string(info.code()) + ":" + std::string(info.message()), { .status_ = info.status() });
 }
 
 class AuthProbeController final {
@@ -213,6 +214,24 @@ void requirePermissionRejected(std::initializer_list<std::string_view> values, s
     const auto result = service::role::permissionsJson(permissionList(values));
     require(!result.has_value(), "role permission validation accepted an invalid code");
     require(result.error().status == 400 && result.error().code == 13005 && result.error().message == message, "role permission rejection changed code or message");
+}
+
+void requirePublicOptions() {
+    const auto users = [] {
+        ruvia::entity_rows<service::entities::UserEntity> rows;
+        service::entities::UserEntity user;
+        user.set<"id">("u1").set<"username">("a\"b").set<"nickname">("").set<"password_hash">("private").set<"token_version">(7).set<"email">("private");
+        rows.push_back(std::move(user));
+        return service::common::ok<service::user::UserOptionsResponse>(ruvia::project_as<service::identity::UserOptionDto>(std::move(rows)));
+    }();
+    require(ruvia::to_json(users) == R"({"code":0,"message":"ok","data":[{"id":"u1","username":"a\"b"}]})", "user options exposed private columns or lost the public name");
+
+    ruvia::entity_rows<service::entities::RoleEntity> rows;
+    service::entities::RoleEntity role;
+    role.set<"id">("r1").set<"name">("Viewer").set<"code">("viewer").set<"permissions">(R"(["*"])").set<"description">("private");
+    rows.push_back(std::move(role));
+    const auto roles = service::common::ok<service::role::RoleOptionsResponse>(ruvia::project_as<service::role::RoleOptionView>(std::move(rows)));
+    require(ruvia::to_json(roles) == R"({"code":0,"message":"ok","data":[{"id":"r1","name":"Viewer","code":"viewer"}]})", "role options must not expose permission details");
 }
 
 void requireRolePermissionValidation() {
@@ -801,13 +820,18 @@ void requireDomainStateMachinesAndPatchDedup() {
 
     service::entities::DeptEntity current;
     current.set<"name">("研发部").set<"sort_order">(10).set_null<"code">();
+    auto changes = ruvia::parse_json<service::dept::UpdateDeptBody>(R"({"name":"研发部","sort_order":10,"code":null})");
+    require(changes.has_value(), "department update rejected an explicit null code");
+    changes->set<"status">("disabled");
     service::entities::DeptEntity patch;
-    patch.set<"name">("研发部").set<"sort_order">(10).set_null<"code">();
+    ruvia::apply_model_patch(patch, *changes);
+    require(patch.is_null<"code">() && !patch.is_set<"status">(), "department patch confused a missing field with an explicit null");
     service::common::discardUnchangedColumns(patch, current);
     require(!patch.is_dirty(), "discardUnchangedColumns left unchanged columns dirty");
-    patch.set<"name">("平台部").set<"sort_order">(10);
+    changes->set<"name">("平台部");
+    ruvia::apply_model_patch(patch, *changes);
     service::common::discardUnchangedColumns(patch, current);
-    require(patch.is_set<"name">() && !patch.is_set<"sort_order">(), "discardUnchangedColumns failed to keep changed column only");
+    require(patch.get<"name">() == "平台部" && !patch.is_set<"sort_order">(), "discardUnchangedColumns failed to keep changed column only");
 }
 
 class RequestAclProbeController final {
@@ -876,6 +900,7 @@ int main() {
     try {
         requireInjectedAuthentication();
         requireUnwiredAuthenticationFailsClosed();
+        requirePublicOptions();
         requireRolePermissionValidation();
         requireWorkerDiagnostics();
         requireAeadEncryption();

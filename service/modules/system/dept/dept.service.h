@@ -33,7 +33,7 @@ class DeptService final {
         std::optional<std::string_view> parentId
     );
 
-    static ruvia::task<ruvia::model_boxed_array<DeptOptionDto>> options(ruvia::db_executor database);
+    static ruvia::task<DeptOptions> options(ruvia::db_executor database);
 
     static ruvia::task<service::common::Result<void>> create(service::middleware::RequestContext& c, const CreateDeptBody& body);
 

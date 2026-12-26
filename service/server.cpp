@@ -224,9 +224,8 @@ ruvia::task<ruvia::http_response> handleError(
     ruvia::context& c,
     ruvia::http_error_view info
 ) {
-    const auto resolved = service::common::resolveError(c, info);
-    const auto message = resolved.message().empty() ? std::string_view("请求失败") : resolved.message();
-    co_return c.json(service::common::errorView(service::middleware::requestErrorCode(c, resolved), message), { .status_ = resolved.status() });
+    const auto message = info.message().empty() ? std::string_view("请求失败") : info.message();
+    co_return c.json(service::common::errorView(service::middleware::requestErrorCode(c, info), message), { .status_ = info.status() });
 }
 
 void startApplication(ruvia::application& app, ApplicationComponents& components) {

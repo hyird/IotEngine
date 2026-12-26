@@ -89,11 +89,10 @@ ruvia::task<ruvia::model_boxed_array<DebugAcquisitionDto>> packets(ruvia::redis_
         ruvia::model_boxed_array<DebugPacketDto> packets{};
         for (const auto& packetRow : row.array()[2].array()) {
             const auto fields = packetRow.array()[1].array();
-            std::string eventId(packetRow.array()[0].string());
             auto& packet = packets.emplace_back();
-            packet.set<"id">(eventId);
+            packet.set<"id">(packetRow.array()[0].string());
             std::string_view report;
-            ruvia::model_map<ruvia::json_value> points;
+            ruvia::model_map<ruvia::json_value_view> points;
             for (std::size_t index = 0; index + 1 < fields.size(); index += 2) {
                 const auto name = fields[index].string();
                 const auto value = fields[index + 1].string();
@@ -130,12 +129,12 @@ ruvia::task<ruvia::model_boxed_array<DebugAcquisitionDto>> packets(ruvia::redis_
                 } else if (name == "parsed_json") {
                     report = value;
                 } else if (name.starts_with(message::packet_log::kParsedValuePrefix)) {
-                    points.insert_or_assign(name.substr(message::packet_log::kParsedValuePrefix.size()), ruvia::json_value::parse(value).value());
+                    points.insert_or_assign(name.substr(message::packet_log::kParsedValuePrefix.size()), ruvia::json_value_view::parse(value).value());
                 }
             }
             if (!report.empty()) {
                 auto document = ruvia::parse_json<ruvia::model_map<ruvia::json_value>>(report).value();
-                document.insert_or_assign("values", ruvia::json_value::parse(ruvia::to_json(points)).value());
+                document.insert_or_assign("values", ruvia::json_value::from(points));
                 packet.set<"parsedJson">(ruvia::to_json(document));
             }
         }

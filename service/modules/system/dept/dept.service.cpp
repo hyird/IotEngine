@@ -52,11 +52,11 @@ ruvia::task<service::common::Result<std::string>> validateRelations(
     if (!parentId.empty()) {
         auto query = tx.repository<service::entities::DeptEntity>().query_builder();
         query.select({ { "id" }, { "materialized_path" } }).where(sql::activeId<service::entities::DeptEntity>(parentId));
-        const auto parent = co_await query.get_first();
+        auto parent = co_await query.get_first();
         if (!parent) {
             co_return service::common::err(14003, "上级部门不存在", 400);
         }
-        parentPath = parent->get<"materialized_path">();
+        parentPath = std::move(*parent).take<"materialized_path">();
         if (parentPath.size() <= 1 || parentPath.back() != '/') {
             parentPath = "/" + parent->get<"id">() + "/";
         }
@@ -155,15 +155,10 @@ ruvia::task<service::common::Result<DeptPageDataDto>> DeptService::list(
         .add_order_by(ruvia::db_expr::column(service::entities::DeptEntity::column_name<"id">()))
         .limit(pageSize)
         .offset(paging->offset);
-    const auto [rows, count] = co_await query.get_many_and_count<entities::DepartmentDetails>();
+    auto [rows, count] = co_await query.get_many_and_count<entities::DepartmentDetails>();
     const auto total = static_cast<std::int64_t>(count);
-    ruvia::model_boxed_array<DeptItemDto> departments;
-    departments.reserve(rows.size());
-    for (const auto& row : rows) {
-        departments.emplace_back(ruvia::from_entity<DeptItemDto>(row));
-    }
     DeptPageDataDto result;
-    result.set<"list">(std::move(departments))
+    result.set<"list">(ruvia::project_as<DeptItemDto>(std::move(rows)))
         .set<"total">(total)
         .set<"page">(page)
         .set<"pageSize">(pageSize)
@@ -171,20 +166,14 @@ ruvia::task<service::common::Result<DeptPageDataDto>> DeptService::list(
     co_return result;
 }
 
-ruvia::task<ruvia::model_boxed_array<DeptOptionDto>> DeptService::options(ruvia::db_executor database) {
+ruvia::task<DeptOptions> DeptService::options(ruvia::db_executor database) {
     using service::entities::DeptEntity;
     auto query = database.repository<service::entities::DeptEntity>().query_builder();
     query.select({ { "id" }, { "name" }, service::entities::DeptEntity::column<"parent_id">().coalesce_text() })
         .where(service::entities::DeptEntity::column<"deleted_at">().is_null())
         .order_by(service::entities::DeptEntity::column<"sort_order">().asc())
         .add_order_by(service::entities::DeptEntity::column<"id">().asc());
-    const auto rows = co_await query.get_many();
-    ruvia::model_boxed_array<DeptOptionDto> result;
-    result.reserve(rows.size());
-    for (const auto& row : rows) {
-        result.emplace_back(ruvia::from_entity<DeptOptionDto>(row));
-    }
-    co_return result;
+    co_return ruvia::project_as<DeptOptionDto>(co_await query.get_many());
 }
 
 ruvia::task<service::common::Result<void>> DeptService::create(service::middleware::RequestContext& c, const CreateDeptBody& body) {
@@ -252,7 +241,7 @@ ruvia::task<service::common::Result<void>> DeptService::update(service::middlewa
                 co_return service::common::err(14001, "部门不存在", 404);
             }
             const std::string oldPath = [&] {
-                const auto raw = std::string(current->get<"materialized_path">());
+                const auto& raw = current->get<"materialized_path">();
                 return raw.size() > 1 && raw.back() == '/' ? raw : "/" + current->get<"id">() + "/";
             }();
 

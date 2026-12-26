@@ -1,14 +1,12 @@
 #include "service/modules/link/query/query.service.h"
 
 #include <optional>
-#include <span>
 #include <utility>
 
 #include <ruvia/db_entity_codec.h>
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
-#include <ruvia/entity_interop.h>
 
 #include "service/common/collector/collector.port.h"
 #include "service/common/database/expression.h"
@@ -101,18 +99,29 @@ ruvia::task<service::common::Result<std::optional<service::auth::AclActor>>> rea
     co_return std::optional<service::auth::AclActor>(std::move(*actor));
 }
 
-service::common::Result<void> fillMany(service::middleware::RequestContext& c, ruvia::model_boxed_array<LinkItemDto>& out, std::span<const entities::LinkDetails> rows) {
+service::common::Result<void> fillMany(service::middleware::RequestContext& c, ruvia::model_boxed_array<LinkItemDto>& out, const ruvia::db_rows& rows) {
     const auto collector = common::tryPort<common::CollectorPort>(c, "Collector port is not registered");
     if (!collector) {
         return service::common::err(collector.error());
     }
     out.reserve(rows.size());
-    for (const auto& row : rows) {
+    // 原始 endpoint 包含密文，只在回调内读取，输出保留脱敏后的配置。
+    rows.for_each_borrowed<entities::LinkDetails>([&](const ruvia::db_projection_view<entities::LinkDetails>& row) {
         const auto runtime = (*collector)->link(row.get<"id">());
-        auto& item = out.emplace_back(ruvia::from_entity<LinkItemDto>(row));
-        item.set<"runtime">(LinkRuntimeService::describe(runtime));
-        item.set<"endpointConfig">(LinkTargetService::readEndpoint(row, runtime));
-    }
+        out.emplace_back()
+            .set<"id">(row.get<"id">())
+            .set<"name">(row.get<"name">())
+            .set<"protocol">(row.get<"protocol">())
+            .set<"status">(row.get<"status">())
+            .set<"created_by">(row.get<"created_by">())
+            .set<"created_at">(row.get<"created_at">())
+            .set<"updated_at">(row.get<"updated_at">())
+            .set<"execution">(row.get<"execution">())
+            .set<"edge_node_id">(row.get<"edge_node_id">())
+            .set<"debug_enabled">(row.get<"debug_enabled">())
+            .set<"runtime">(LinkRuntimeService::describe(runtime))
+            .set<"endpointConfig">(LinkTargetService::readEndpoint(row.get<"execution">(), row.get<"endpoint">(), runtime));
+    });
     return {};
 }
 
@@ -164,8 +173,7 @@ ruvia::task<service::common::Result<LinkPageDataDto>> LinkQueryService::list(ser
     const auto total = ruvia::decode_db_row<entities::LinkPageCount>(resultRows.front()).take<"total">();
     ruvia::model_boxed_array<LinkItemDto> links{};
     if (total > offset) {
-        const auto rows = ruvia::decode_db_rows<entities::LinkDetails>(resultRows);
-        if (auto filled = fillMany(c, links, rows); !filled) {
+        if (auto filled = fillMany(c, links, resultRows); !filled) {
             co_return service::common::err(std::move(filled.error()));
         }
     }
@@ -191,7 +199,7 @@ ruvia::task<service::common::Result<ruvia::model_boxed_array<LinkItemDto>>> Link
     auto query = linkSelect(db(c).with_statement_policy(ruvia::db_statement_policy::unnamed_one_shot));
     applyFilters(query, filter, *scope);
     query.and_where(service::entities::LinkEntity::column<"id">().in(values));
-    const auto rows = co_await query.get_many<entities::LinkDetails>();
+    const auto rows = co_await query.get_raw_many();
     if (auto filled = fillMany(c, links, rows); !filled) {
         co_return service::common::err(std::move(filled.error()));
     }
@@ -214,16 +222,20 @@ ruvia::task<std::vector<std::string>> LinkQueryService::linksOfDevices(
 ruvia::task<service::common::Result<LinkItemDto>> LinkQueryService::detail(service::middleware::RequestContext& c, std::string_view id) {
     auto query = linkSelect(db(c));
     query.where(service::entities::LinkEntity::column<"id">() == id && service::entities::LinkEntity::column<"deleted_at">().is_null());
-    const auto row = co_await query.get_first<entities::LinkDetails>();
-    if (!row) {
-        co_return service::common::err(kNotFoundErrorCode, "链路不存在", 404);
-    }
+    query.limit(1);
     ruvia::model_boxed_array<LinkItemDto> items{};
-    if (auto filled = fillMany(c, items, std::span(&*row, 1)); !filled) {
-        co_return service::common::err(std::move(filled.error()));
+    {
+        const auto rows = co_await query.get_raw_many();
+        if (rows.empty()) {
+            co_return service::common::err(kNotFoundErrorCode, "链路不存在", 404);
+        }
+        if (auto filled = fillMany(c, items, rows); !filled) {
+            co_return service::common::err(std::move(filled.error()));
+        }
     }
     if (!c.userId.empty()) {
-        if (auto access = co_await requireLinkAccess(c, c.userId, id, row->get<"created_by">(), "read", row->get<"edge_node_id">()); !access) {
+        const auto& item = items.front();
+        if (auto access = co_await requireLinkAccess(c, c.userId, id, item.get<"created_by">()->view(), "read", item.get<"edge_node_id">()->view()); !access) {
             co_return service::common::err(std::move(access.error()));
         }
     }

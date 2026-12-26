@@ -21,8 +21,6 @@ namespace service::configuration {
 
 namespace {
 RUVIA_MODEL(TargetMqttPassword, RUVIA_REQUIRED_FIELD(password, ruvia::model_string));
-RUVIA_MODEL(ExternalIoName, RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
-RUVIA_MODEL(ExternalIoVisibility, RUVIA_REQUIRED_FIELD(visible, bool));
 } // namespace
 
 std::vector<std::uint8_t> packetBytes(std::string_view mode, std::string_view content) {
@@ -122,11 +120,10 @@ void applyExternalIo(DeviceModel& model) {
             if (bound.id != id) {
                 continue;
             }
-            const auto name = point.get<ExternalIoName>();
-            const auto visibility = point.get<ExternalIoVisibility>();
-            bound.name = name ? name->get<"name">().view() : id;
+            auto name = point.get<std::string>("name").take_value();
+            bound.name = name ? std::move(*name) : std::string(id);
             bound.unit = externalIoUnit(point, bound.kind == "AI");
-            bound.visible = !visibility || visibility->get<"visible">();
+            bound.visible = point.get<bool>("visible").take_value().value_or(true);
             model.points.push_back({ bound.id, bound.name, bound.unit });
         }
     });
@@ -313,7 +310,7 @@ std::string decryptTargetMqttConfig(
         credentials->get<"password">().view()
     ));
     ruvia::visit_model_fields(*credentials, [&](const auto&, const auto& slot) {
-        fields->insert_or_assign(slot.wire_name(), ruvia::json_value::parse(ruvia::to_json(*slot.value())).value());
+        fields->insert_or_assign(slot.wire_name(), ruvia::json_value::from(*slot.value()));
     });
     return ruvia::to_json(*fields);
 }

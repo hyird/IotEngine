@@ -93,11 +93,12 @@ class Frame final {
 
     // 读回 values / quality 两列；点位数必须与布局一致。
     void restore(std::string_view values, std::string_view quality) {
-        const auto readings = ruvia::parse_json<ruvia::model_array<ruvia::json_value>>(values).value();
-        for (const auto& value : readings) {
+        const auto readings = ruvia::json_value_view::parse(values).value();
+        const bool array = readings.for_each_element([this](const ruvia::json_value_view& value) {
             append(value.view());
-        }
-        if (size() != layout->points.size()) {
+            return true;
+        });
+        if (!array || size() != layout->points.size()) {
             throw std::runtime_error("telemetry frame does not match its layout");
         }
         if (quality.empty()) {
@@ -183,8 +184,10 @@ RUVIA_MODEL(FramePoint, RUVIA_REQUIRED_FIELD(value, ruvia::json_value, RUVIA_NUL
     point.set<"name">(attributes.get<"name">().view()).set<"unit">(attributes.get<"unit">().view()).set<"value_type">(valueType(attributes, token)).set<"quality">(reading.quality());
     if (reading.missing()) {
         point.set_null<"value">();
+    } else if (token == "true" || token == "false") {
+        point.set<"value">(ruvia::json_value::from(token == "true" ? 1 : 0));
     } else {
-        point.set<"value">(ruvia::json_value::parse(historicalValue(token)).value());
+        point.set<"value">(ruvia::json_value::parse(token).value());
     }
     return point;
 }

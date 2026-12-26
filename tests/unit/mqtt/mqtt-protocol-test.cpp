@@ -15,6 +15,14 @@ void require(bool value, const char* message) {
 
 using JsonFields = ruvia::model_map<ruvia::json_value>;
 
+std::optional<ruvia::json_value> jsonField(const ruvia::json_value_view& root, std::string_view path) {
+    std::optional<ruvia::json_value> result;
+    service::utils::visitJsonField(root, path, [&](const ruvia::json_value_view& value) {
+        result = value.get<ruvia::json_value>();
+    });
+    return result;
+}
+
 RUVIA_MODEL(DeviceReplyResult, RUVIA_REQUIRED_FIELD(code, int), RUVIA_REQUIRED_FIELD(response_hex, ruvia::model_string, RUVIA_NULLABLE));
 RUVIA_MODEL(DeviceReply, RUVIA_REQUIRED_FIELD(id, ruvia::json_value), RUVIA_REQUIRED_FIELD(route, ruvia::model_string), RUVIA_REQUIRED_FIELD(operation, ruvia::model_string), RUVIA_REQUIRED_FIELD(result, DeviceReplyResult));
 
@@ -22,7 +30,7 @@ std::unique_ptr<ProtocolSession> userSession(const std::shared_ptr<RuntimeSnapsh
     for (auto& device : snapshot->devices) {
         auto config = ruvia::parse_json<JsonFields>(device.calculationConfig).value();
         if (!config.contains("identityProperty")) {
-            config.insert_or_assign("identityProperty", ruvia::json_value::parse(R"("serial")").value());
+            config.insert_or_assign("identityProperty", ruvia::json_value::from("serial"));
         }
         if (device.calculationConfig.find("$point:请求编号") != std::string::npos && std::none_of(device.elements.begin(), device.elements.end(), [](const auto& point) {
                 return point.id == "request";
@@ -30,12 +38,12 @@ std::unique_ptr<ProtocolSession> userSession(const std::shared_ptr<RuntimeSnapsh
             device.elements.push_back({ .id = "request", .name = "请求编号", .dataType = "DOUBLE", .writable = true });
             auto points = config.at("points").get<ruvia::model_array<mqtt::Point>>().value();
             points.emplace_back().set<"id">("request").set<"name">("请求编号").set<"field">("").set<"dataType">("DOUBLE").set<"writable">(true);
-            config.insert_or_assign("points", ruvia::json_value::parse(ruvia::to_json(points)).value());
+            config.insert_or_assign("points", ruvia::json_value::from(points));
         }
         device.calculationConfig = ruvia::to_json(config);
         auto properties = ruvia::parse_json<JsonFields>(device.parameters).value();
-        properties.insert_or_assign("serial", ruvia::json_value::parse(ruvia::to_json(ruvia::model_string(device.code))).value());
-        properties.insert_or_assign("uuid", ruvia::json_value::parse(ruvia::to_json(ruvia::model_string(device.id))).value());
+        properties.insert_or_assign("serial", ruvia::json_value::from(device.code));
+        properties.insert_or_assign("uuid", ruvia::json_value::from(device.id));
         device.parameters = ruvia::to_json(properties);
     }
     return mqtt::Factory{}.createSession(snapshot->links.front(), "connection", "broker", snapshot);
@@ -392,23 +400,24 @@ void testBatchPathsAndRetries() {
     array.start();
     require(array.receive(publication("devices", R"([{"deviceCode":"0","temperature":1},{"deviceCode":"1","temperature":2}])", 0)).size() == 4, "top-level array failed");
     const std::string json = R"({"a/b":{"~name":[false,42]}})";
-    const auto object = ruvia::json_value::parse(json).value();
-    const auto selected = service::utils::jsonField(object, "/a~1b/~0name/1");
+    const auto object = ruvia::json_value_view::parse(json).value();
+    const auto selected = jsonField(object, "/a~1b/~0name/1");
     require(selected && selected->view() == "42", "JSON Pointer escape or index failed");
-    const auto rootSelection = service::utils::jsonField(object, "");
+    const auto rootSelection = jsonField(object, "");
     require(rootSelection && rootSelection->view() == json, "empty selector did not select the root");
-    const auto literalRoot = ruvia::json_value::parse(R"({"a/b~1~x":"literal"})").value();
+    const auto literalRoot = ruvia::json_value_view::parse(R"({"a/b~1~x":"literal","x":1,"\u0078":2})").value();
     const service::utils::PayloadRecord literal(literalRoot);
     require(literal.field("a/b~1~x") == service::utils::PayloadScalar{ std::string("literal") }, "bare key was split or unescaped");
-    const auto numbersRoot = ruvia::json_value::parse("[0,42]").value();
+    require(!literal.field("x") && !literal.field("/x"), "ambiguous JSON key matched a single occurrence");
+    const auto numbersRoot = ruvia::json_value_view::parse("[0,42]").value();
     const service::utils::PayloadRecord numbers(numbersRoot);
     require(numbers.field("1") == service::utils::PayloadScalar{ 42.0 } && !numbers.field("01") && !numbers.field("2"), "bare array index handling changed");
-    const auto nestedRoot = ruvia::json_value::parse(R"([{"x":42}])").value();
+    const auto nestedRoot = ruvia::json_value_view::parse(R"([{"x":42}])").value();
     const service::utils::PayloadRecord nested(nestedRoot);
     require(!nested.field("0/x") && nested.field("/0/x") == service::utils::PayloadScalar{ 42.0 }, "bare array index accepted a nested path");
     const auto reject = [&](std::string_view path, std::string_view message) {
         try {
-            (void)service::utils::jsonField(object, path);
+            (void)jsonField(object, path);
         } catch (const std::invalid_argument& error) {
             require(message == error.what(), "wrong JSON Pointer error");
             return;
@@ -416,12 +425,11 @@ void testBatchPathsAndRetries() {
         require(false, "invalid JSON Pointer treated as a missing field");
     };
     reject("/missing/bad~2", "invalid JSON Pointer escape");
-    require(!service::utils::jsonField(object, std::string(32, '/')), "valid missing 32-level path was found");
+    require(!jsonField(object, std::string(32, '/')), "valid missing 32-level path was found");
     reject(std::string(33, '/'), "JSON Pointer exceeds 32 levels");
     const auto retained = [] {
         std::string source = R"({"payload":{"value":"a retained MQTT string longer than small-string storage"}})";
-        const auto root = ruvia::json_value::parse(source).value();
-        auto value = service::utils::jsonField(root, "/payload/value");
+        auto value = jsonField(ruvia::json_value_view::parse(source).value(), "/payload/value");
         std::fill(source.begin(), source.end(), 'x');
         require(value && value->view() == R"("a retained MQTT string longer than small-string storage")", "selected MQTT value still borrows the source payload");
         return value;
@@ -548,8 +556,8 @@ void testNamedTemplates() {
     configureNamed(legacy, R"({"device":"$param:serial","body":{"report":{"temperature":"$point:温度"}}})");
     legacy.start();
     const auto legacyPayloadText = publishedPayload(legacy.execute({ .id = "legacy", .deviceId = "0", .elements = { { "temperature", "15" } } }));
-    const auto legacyPayload = ruvia::json_value::parse(legacyPayloadText).value();
-    const auto legacyTemperature = service::utils::jsonField(legacyPayload, "/body/report/temperature");
+    const auto legacyPayload = ruvia::json_value_view::parse(legacyPayloadText).value();
+    const auto legacyTemperature = jsonField(legacyPayload, "/body/report/temperature");
     require(legacyTemperature && legacyTemperature->view() == "15", "legacy $values API behavior regressed");
 
     for (const auto invalid : { R"({"x":"$unknown"})", R"({"x":"$time"})", R"({"x":"$point:不存在"})", R"({"x":1,"x":"$point:温度"})", R"(["$point:温度"])" }) {
@@ -609,7 +617,7 @@ void testConfiguredCommandResponses() {
     for (auto& device : fixture.snapshot->devices) {
         device.calculationConfig = config;
         auto parameters = ruvia::parse_json<JsonFields>(R"({"channel":2,"enabled":true,"meta":{"type":"water"}})").value();
-        parameters.insert_or_assign("route", ruvia::json_value::parse(ruvia::to_json(ruvia::model_string("A" + device.code))).value());
+        parameters.insert_or_assign("route", ruvia::json_value::from("A" + device.code));
         device.parameters = ruvia::to_json(parameters);
     }
     fixture.session = userSession(fixture.snapshot);
@@ -624,8 +632,8 @@ void testConfiguredCommandResponses() {
     auto requestId = [](const std::vector<ProtocolAction>& actions) {
         const std::string frame(actions.front().bytes.begin(), actions.front().bytes.end());
         require((actions.front().bytes.front() & 1) == 0, "control message must never be retained");
-        const auto payload = frame.substr(frame.find('{'));
-        const auto root = ruvia::json_value::parse(payload).value();
+        const auto payload = std::string_view(frame).substr(frame.find('{'));
+        const auto root = ruvia::json_value_view::parse(payload).value();
         const service::utils::PayloadRecord sent(root);
         const auto id = sent.field("id");
         require(id && std::holds_alternative<double>(*id) && std::get<double>(*id) > 0 && std::get<double>(*id) <= 9007199254740991., "command ID is not a safe positive JSON integer");
@@ -674,8 +682,8 @@ void testConfiguredCommandResponses() {
     require(timeout.size() == 1 && timeout.front().kind == ProtocolActionKind::FailCommand && timeout.front().reason == "mqtt_device_response_timeout", "response timeout retried or closed unrelated devices");
     const auto other = issue("device-two", "1");
     const std::string frame(other.front().bytes.begin(), other.front().bytes.end());
-    const auto payload = frame.substr(frame.find('{'));
-    const auto root = ruvia::json_value::parse(payload).value();
+    const auto payload = std::string_view(frame).substr(frame.find('{'));
+    const auto root = ruvia::json_value_view::parse(payload).value();
     const service::utils::PayloadRecord otherSent(root);
     require(otherSent.field("route") == service::utils::PayloadScalar{ "A1" } && otherSent.field("uuid") == service::utils::PayloadScalar{ "1" }, "another device reused parameters or identity");
     fixture.snapshot->devices.front().parameters = "{}";
@@ -807,7 +815,7 @@ void testMultipleReports() {
     auto config = ruvia::parse_json<JsonFields>(device.calculationConfig).value();
     auto reports = config.at("reports").get<ruvia::model_array<service::common::MqttReport>>().value();
     reports.back().ensure<"pointFields">().front().set<"pointId">("unknown");
-    config.insert_or_assign("reports", ruvia::json_value::parse(ruvia::to_json(reports)).value());
+    config.insert_or_assign("reports", ruvia::json_value::from(reports));
     device.calculationConfig = ruvia::to_json(config);
     bool rejected = false;
     try {

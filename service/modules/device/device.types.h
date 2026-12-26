@@ -60,9 +60,9 @@ RUVIA_MODEL(DeviceShareBodyItem, RUVIA_OPTIONAL_FIELD_NAME("subject_type", subje
 
 RUVIA_MODEL(ReplaceDeviceSharesBody, RUVIA_REQUIRED_FIELD(shares, ruvia::model_array<DeviceShareBodyItem>, RUVIA_MAX(500, "单次最多设置 500 个分享对象")));
 
-RUVIA_MODEL(DeviceShareItemDto, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(subject_type, ruvia::model_string), RUVIA_OPTIONAL_FIELD(subject_id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(subject_name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(access_level, ruvia::model_string), RUVIA_OPTIONAL_FIELD(source_type, ruvia::model_string), RUVIA_OPTIONAL_FIELD(source_group_id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(source_group_name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(inherited, bool), RUVIA_OPTIONAL_FIELD(created_at, ruvia::model_string), RUVIA_OPTIONAL_FIELD(updated_at, ruvia::model_string));
+RUVIA_MODEL(DeviceShareItemDto, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(subject_type, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(subject_id, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(subject_name, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(access_level, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(source_type, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(source_group_id, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(source_group_name, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(inherited, bool), RUVIA_OPTIONAL_FIELD(created_at, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(updated_at, ruvia::model_string_view));
 
-RUVIA_MODEL(DeviceShareTargetDto, RUVIA_OPTIONAL_FIELD(subject_type, ruvia::model_string), RUVIA_OPTIONAL_FIELD(subject_id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(subject_name, ruvia::model_string));
+RUVIA_MODEL(DeviceShareTargetDto, RUVIA_OPTIONAL_FIELD(subject_type, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(subject_id, ruvia::model_string_view), RUVIA_OPTIONAL_FIELD(subject_name, ruvia::model_string_view));
 
 // ===== 设备写侧 Body =====
 
@@ -151,8 +151,6 @@ void validateHistoryQuery(const DeviceHistoryQuery& query, ruvia::model_issue_si
 RUVIA_MODEL(DeviceHistoryQuery, RUVIA_MODEL_VALIDATE(validateHistoryQuery), RUVIA_REQUIRED_FIELD(startTime, ruvia::model_string, RUVIA_MIN_BYTES(1, "startTime 不能为空")), RUVIA_REQUIRED_FIELD(endTime, ruvia::model_string, RUVIA_MIN_BYTES(1, "endTime 不能为空")), RUVIA_OPTIONAL_FIELD(page, std::int64_t, RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD(pageSize, std::int64_t, RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")), RUVIA_OPTIONAL_FIELD(cursorReportTime, ruvia::model_string), RUVIA_OPTIONAL_FIELD(cursorId, ruvia::model_string, RUVIA_UUID("cursorId 必须是 UUID")));
 
 RUVIA_MODEL(DeviceDebugPacketsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, ruvia::model_boxed_array<service::debug::DebugAcquisitionDto>));
-RUVIA_MODEL(DeviceSharesResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, ruvia::model_boxed_array<DeviceShareItemDto>));
-RUVIA_MODEL(DeviceShareTargetsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, ruvia::model_boxed_array<DeviceShareTargetDto>));
 RUVIA_MODEL(DevicePageResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, DevicePageDataDto));
 RUVIA_MODEL(DeviceDetailResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, DeviceItemDto));
 RUVIA_MODEL(DeviceOptionsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, ruvia::model_boxed_array<DeviceOptionDto>));

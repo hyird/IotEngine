@@ -20,13 +20,9 @@ RUVIA_MODEL(PointReport, RUVIA_OPTIONAL_FIELD(function_code, ruvia::json_value, 
 
 using ReportPtr = std::shared_ptr<const PointReport>;
 
-inline ruvia::json_value stringToken(std::string_view value) {
-    return ruvia::json_value::parse(ruvia::to_json(ruvia::model_string(value))).value();
-}
-
 inline std::shared_ptr<PointReport> makeReport(std::string_view function) {
     auto report = std::make_shared<PointReport>();
-    report->set<"function_code">(stringToken(function));
+    report->set<"function_code">(ruvia::json_value::from(function));
     return report;
 }
 

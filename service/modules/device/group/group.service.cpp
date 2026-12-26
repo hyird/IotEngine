@@ -159,12 +159,12 @@ ruvia::task<service::common::Result<ruvia::model_boxed_array<DeviceGroupItemDto>
     queryBuilder.with("listed_groups", DeviceScopeQuery::visibleGroups(*actor)).from_cte("listed_groups");
 
     queryBuilder.select({ { "id", sql::text(service::entities::DeviceGroupEntity::column<"id">("g").to_expr()) }, service::entities::DeviceGroupEntity::column<"name">("g").select(), { "parent_id", ruvia::db_expr::coalesce({ sql::text(service::entities::DeviceGroupEntity::column<"parent_id">("g").to_expr()), ruvia::db_expr::value("") }) }, service::entities::DeviceGroupEntity::column<"status">("g").select(), service::entities::DeviceGroupEntity::column<"sort_order">("g").select(), service::entities::DeviceGroupEntity::column<"remark">("g").coalesce(""), { "device_count", ruvia::db_expr::table_column("g", "device_count") }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { service::entities::DeviceGroupEntity::column<"created_at">("g").to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { service::entities::DeviceGroupEntity::column<"updated_at">("g").to_expr() }) }, { "created_by", sql::text(service::entities::DeviceGroupEntity::column<"created_by">("g").to_expr()) } }).order_by(service::entities::DeviceGroupEntity::column<"sort_order">("g").asc()).add_order_by(service::entities::DeviceGroupEntity::column<"id">("g").asc());
-    const auto rows = co_await queryBuilder.get_many<entities::DeviceGroupDetails>();
+    auto rows = co_await queryBuilder.get_many<entities::DeviceGroupDetails>();
     ruvia::model_boxed_array<DeviceGroupItemDto> result{};
     result.reserve(rows.size());
-    for (const auto& row : rows) {
-        result.emplace_back(ruvia::from_entity<DeviceGroupItemDto>(row))
-            .set<"canShare">(actor->canGroupShare && DeviceAccessPolicy::ownsGroup(*actor, row.get<"created_by">()));
+    for (auto& row : rows) {
+        const bool canShare = actor->canGroupShare && DeviceAccessPolicy::ownsGroup(*actor, row.get<"created_by">());
+        result.emplace_back(ruvia::from_entity<DeviceGroupItemDto>(std::move(row))).set<"canShare">(canShare);
     }
     co_return result;
 }

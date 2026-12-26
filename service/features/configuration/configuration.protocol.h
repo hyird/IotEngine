@@ -33,32 +33,25 @@ RUVIA_MODEL(StoragePolicyConfig, RUVIA_REQUIRED_FIELD(storagePolicy, ruvia::mode
 
 // 历史 IO 配置只要求存在 points。非对象或无有效 id 的条目不绑定，
 // 其余属性独立取默认值，不能因某个旧属性类型错误丢弃整个点位。
-RUVIA_MODEL(ExternalIoConfig, RUVIA_REQUIRED_FIELD(points, ruvia::json_value, RUVIA_NULLABLE));
-RUVIA_MODEL(ExternalIoPointConfig, RUVIA_REQUIRED_FIELD(id, ruvia::model_string));
-RUVIA_MODEL(ExternalIoUnit, RUVIA_REQUIRED_FIELD(unit, ruvia::model_string));
-
 inline std::string externalIoUnit(const ruvia::json_value& point, bool analog) {
-    const auto field = point.get<ExternalIoUnit>();
-    if (field && !field->get<"unit">().view().empty()) {
-        return std::string(field->get<"unit">().view());
+    if (auto unit = point.get<std::string>("unit").take_value(); unit && !unit->empty()) {
+        return std::move(*unit);
     }
     return analog ? "uA" : "";
 }
 
 template <typename Visitor>
 bool visitExternalIoPoints(const ruvia::json_value& config, Visitor&& visit) {
-    const auto io = config.get<ExternalIoConfig>();
-    if (!io) {
+    const auto points = config.get<ruvia::json_value>("points").take_value();
+    if (!points) {
         return false;
     }
-    if (const auto& points = io->get<"points">()) {
-        (void)points->for_each_element([&](const ruvia::json_value& item) {
-            if (const auto point = item.get<ExternalIoPointConfig>()) {
-                visit(point->get<"id">().view(), item);
-            }
-            return true;
-        });
-    }
+    (void)points->for_each_element([&](const ruvia::json_value& item) {
+        if (const auto id = item.get<std::string>("id").take_value()) {
+            visit(std::string_view(*id), item);
+        }
+        return true;
+    });
     return true;
 }
 
@@ -162,8 +155,8 @@ inline std::int64_t configInteger(const std::optional<ruvia::json_value>& value,
     if (value->is_number()) {
         return configIntegerText(value->view(), fallback);
     }
-    if (const auto text = value->get<ruvia::model_string>()) {
-        return configIntegerText(text->view(), fallback);
+    if (const auto text = value->get<std::string>()) {
+        return configIntegerText(*text, fallback);
     }
     return fallback;
 }
@@ -181,8 +174,8 @@ inline bool configWritable(const std::optional<ruvia::json_value>& value) {
             std::tolower(static_cast<unsigned char>(text[2])) == 'u' &&
             std::tolower(static_cast<unsigned char>(text[3])) == 'e';
     };
-    if (const auto text = value->get<ruvia::model_string>()) {
-        return trueText(text->view());
+    if (const auto text = value->get<std::string>()) {
+        return trueText(*text);
     }
     return trueText(value->view());
 }
@@ -206,7 +199,7 @@ inline void decodeSl651Position(collector::ElementDefinition& element, const Ele
             throw invalidPosition();
         }
     } else if (element.positionMode == "GUIDE" && position) {
-        element.guideHex = configText(position->get<ruvia::model_string>());
+        element.guideHex = position->get<std::string>().value_or("");
         if (element.guideHex.size() != 4 && element.guideHex.size() != 6) {
             throw invalidPosition();
         }

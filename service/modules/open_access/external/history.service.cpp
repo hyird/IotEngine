@@ -119,7 +119,7 @@ ruvia::task<service::common::Result<ruvia::json_value>> ExternalHistoryService::
         append(item.ensure<"points">(), *record.frame);
     }
     page.set<"total">(total).set<"page">(pagination->page).set<"pageSize">(pagination->pageSize).set<"totalPages">((total + pagination->pageSize - 1) / pagination->pageSize);
-    co_return ruvia::json_value(page);
+    co_return ruvia::json_value::from(page);
 }
 
 } // namespace service::open_access

@@ -67,7 +67,7 @@ class EventProbe final {
         service::middleware::RequestContext nextRequest(c.connection, "another-actor");
         require(&nextRequest.worker_state<service::common::UuidV7State>() == &workerUuidState, "request scope replaced worker UUID state");
         require(firstId < service::infra::nextUuidV7(nextRequest.worker_state<service::common::UuidV7State>()), "UUID order was reset between request scopes");
-        co_return debug::EventResult{ ruvia::json_value::parse(ruvia::to_json(body.get<"value">())).value() };
+        co_return debug::EventResult{ ruvia::json_value::from(body.get<"value">()) };
     }
 
     ruvia::task<void> probe(ruvia::upgraded_context& c, ruvia::websocket& socket) {

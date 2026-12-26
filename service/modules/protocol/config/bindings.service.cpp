@@ -73,16 +73,16 @@ ruvia::task<service::common::Result<void>> validateDeviceDerivedConfigurations(c
         .order_by(Source::column<"node_id">("s").asc())
         .add_order_by(Source::column<"device_id">("s").asc());
     std::optional<ExternalIoConfig> externalIo;
-    for (const auto& row : co_await builder.get_many<entities::DeviceDerivedSources>()) {
+    for (auto& row : co_await builder.get_many<entities::DeviceDerivedSources>()) {
         const bool primary = row.get<"primary_id">() == configId;
-        const auto combined = std::move(ruvia::json_value::parse(row.get<"derived">())).value();
+        const auto combined = ruvia::json_value::parse(std::move(row).take<"derived">()).value();
         const bool standalone = row.get<"primary_id">() == row.get<"io_id">();
         // 按主协议、外部 IO 的顺序校验，在设备之间复用已解析的变更配置。
         std::array<ruvia::json_value, 2> sources;
         const auto changed = primary ? 0U : 1U;
         sources[changed] = std::move(replacement);
         if (!standalone) {
-            sources[primary ? 1U : 0U] = ruvia::json_value::parse(primary ? row.get<"io_config">() : row.get<"primary_config">()).value();
+            sources[primary ? 1U : 0U] = ruvia::json_value::parse(primary ? std::move(row).take<"io_config">() : std::move(row).take<"primary_config">()).value();
         }
         if (auto valid = ProtocolDerivedService::validateDerivedPoints(derived, combined, std::span(sources).first(standalone ? 1U : 2U)); !valid) {
             co_return service::common::err(std::move(valid.error()));
@@ -129,7 +129,7 @@ ruvia::task<service::common::Result<std::optional<std::string>>> validateConfigC
     {
         auto fields = ruvia::parse_json<ruvia::model_map<ruvia::json_value>>(stored).value();
         overlayConfig(fields, patch);
-        mergedConfig = ruvia::json_value::parse(ruvia::to_json(fields)).value();
+        mergedConfig = ruvia::json_value::from(fields);
     }
 
     if (protocol == "MQTT") {

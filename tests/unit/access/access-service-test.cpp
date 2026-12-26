@@ -19,8 +19,7 @@ void require(bool condition, const char* message) {
 void requireCommandAuthenticationBeforeBinding() {
     ruvia::test_app app;
     app.controllers<service::open_access::AccessController>();
-    app.on_error([](ruvia::context& context, ruvia::http_error_view fallback) -> ruvia::task<ruvia::http_response> {
-        const auto error = service::common::resolveError(context, fallback);
+    app.on_error([](ruvia::context& context, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
         co_return context.text(error.message(), { .status_ = error.status() });
     });
     auto request = ruvia::test_request::post("/open-api/device/command").json("{");

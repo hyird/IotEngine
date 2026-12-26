@@ -103,7 +103,8 @@ std::string assignRealtime(LiveCollection& visible, DevicePageDataDto& page) {
                 slot.assign(std::move(*value));
             }
         });
-        rows.push_back({ std::string(realtime.get<"id">()->view()), ruvia::json_value(realtime) });
+        auto value = ruvia::json_value::from(realtime);
+        rows.push_back({ std::move(realtime).take<"id">().value().take_string(), std::move(value) });
     }
     std::ranges::sort(rows, {}, &LiveCollection::Row::id);
     return visible.assignPage(std::move(rows), page.get<"total">().value());

@@ -44,12 +44,12 @@ bool decimalText(std::string_view text, bool allowNegative) {
 }
 
 void validateScalar(const ruvia::json_value& value, std::string_view field, ruvia::model_issue_sink& issues, auto check) {
-    const auto decoded = value.is_string() ? value.get<ruvia::model_string>() : std::nullopt;
+    const auto decoded = value.is_string() ? value.get<std::string>() : std::nullopt;
     if (!decoded && !value.is_number() && !value.is_boolean()) {
         issues.add(field, "invalid_type", "告警条件值必须是标量");
         return;
     }
-    const auto text = decoded ? decoded->view() : value.view();
+    const auto text = decoded ? std::string_view(*decoded) : value.view();
     if (text.size() > 128) {
         issues.add(field, "too_big", "告警条件值过长");
     } else if (decoded && !isConditionText(text)) {

@@ -58,7 +58,7 @@ std::optional<double> number(const Input& input, std::string_view id) {
 
 std::string quality(const Input& input, std::string_view id) {
     const auto point = output(input, id);
-    return point.get<ruvia::model_string>("quality").take_value().value().take_string();
+    return point.get<std::string>("quality").take_value().value();
 }
 
 void testWorkerCheckpoint() {
@@ -338,8 +338,8 @@ int main() {
         require(!values.at("derived").value && values.at("derived").unit.empty() && values.at("derived").quality == "stale", "stale unit must not be guessed");
         const ruvia::json_value stale(Calculation::pointValue(point, values.at("derived")));
         const auto staleValue = stale.get<ruvia::json_value>("value").take_value();
-        const auto staleText = stale.get<ruvia::model_string>("value_text").take_value();
-        require(staleValue && staleValue->is_null() && staleText && staleText->view() == "null", "stale results must retain null and its display text");
+        const auto staleText = stale.get<std::string>("value_text").take_value();
+        require(staleValue && staleValue->is_null() && staleText == "null", "stale results must retain null and its display text");
         point.kind = "average";
         point.sourceAlias = "p";
         point.windowSeconds = 10;
@@ -436,6 +436,8 @@ int main() {
             boundary.latest["small"] = { 1, "", 3, "good", std::uint64_t{ 1 } };
             boundary.latest["boolean"] = { 0, "", 4, "good", false };
             boundary.latest["double"] = { 1, "", 5, "good", 1.0 };
+            boundary.latest["missing"] = { std::nullopt, "", 6, "missing" };
+            boundary.latest["signed"] = { -1, "", 7, "good", std::int64_t{ -1 } };
             const auto roundTrip = StateCodec::decode(StateCodec::encode(boundary));
             for (const auto& [key, expected] : boundary.latest) {
                 require(roundTrip.latest.at(key).scalar == expected.scalar, "checkpoint changed the scalar type or precision");

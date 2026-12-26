@@ -8,8 +8,10 @@
 #include <span>
 #include <string_view>
 #include <utility>
+#include <variant>
 
 #include <ruvia/decimal_text.h>
+#include <ruvia/json_builder.h>
 #include <ruvia/model_json.h>
 
 #include "service/common/collector/mqtt_report.h"
@@ -149,26 +151,29 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
 
   private:
     struct PayloadObject {
-        std::string value;
+        std::optional<ruvia::mutable_json> value;
         std::map<std::string, PayloadObject> fields;
 
-        void assign(std::string_view field, std::string jsonValue) {
+        void assign(std::string_view field, const utils::PayloadScalar& scalar) {
             auto* node = this;
-            for (const auto& key : service::utils::jsonFieldSegments(field)) {
-                if (!node->value.empty()) {
+            for (auto& key : utils::jsonFieldSegments(field)) {
+                if (node->value) {
                     throw std::invalid_argument("MQTT command JSON paths overlap");
                 }
-                node = &node->fields[key];
+                node = &node->fields[std::move(key)];
             }
-            if (!node->fields.empty() || !node->value.empty()) {
+            if (!node->fields.empty() || node->value) {
                 throw std::invalid_argument("MQTT command JSON paths overlap");
             }
-            node->value = std::move(jsonValue);
+            std::visit([&](const auto& item) {
+                node->value.emplace(item);
+            },
+                       scalar);
         }
 
-        std::string json(bool object = false) && {
-            if (!value.empty()) {
-                return std::move(value);
+        ruvia::mutable_json json(bool object = false) && {
+            if (value) {
+                return std::move(*value);
             }
             std::map<std::size_t, PayloadObject*> indexes;
             if (!object && !fields.empty()) {
@@ -185,19 +190,18 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
                 }
             }
             if (!object && !indexes.empty()) {
-                ruvia::model_array<ruvia::json_value> result;
-                result.resize(indexes.rbegin()->first + 1);
+                ruvia::mutable_json::array_type result(indexes.rbegin()->first + 1);
                 for (const auto& [index, child] : indexes) {
-                    result[index] = ruvia::json_value::parse(std::move(*child).json()).value();
+                    result[index] = std::move(*child).json();
                 }
-                return ruvia::to_json(result);
+                return ruvia::mutable_json(std::move(result));
             }
-            ruvia::model_map<ruvia::json_value> result;
+            ruvia::mutable_json::object_type result;
             result.reserve(fields.size());
             for (auto& [key, child] : fields) {
-                result.insert_or_assign(key, ruvia::json_value::parse(std::move(child).json()).value());
+                result.emplace_back(key, std::move(child).json());
             }
-            return ruvia::to_json(result);
+            return ruvia::mutable_json(std::move(result));
         }
     };
 

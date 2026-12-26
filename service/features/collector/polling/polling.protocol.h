@@ -477,7 +477,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         message::ReportedPoint& sample = report->ensure<"values">().insert_or_assign(element.id);
         sample.set<"name">(element.name);
         sample.set<"unit">(element.unit);
-        sample.set<"value">(ruvia::json_value::parse(state.exchange.decode(element, data)).value());
+        sample.set<"value">(state.exchange.decode(element, data));
         message.report = std::move(report);
         return { .kind = ProtocolActionKind::PublishParsed, .connectionId = connectionId_, .deviceId = device.id, .deviceCode = device.code, .parsed = std::move(message), .responseSuccess = true };
     }

@@ -33,11 +33,19 @@ std::set<std::string, std::less<>> accessStringSet(const ruvia::model_array<ruvi
 }
 
 std::set<std::string, std::less<>> parseStringArray(std::string_view json) {
-    const auto parsed = ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(json);
-    if (!parsed) {
+    const auto array = ruvia::json_value_view::parse(json);
+    std::set<std::string, std::less<>> result;
+    if (!array || !array->for_each_element([&](const ruvia::json_value_view& item) {
+            auto value = item.get<std::string>();
+            if (!value) {
+                return false;
+            }
+            result.emplace(std::move(*value));
+            return true;
+        })) {
         return {};
     }
-    return accessStringSet(*parsed);
+    return result;
 }
 
 ruvia::db_predicate activeTarget(std::string_view kind, std::string_view id) {

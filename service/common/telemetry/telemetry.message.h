@@ -24,11 +24,11 @@ inline std::string canonicalPointText(std::string_view value, std::string_view d
 
 inline ruvia::json_value canonicalPointValue(ruvia::json_value value, std::string_view dataType) {
     if (dataType == "BOOL") {
-        if (const auto boolean = value.get<bool>()) {
-            return ruvia::json_value::parse(ruvia::to_json(*boolean ? 1 : 0)).value();
+        if (value.is_boolean()) {
+            return ruvia::json_value::from(value.view() == "true" ? 1 : 0);
         }
-        if (const auto text = value.get<ruvia::model_string>(); text && (text->view() == "true" || text->view() == "false")) {
-            return ruvia::json_value::parse(ruvia::to_json(ruvia::model_string(text->view() == "true" ? "1" : "0"))).value();
+        if (const auto text = value.get<std::string>(); text && (*text == "true" || *text == "false")) {
+            return ruvia::json_value::from(*text == "true" ? "1" : "0");
         }
     }
     return value;

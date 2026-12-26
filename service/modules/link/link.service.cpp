@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include <ruvia/db_entity_codec.h>
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
@@ -87,12 +88,17 @@ ruvia::task<service::common::Result<void>> ensureMqttClientsAvailable(ruvia::db_
     if (excludedId) {
         query.and_where(Link::column<"id">() != *excludedId);
     }
-    const auto matches = co_await query.get_many<entities::MqttClient>();
-    for (const auto& match : matches) {
-        const auto found = clients.find({ service::utils::mqtt::brokerHostKey(match.get<"host">()), match.get<"port">() });
-        if (found != clients.end() && found->second == match.get<"client_id">()) {
-            co_return service::common::err(kDuplicateTargetErrorCode, "同一 MQTT Broker 的 Client ID 已被其他链路使用", 409);
+    const auto matches = co_await query.get_raw_many();
+    bool duplicate = false;
+    matches.for_each_borrowed<entities::MqttClient>([&](const ruvia::db_projection_view<entities::MqttClient>& match) {
+        if (duplicate) {
+            return;
         }
+        const auto found = clients.find({ service::utils::mqtt::brokerHostKey(match.get<"host">()), match.get<"port">() });
+        duplicate = found != clients.end() && found->second == match.get<"client_id">();
+    });
+    if (duplicate) {
+        co_return service::common::err(kDuplicateTargetErrorCode, "同一 MQTT Broker 的 Client ID 已被其他链路使用", 409);
     }
     co_return service::common::Result<void>{};
 }

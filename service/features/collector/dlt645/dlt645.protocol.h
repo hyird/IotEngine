@@ -285,14 +285,15 @@ class Exchange final {
         return FrameCodec::bcdBytes(value, static_cast<std::size_t>(element.length), static_cast<unsigned>(element.digits), element.dataType == "BCD_SIGNED");
     }
 
-    std::string decode(const ElementDefinition& element, std::span<const std::uint8_t> data) const {
+    ruvia::json_value decode(const ElementDefinition& element, std::span<const std::uint8_t> data) const {
         if (element.dataType == "HEX") {
-            return ruvia::to_json(ruvia::model_string(ruvia::encode_upper_hex(std::as_bytes(data))));
+            return ruvia::json_value::from(ruvia::encode_upper_hex(std::as_bytes(data)));
         }
         if (element.digits < 0 || element.digits > 8) {
             throw std::invalid_argument("dlt645_point_digits_invalid");
         }
-        return FrameCodec::bcdValue(data, static_cast<unsigned>(element.digits), element.dataType == "BCD_SIGNED");
+        // BCD 的小数位数来自仪表配置，须按原始精度输出数值。
+        return ruvia::json_value::parse(FrameCodec::bcdValue(data, static_cast<unsigned>(element.digits), element.dataType == "BCD_SIGNED")).value();
     }
 
   private:

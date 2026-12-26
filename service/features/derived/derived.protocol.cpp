@@ -1,7 +1,6 @@
 #include "service/features/derived/derived.protocol.h"
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <iterator>
@@ -59,7 +58,6 @@ common::DerivedPointError pointError(DerivedPointErrorCode code, std::string poi
 // 不同协议的采集项只共享 id。逐项投影，忽略没有标识的旧项和下行报文。
 using SourceItems = ruvia::model_array<ruvia::json_value>;
 RUVIA_MODEL(SourceCatalog, RUVIA_OPTIONAL_FIELD(registers, SourceItems, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(areas, SourceItems, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(points, SourceItems, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(funcs, SourceItems, RUVIA_NULLABLE));
-RUVIA_MODEL(SourcePoint, RUVIA_REQUIRED_FIELD(id, ruvia::model_string));
 RUVIA_MODEL(SourceFunction, RUVIA_REQUIRED_FIELD(dir, ruvia::model_string), RUVIA_REQUIRED_FIELD(elements, SourceItems));
 
 std::vector<DerivedPoint> decodeDerivedPoints(const ruvia::json_value& config) {
@@ -178,8 +176,8 @@ std::vector<DerivedPoint> orderDerivedPoints(const ruvia::json_value& config, st
         const auto catalog = common::derivedRecord<SourceCatalog>(source);
         const auto collect = [&](const SourceItems& items) {
             for (const auto& item : items) {
-                if (const auto point = item.get<SourcePoint>()) {
-                    sourceIds.emplace(point->get<"id">().view());
+                if (auto id = item.get<std::string>("id").take_value()) {
+                    sourceIds.emplace(std::move(*id));
                 }
             }
         };
@@ -274,25 +272,13 @@ RUVIA_MODEL(WindowRecord, RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string, RUVIA_
 RUVIA_MODEL(StateRecordView, RUVIA_OPTIONAL_FIELD(latest, ruvia::json_object, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(windows, ruvia::json_object, RUVIA_NULLABLE));
 
 ruvia::json_value scalarToken(const Sample& sample) {
-    static const auto kTrue = ruvia::json_value::parse("true").value();
-    static const auto kFalse = ruvia::json_value::parse("false").value();
     if (sample.scalar) {
-        return std::visit([](auto number) -> ruvia::json_value {
-            using Value = std::decay_t<decltype(number)>;
-            if constexpr (std::is_same_v<Value, bool>) {
-                return number ? kTrue.clone() : kFalse.clone();
-            } else if constexpr (std::is_integral_v<Value>) {
-                char buffer[32];
-                const auto [end, ec] = std::to_chars(buffer, buffer + sizeof(buffer), number);
-                if (ec == std::errc{}) {
-                    return ruvia::json_value::parse(std::string(buffer, static_cast<std::size_t>(end - buffer))).value();
-                }
-            }
-            return ruvia::json_value::parse(ruvia::to_json(number)).value();
+        return std::visit([](auto number) {
+            return ruvia::json_value::from(number);
         },
                           *sample.scalar);
     }
-    return sample.value ? ruvia::json_value::parse(ruvia::to_json(*sample.value)).value() : ruvia::json_value{};
+    return ruvia::json_value::from(sample.value);
 }
 } // namespace
 
@@ -303,7 +289,8 @@ message::ReportedPoint Calculation::pointValue(const common::DerivedPoint& defin
     return point;
 }
 
-std::string StateCodec::encode(const State& state) {
+namespace {
+StateWire stateWire(const State& state) {
     StateWire result;
     auto& latest = result.ensure<"latest">();
     auto& windows = result.ensure<"windows">();
@@ -325,7 +312,16 @@ std::string StateCodec::encode(const State& state) {
             samples.emplace_back().set<"sample_time_ms">(at).set<"value">(value);
         }
     }
-    return ruvia::to_json(result);
+    return result;
+}
+} // namespace
+
+std::string StateCodec::encode(const State& state) {
+    return ruvia::to_json(stateWire(state));
+}
+
+ruvia::json_value StateCodec::encodeValue(const State& state) {
+    return ruvia::json_value::from(stateWire(state));
 }
 
 namespace {
@@ -378,8 +374,8 @@ Sample StateCodec::sample(const message::ReportedPoint& point, std::int64_t time
     if (!type || (type->view() != "BCD" && type->view() != "BCD_SIGNED")) {
         return result;
     }
-    const auto text = raw->get<ruvia::model_string>().value();
-    if (const auto number = ruvia::parse_finite_float<double>(text.view())) {
+    const auto text = raw->get<std::string>().value();
+    if (const auto number = ruvia::parse_finite_float<double>(text)) {
         result.value = *number;
         result.scalar = *number;
         if (!point.get<"quality">()) {

@@ -51,8 +51,8 @@ RUVIA_MODEL(DeviceConfigCapability, RUVIA_OPTIONAL_FIELD(dtu, bool, RUVIA_NULLAB
 
 // 历史记录的可选属性独立取值：某个属性类型不符或重复，不得掩盖同一条记录的其他属性。
 // 仅用于全可选的读取投影，不用于写入校验或派生点定义。
-template <ruvia::ruvia_model Projection>
-Projection derivedRecord(const ruvia::json_value& value) {
+template <ruvia::ruvia_model Projection, typename Token>
+Projection derivedRecord(const Token& value) {
     if (!value.is_object()) {
         return {};
     }
@@ -64,8 +64,8 @@ Projection derivedRecord(const ruvia::json_value& value) {
     if (issues.empty()) {
         throw std::invalid_argument("invalid derived record");
     }
-    ruvia::model_map<ruvia::json_value> fields;
-    (void)value.for_each_field([&](std::string_view key, const ruvia::json_value& field) {
+    ruvia::model_map<Token> fields;
+    (void)value.for_each_field([&](std::string_view key, const Token& field) {
         if (std::ranges::none_of(issues, [key](const auto& issue) {
                 const auto path = issue.field();
                 return path.substr(0, path.find_first_of(".[")) == key;
@@ -74,11 +74,12 @@ Projection derivedRecord(const ruvia::json_value& value) {
         }
         return true;
     });
-    return ruvia::parse_json<Projection>(ruvia::to_json(fields)).value();
+    const auto filtered = ruvia::json_value::from(fields);
+    return ruvia::from_json<Projection>(filtered).value();
 }
 
 inline DeviceConfigCapability deviceConfigCapability(std::string_view wire) {
-    const auto raw = ruvia::json_value::parse(wire);
+    const auto raw = ruvia::json_value_view::parse(wire);
     if (!raw) {
         throw std::runtime_error("invalid edge capability");
     }

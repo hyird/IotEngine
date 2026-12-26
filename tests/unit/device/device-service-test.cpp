@@ -4,12 +4,16 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <ruvia/model_form.h>
 #include <ruvia/model_json.h>
 
 #include "service/common/telemetry/latest.message.h"
+#include "service/entities/device.entity.h"
 #include "service/modules/device/device.types.h"
+#include "service/modules/device/device_validation.internal.h"
+#include "service/modules/device/share/share.service.h"
 #include "service/modules/device_access/device_access_policy.service.h"
 
 namespace {
@@ -53,6 +57,40 @@ void verifyDeviceCapabilities() {
     require(!DeviceAccessPolicy::ownsGroup(creator, "other"), "unrelated users cannot own a group");
     creator.superadmin = true;
     require(DeviceAccessPolicy::ownsGroup(creator, "other"), "superadmin can manage another user's group");
+}
+
+void verifyShareProjection() {
+    using namespace service::device;
+    const auto response = [] {
+        ruvia::entity_rows<entities::DeviceShare> rows;
+        entities::DeviceShare share;
+        share.set<"id">("s").set<"subject_type">("user").set<"subject_id">("u").set<"subject_name">("a\"b").set<"access_level">("view").set<"source_type">("group").set<"source_group_id">("g").set<"source_group_name">("production-group-name").set<"inherited">(true);
+        rows.push_back(std::move(share));
+        return service::common::dataResponse(ruvia::project_as<DeviceShareItemDto>(std::move(rows)));
+    }();
+    require(ruvia::to_json(response) == R"({"code":0,"message":"ok","data":[{"id":"s","subject_type":"user","subject_id":"u","subject_name":"a\"b","access_level":"view","source_type":"group","source_group_id":"g","source_group_name":"production-group-name","inherited":true}]})", "inherited share details changed after returning the projection");
+    const auto empty = service::common::dataResponse(ruvia::project_as<DeviceShareTargetDto>(ruvia::entity_rows<entities::DeviceShareTarget>{}));
+    require(ruvia::to_json(empty) == R"({"code":0,"message":"ok","data":[]})", "no share targets must return an empty array");
+}
+
+void verifyDevicePatch() {
+    using namespace service::device;
+    const auto create = ruvia::parse_json<CreateDeviceBody>(R"({"name":"meter","device_code":"meter1","protocol_config_id":"00000000-0000-7000-8000-000000000001"})").value();
+    service::entities::DeviceEntity device;
+    ruvia::apply_model_patch(device, create);
+    require(device.get<"name">() == "meter" && !device.is_set<"status">() && !device.is_set<"remark">(), "device creation must preserve database defaults");
+    const auto defaults = ruvia::json_value::parse(detail::protocolParametersJson(create, false)).value();
+    require(defaults.get<bool>("remote_control").take_value() == true && defaults.get<std::int64_t>("online_timeout").take_value() == 300, "device protocol defaults were not applied on creation");
+
+    auto update = ruvia::parse_json<UpdateDeviceBody>(R"({"remark":"","externalIo":null,"remote_control":false,"parameters":{"keep":null}})").value();
+    update.set<"status">("disabled");
+    service::entities::DeviceEntity patch;
+    ruvia::apply_model_patch(patch, update);
+    require(!patch.is_set<"status">() && patch.get<"remark">().empty() && update.is_null<"externalIo">(), "device update conflated missing, empty and null fields");
+    const auto params = ruvia::json_value::parse(detail::protocolParametersJson(update, false)).value();
+    require(params.get<bool>("remote_control").take_value() == false && !params.get<std::int64_t>("online_timeout").take_value(), "device update reset an omitted timeout or dropped false");
+    const auto values = params.get<ruvia::json_value>("parameters").take_value().value();
+    require(values.get<ruvia::json_value>("keep").take_value().value().is_null(), "device parameter update lost a nested null");
 }
 
 bool packetRejected(std::string_view json) {
@@ -116,6 +154,8 @@ void verifyHistoryCursorValidation() {
 int main() {
     try {
         verifyDeviceCapabilities();
+        verifyShareProjection();
+        verifyDevicePatch();
         verifyTelemetryWindow();
         verifyPacketValidation();
         verifyHistoryCursorValidation();
