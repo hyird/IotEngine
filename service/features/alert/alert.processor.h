@@ -158,9 +158,15 @@ class AlertBatch final {
     static void trigger(Events& events, Records& records, const Rows& rows);
     static void resolve(Events& events, Records& records, const Rows& rows);
 
+    struct StringHash final {
+        using is_transparent = void;
+
+        std::size_t operator()(std::string_view value) const noexcept { return std::hash<std::string_view>{}(value); }
+    };
+
     common::UuidV7State& uuids_;
     std::vector<Wave> waves_;
-    std::unordered_map<std::string, std::size_t> transitions_;
+    std::unordered_map<std::string, std::size_t, StringHash, std::equal_to<>> transitions_;
 };
 
 // 共享编译好的规则。触发进度在设备首次求值前从告警记录重建，由归属 Worker 独占。
@@ -178,9 +184,18 @@ class AlertEngine final {
     // 无新点位时只处理离线规则。返回下一个尚未跨过的条件、静默或恢复边界。
     [[nodiscard]] std::optional<std::int64_t> evaluate(const DeviceRules& rules, std::string_view deviceId, const PointValues& previous, const telemetry::DeviceState& state, std::int64_t occurredAtMs, std::int64_t now, std::span<const telemetry::FramePtr> frames, AlertBatch& batch, const DeferredRules* deferred);
 
+  public:
+    struct StringHash final {
+        using is_transparent = void;
+
+        std::size_t operator()(std::string_view value) const noexcept { return std::hash<std::string_view>{}(value); }
+    };
+
+    using ProgressMap = std::unordered_map<std::string, Progress, StringHash, std::equal_to<>>;
+
   private:
     std::shared_ptr<const RuleIndex> rules_;
-    std::unordered_map<std::string, Progress> progress_;
+    ProgressMap progress_;
 };
 
 } // namespace service::alert

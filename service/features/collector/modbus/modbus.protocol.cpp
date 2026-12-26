@@ -942,8 +942,19 @@ auto Session::parsedAction(const ProtocolInput& input, const DeviceDefinition& d
 }
 
 auto Session::decodeValues(const DeviceDefinition& device, const ResponseFrame& frame, const RequestDescriptor& request) -> message::ReportPtr {
+    static const std::array<ruvia::json_value, 5> kFunctionCodes{
+        ruvia::json_value::parse("0").value(),
+        ruvia::json_value::parse("1").value(),
+        ruvia::json_value::parse("2").value(),
+        ruvia::json_value::parse("3").value(),
+        ruvia::json_value::parse("4").value(),
+    };
     auto report = std::make_shared<message::PointReport>();
-    report->set<"function_code">(ruvia::json_value::parse(std::to_string(frame.functionCode)).value());
+    report->set<"function_code">(
+        frame.functionCode < kFunctionCodes.size()
+            ? kFunctionCodes[frame.functionCode].clone()
+            : ruvia::json_value::parse(std::to_string(frame.functionCode)).value()
+    );
     auto& values = report->ensure<"values">();
     const auto data = frame.data.empty() ? std::span<const std::uint8_t>{}
                                          : std::span<const std::uint8_t>(frame.data).subspan(1);
@@ -955,24 +966,27 @@ auto Session::decodeValues(const DeviceDefinition& device, const ResponseFrame& 
             registerType.empty() || element.registerType != registerType) {
             continue;
         }
-        std::optional<std::string> numeric;
         if (frame.functionCode <= 2) {
             const auto bitOffset =
                 static_cast<std::size_t>(element.address - request.startAddress);
             if (bitOffset / 8 >= data.size()) {
                 continue;
             }
-            numeric = ruvia::to_json((data[bitOffset / 8] & (1U << (bitOffset % 8))) != 0 ? 1 : 0);
-        } else {
-            const auto offset =
-                static_cast<std::size_t>(element.address - request.startAddress) * 2;
-            const auto width =
-                static_cast<std::size_t>(std::max<std::int64_t>(1, element.quantity)) * 2;
-            if (offset + width > data.size()) {
-                continue;
-            }
-            numeric = register_value::numericJson(data.subspan(offset, width), element);
+            const bool set = (data[bitOffset / 8] & (1U << (bitOffset % 8))) != 0;
+            values.insert_or_assign(element.id)
+                .set<"name">(element.name)
+                .set<"value">(kFunctionCodes[set ? 1U : 0U].clone())
+                .set<"unit">(element.unit);
+            continue;
         }
+        const auto offset =
+            static_cast<std::size_t>(element.address - request.startAddress) * 2;
+        const auto width =
+            static_cast<std::size_t>(std::max<std::int64_t>(1, element.quantity)) * 2;
+        if (offset + width > data.size()) {
+            continue;
+        }
+        auto numeric = register_value::numericJson(data.subspan(offset, width), element);
         if (!numeric) {
             continue;
         }

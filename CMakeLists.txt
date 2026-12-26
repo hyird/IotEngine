@@ -634,8 +634,8 @@ foreach(engine_target iot-engine iot-engine-edge-liveness-fixture)
     endif()
 endforeach()
 # The compiler must not turn these definitions back into calls to themselves,
-# and static libraries must see the override symbols.
-set_source_files_properties(ports/musl/memory.c PROPERTIES COMPILE_OPTIONS "-O3;-fno-builtin;-fvisibility=default")
+# and static libraries must see the override symbols (even under ThinLTO).
+set_source_files_properties(ports/musl/memory.c PROPERTIES COMPILE_OPTIONS "-O3;-fno-builtin;-fno-lto;-fvisibility=default")
 target_compile_definitions(iot-engine-edge-liveness-fixture PRIVATE IOT_ENGINE_TESTING)
 
 enable_testing()

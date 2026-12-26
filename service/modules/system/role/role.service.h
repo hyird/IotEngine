@@ -20,6 +20,7 @@ struct Authority final {
     std::set<std::string, std::less<>> permissions;
     std::string departmentId;
     std::string departmentPath;
+    std::string enabledDepartmentPath;
 
     [[nodiscard]] bool allows(std::string_view permission) const {
         return superadmin || permissions.contains("*") || permissions.contains(permission);

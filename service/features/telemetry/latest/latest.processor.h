@@ -50,9 +50,16 @@ class DeviceInterests final {
 
   private:
     friend class LiveView;
+
+    struct StringHash final {
+        using is_transparent = void;
+
+        std::size_t operator()(std::string_view value) const noexcept { return std::hash<std::string_view>{}(value); }
+    };
+
     std::atomic_uint64_t generation_{};
     mutable std::shared_mutex mutex_;
-    std::unordered_set<std::string> devices_;
+    std::unordered_set<std::string, StringHash, std::equal_to<>> devices_;
 };
 
 // 每个 Worker 只保存有读者的设备。跨挂起点只交付不可变快照；变更时按需写时复制。

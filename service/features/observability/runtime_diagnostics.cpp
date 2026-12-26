@@ -1,7 +1,9 @@
 #include "service/features/observability/runtime_diagnostics.h"
 
 #include <algorithm>
-#include <sstream>
+#include <charconv>
+#include <string>
+#include <string_view>
 #include <utility>
 
 #include "service/common/messaging/envelope.h"
@@ -123,29 +125,51 @@ message::worker_metrics::WorkerHealth RuntimeDiagnostics::health(const OutboxSam
 }
 
 std::string RuntimeDiagnostics::prometheus(std::span<const RuntimeDiagnostics> workers, const OutboxSample* sample) {
-    std::ostringstream output;
-    output << "# TYPE iot_engine_ready gauge\n"
-              "# TYPE iot_engine_component_ready gauge\n"
-              "# TYPE iot_engine_alert_active gauge\n"
-              "# TYPE iot_engine_active_alerts gauge\n";
+    std::string output;
+    output.reserve(workers.size() * 2048U + 256U);
+    output.append(
+        "# TYPE iot_engine_ready gauge\n"
+        "# TYPE iot_engine_component_ready gauge\n"
+        "# TYPE iot_engine_alert_active gauge\n"
+        "# TYPE iot_engine_active_alerts gauge\n"
+    );
+    const auto appendInt = [&](auto value) {
+        char buf[32];
+        const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+        if (ec == std::errc{}) {
+            output.append(buf, static_cast<std::size_t>(end - buf));
+        }
+    };
     const auto now = message::utcNowMilliseconds();
     for (const auto& worker : workers) {
         std::lock_guard lock(worker.mutex_);
         const auto& index = worker.workerIndex_;
         const bool fresh = std::chrono::steady_clock::now() < worker.expires_;
-        output << "iot_engine_ready{worker=\"" << index << "\"} " << (fresh && worker.areAllComponentsReadyLocked() ? 1 : 0) << '\n';
+        output.append("iot_engine_ready{worker=\"").append(index).append("\"} ");
+        output.push_back(fresh && worker.areAllComponentsReadyLocked() ? '1' : '0');
+        output.push_back('\n');
         if (!fresh) {
             continue;
         }
         for (const auto& [name, component] : worker.components_) {
-            output << "iot_engine_component_ready{worker=\"" << index << "\",component=\"" << escape(name) << "\"} "
-                   << (component.state == ComponentState::Ready ? 1 : 0) << '\n';
+            output.append("iot_engine_component_ready{worker=\"")
+                .append(index)
+                .append("\",component=\"")
+                .append(escape(name))
+                .append("\"} ");
+            output.push_back(component.state == ComponentState::Ready ? '1' : '0');
+            output.push_back('\n');
         }
         std::size_t activeAlerts = 0;
         const auto appendAlerts = [&](const auto& entries) {
             for (const auto& [name, alert] : entries) {
-                output << "iot_engine_alert_active{worker=\"" << index << "\",alert=\"" << escape(name) << "\"} "
-                       << (alert.active ? 1 : 0) << '\n';
+                output.append("iot_engine_alert_active{worker=\"")
+                    .append(index)
+                    .append("\",alert=\"")
+                    .append(escape(name))
+                    .append("\"} ");
+                output.push_back(alert.active ? '1' : '0');
+                output.push_back('\n');
                 activeAlerts += alert.active ? 1 : 0;
             }
         };
@@ -153,20 +177,31 @@ std::string RuntimeDiagnostics::prometheus(std::span<const RuntimeDiagnostics> w
         if (sample && sample->worker == index) {
             appendAlerts(sample->alerts);
             const auto age = sample->oldestAtMs == 0 ? 0 : (std::max)(std::int64_t{ 0 }, now - sample->oldestAtMs);
-            output << "iot_engine_outbox_oldest_age_ms{worker=\"" << index << "\"} " << age << '\n'
-                   << "iot_engine_outbox_pending{worker=\"" << index << "\"} " << sample->pending << '\n'
-                   << "iot_engine_outbox_dead_lettered{worker=\"" << index << "\"} " << sample->deadLettered << '\n'
-                   << "iot_engine_outbox_retention_days{worker=\"" << index << "\"} " << sample->retentionDays << '\n';
+            output.append("iot_engine_outbox_oldest_age_ms{worker=\"").append(index).append("\"} ");
+            appendInt(age);
+            output.append("\niot_engine_outbox_pending{worker=\"").append(index).append("\"} ");
+            appendInt(sample->pending);
+            output.append("\niot_engine_outbox_dead_lettered{worker=\"").append(index).append("\"} ");
+            appendInt(sample->deadLettered);
+            output.append("\niot_engine_outbox_retention_days{worker=\"").append(index).append("\"} ");
+            appendInt(sample->retentionDays);
+            output.push_back('\n');
         }
-        output << "iot_engine_active_alerts{worker=\"" << index << "\"} " << activeAlerts << '\n';
+        output.append("iot_engine_active_alerts{worker=\"").append(index).append("\"} ");
+        appendInt(activeAlerts);
+        output.push_back('\n');
         for (const auto& [name, value] : worker.counters_) {
-            output << sanitizeMetric(name) << "{worker=\"" << index << "\"} " << value << '\n';
+            output.append(sanitizeMetric(name)).append("{worker=\"").append(index).append("\"} ");
+            appendInt(value);
+            output.push_back('\n');
         }
         for (const auto& [name, value] : worker.gauges_) {
-            output << sanitizeMetric(name) << "{worker=\"" << index << "\"} " << value << '\n';
+            output.append(sanitizeMetric(name)).append("{worker=\"").append(index).append("\"} ");
+            appendInt(value);
+            output.push_back('\n');
         }
     }
-    return std::move(output).str();
+    return output;
 }
 
 bool RuntimeDiagnostics::areAllComponentsReadyLocked() const {

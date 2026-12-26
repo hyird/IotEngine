@@ -94,7 +94,7 @@ ruvia::task<service::common::Result<void>> ensureCodeAvailable(
 ruvia::db_query DeptService::directoryQuery(Directory scope) {
     using Dept = service::entities::DeptEntity;
     ruvia::db_query query;
-    query.select({ Dept::column<"id">().to_expr(), Dept::column<"name">().to_expr(), Dept::column<"materialized_path">().to_expr() })
+    query.select({ Dept::column<"id">().to_expr(), Dept::column<"name">().to_expr(), Dept::column<"materialized_path">().to_expr(), Dept::column<"status">().to_expr() })
         .from(Dept::table_name());
     if (scope != Directory::All) {
         query.where(Dept::column<"deleted_at">().is_null());

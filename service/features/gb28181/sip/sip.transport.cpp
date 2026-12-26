@@ -5,6 +5,7 @@
 #include <asio/write.hpp>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <exception>
@@ -130,9 +131,17 @@ std::string escapeXmlText(std::string_view value) {
 
 std::string makeToken(const char* prefix) {
     static thread_local std::mt19937_64 rng{ std::random_device{}() };
-    std::ostringstream output;
-    output << prefix << std::chrono::steady_clock::now().time_since_epoch().count() << rng();
-    return output.str();
+    std::string output(prefix);
+    output.reserve(output.size() + 44);
+    char buf[32];
+    const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+    if (const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), ticks); ec == std::errc{}) {
+        output.append(buf, static_cast<std::size_t>(end - buf));
+    }
+    if (const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), rng()); ec == std::errc{}) {
+        output.append(buf, static_cast<std::size_t>(end - buf));
+    }
+    return output;
 }
 
 std::string ptzCommand(const std::string& action, uint8_t speed) {
@@ -251,18 +260,29 @@ struct CSeqValue {
 };
 
 std::optional<CSeqValue> parseCSeq(const std::string& value) {
-    std::istringstream input(value);
-    std::string numberText;
-    std::string method;
-    std::string extra;
-    if (!(input >> numberText >> method) || (input >> extra)) {
+    const auto nextToken = [](std::string_view& text) -> std::string_view {
+        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
+            text.remove_prefix(1);
+        }
+        std::size_t pos = 0;
+        while (pos < text.size() && !std::isspace(static_cast<unsigned char>(text[pos]))) {
+            ++pos;
+        }
+        const auto token = text.substr(0, pos);
+        text.remove_prefix(pos);
+        return token;
+    };
+    std::string_view rest = value;
+    const auto numberText = nextToken(rest);
+    const auto method = nextToken(rest);
+    if (numberText.empty() || method.empty() || !nextToken(rest).empty()) {
         return std::nullopt;
     }
     const auto number = ruvia::parse_integer<unsigned int>(numberText);
     if (!number) {
         return std::nullopt;
     }
-    return CSeqValue{ .number = *number, .method = std::move(method) };
+    return CSeqValue{ .number = *number, .method = std::string(method) };
 }
 
 std::optional<std::uint64_t> connectionId(const SipServer::SipPeer& remote) {
@@ -1204,11 +1224,14 @@ void SipServer::handleRegister(const SipMessage& message, const SipPeer& remote)
     }
     if (!proof || replay) {
         const auto nonce = DigestAuth::makeNonce(sipConfig_.password);
-        std::ostringstream auth;
-        auth << "WWW-Authenticate: Digest realm=\"" << sipConfig_.domain
-             << "\", nonce=\"" << nonce
-             << "\", algorithm=MD5, qop=\"auth\"\r\n";
-        sendResponse(message, remote, 401, "Unauthorized", auth.str());
+        std::string auth;
+        auth.reserve(80 + sipConfig_.domain.size() + nonce.size());
+        auth.append("WWW-Authenticate: Digest realm=\"")
+            .append(sipConfig_.domain)
+            .append("\", nonce=\"")
+            .append(nonce)
+            .append("\", algorithm=MD5, qop=\"auth\"\r\n");
+        sendResponse(message, remote, 401, "Unauthorized", auth);
         if (sipConfig_.logging) {
             LOG_DEBUG << "[GB28181][Register] Auth challenge sent, device_hint="
                       << extractUserFromSipUri(message.header("From"))
@@ -1375,36 +1398,43 @@ void SipServer::handleMessage(const SipMessage& message, const SipPeer& remote) 
 }
 
 void SipServer::sendResponse(const SipMessage& request, const SipPeer& remote, int statusCode, const std::string& reason, const std::string& extraHeaders, const std::string& deviceId, std::uint64_t generation) {
-    std::ostringstream response;
-    response << "SIP/2.0 " << statusCode << ' ' << reason << "\r\n";
-
     const auto via = request.header("Via");
     const auto from = request.header("From");
     const auto to = request.header("To");
     const auto callId = request.header("Call-ID");
     const auto cseq = request.header("CSeq");
 
+    std::string response;
+    response.reserve(128 + reason.size() + via.size() + from.size() + to.size() + callId.size() + cseq.size() + extraHeaders.size());
+    response.append("SIP/2.0 ");
+    char codeBuf[16];
+    if (const auto [end, ec] = std::to_chars(codeBuf, codeBuf + sizeof(codeBuf), statusCode); ec == std::errc{}) {
+        response.append(codeBuf, static_cast<std::size_t>(end - codeBuf));
+    }
+    response.push_back(' ');
+    response.append(reason).append("\r\n");
+
     if (!via.empty()) {
-        response << "Via: " << via << "\r\n";
+        response.append("Via: ").append(via).append("\r\n");
     }
     if (!from.empty()) {
-        response << "From: " << from << "\r\n";
+        response.append("From: ").append(from).append("\r\n");
     }
     if (!to.empty()) {
-        response << "To: " << to << "\r\n";
+        response.append("To: ").append(to).append("\r\n");
     }
     if (!callId.empty()) {
-        response << "Call-ID: " << callId << "\r\n";
+        response.append("Call-ID: ").append(callId).append("\r\n");
     }
     if (!cseq.empty()) {
-        response << "CSeq: " << cseq << "\r\n";
+        response.append("CSeq: ").append(cseq).append("\r\n");
     }
 
-    response << "User-Agent: gb28181-platform-cpp\r\n";
-    response << extraHeaders;
-    response << "Content-Length: 0\r\n\r\n";
+    response.append("User-Agent: gb28181-platform-cpp\r\n");
+    response.append(extraHeaders);
+    response.append("Content-Length: 0\r\n\r\n");
 
-    if (sendRequest(std::move(response).str(), remote, deviceId, generation) && sipConfig_.logging) {
+    if (sendRequest(std::move(response), remote, deviceId, generation) && sipConfig_.logging) {
         LOG_DEBUG << "[GB28181][SIP] Response sent, status=" << statusCode
                   << ", reason=\"" << reason << "\""
                   << ", remote=" << transportName(remote.transport) << " " << peerToString(remote)

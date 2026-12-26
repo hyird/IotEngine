@@ -109,8 +109,14 @@ class WriteDirectory final {
         bool granted{};
     };
 
+    struct StringHash final {
+        using is_transparent = void;
+
+        std::size_t operator()(std::string_view value) const noexcept { return std::hash<std::string_view>{}(value); }
+    };
+
     std::mutex mutex_;
-    std::unordered_map<std::string, Entry> entries_;
+    std::unordered_map<std::string, Entry, StringHash, std::equal_to<>> entries_;
 };
 
 // 连接、采集和提交共用本 Worker 的缓冲。取走样本不会释放容量，在途批次也计费。
@@ -203,7 +209,13 @@ class Buffer final {
         [[nodiscard]] bool busy() const noexcept { return queued || held || deadline; }
     };
 
-    using Devices = std::unordered_map<std::string, Device>;
+    struct StringHash final {
+        using is_transparent = void;
+
+        std::size_t operator()(std::string_view value) const noexcept { return std::hash<std::string_view>{}(value); }
+    };
+
+    using Devices = std::unordered_map<std::string, Device, StringHash, std::equal_to<>>;
     void retire(const std::string& device, Device& state, const DeviceAction& forget);
 
     std::shared_ptr<WriteDirectory> directory_;

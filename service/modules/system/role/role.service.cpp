@@ -67,7 +67,15 @@ ruvia::task<service::common::Result<Authority>> loadAuthority(Database database,
     if (withDepartment) {
         query.left_join(Dept::directoryQuery(scope == Scope::Device ? Dept::Directory::Enabled : Dept::Directory::Existing), "d", ruvia::db_expr::table_column("d", "id") == departmentId);
     }
-    query.select({ Role::column<"code">("r").coalesce_text(), Role::column<"permissions">("r").coalesce_text(), { "department_id", scope == Scope::Device ? sql::emptyText("id", "d") : sql::emptyText("department_id", "member") }, { "department_path", withDepartment ? sql::emptyText("materialized_path", "d") : sql::text("") }, { "id", roles ? sql::emptyText("id", "r") : sql::text("") }, { "name", roles ? sql::emptyText("name", "r") : sql::text("") } });
+    const auto enabledDepartmentPath = scope == Scope::Device
+        ? sql::emptyText("materialized_path", "d")
+        : withDepartment
+        ? ruvia::db_expr::case_when(
+              { { ruvia::db_expr::table_column("d", "status") == "enabled", sql::emptyText("materialized_path", "d") } },
+              sql::text("")
+          )
+        : sql::text("");
+    query.select({ Role::column<"code">("r").coalesce_text(), Role::column<"permissions">("r").coalesce_text(), { "department_id", scope == Scope::Device ? sql::emptyText("id", "d") : sql::emptyText("department_id", "member") }, { "department_path", withDepartment ? sql::emptyText("materialized_path", "d") : sql::text("") }, { "enabled_department_path", enabledDepartmentPath }, { "id", roles ? sql::emptyText("id", "r") : sql::text("") }, { "name", roles ? sql::emptyText("name", "r") : sql::text("") } });
     if (roles) {
         query.order_by(Role::column<"id">("r").asc());
     }
@@ -81,6 +89,7 @@ ruvia::task<service::common::Result<Authority>> loadAuthority(Database database,
     Authority result;
     result.departmentId = rows[0].template get<"department_id">();
     result.departmentPath = rows[0].template get<"department_path">();
+    result.enabledDepartmentPath = rows[0].template get<"enabled_department_path">();
     for (const auto& row : rows) {
         const auto& code = row.template get<"code">();
         if (code.empty()) {

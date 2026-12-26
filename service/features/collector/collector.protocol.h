@@ -2,17 +2,16 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <locale>
 #include <memory>
 #include <optional>
 #include <set>
 #include <span>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -250,12 +249,19 @@ Number integer(std::string_view value, std::string_view name) {
 }
 
 inline double decimal(std::string_view value, std::string_view name) {
+    if (value.empty() || std::isspace(static_cast<unsigned char>(value.front()))) {
+        throw std::invalid_argument("command_invalid: " + std::string(name) + " must be a finite number");
+    }
+    auto parseView = value;
+    if (parseView.front() == '+') {
+        parseView.remove_prefix(1);
+        if (parseView.empty() || parseView.front() == '+' || parseView.front() == '-') {
+            throw std::invalid_argument("command_invalid: " + std::string(name) + " must be a finite number");
+        }
+    }
     double result{};
-    std::istringstream input{ std::string(value) };
-    input.imbue(std::locale::classic());
-    input >> std::noskipws >> result;
-    char trailing{};
-    if (!input || input >> trailing || !std::isfinite(result)) {
+    const auto [end, ec] = std::from_chars(parseView.data(), parseView.data() + parseView.size(), result);
+    if (ec != std::errc{} || end != parseView.data() + parseView.size() || !std::isfinite(result)) {
         throw std::invalid_argument("command_invalid: " + std::string(name) + " must be a finite number");
     }
     return result;

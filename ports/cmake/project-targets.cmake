@@ -2,6 +2,8 @@ include_guard(GLOBAL)
 
 option(IOT_ENGINE_OPTIMIZE_LINK
     "Enable Release section GC, hidden visibility, and LLD ICF on non-MSVC Clang builds" ON)
+option(IOT_ENGINE_THIN_LTO
+    "Enable Release ThinLTO on non-MSVC Clang builds" OFF)
 
 function(iot_engine_configure_target target)
     if(MSVC)
@@ -14,12 +16,18 @@ function(iot_engine_configure_target target)
             $<$<CONFIG:Release>:-fdata-sections>
             $<$<CONFIG:Release>:-fvisibility=hidden>
             $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:-fvisibility-inlines-hidden>)
+        if(IOT_ENGINE_THIN_LTO)
+            target_compile_options("${target}" PRIVATE $<$<CONFIG:Release>:-flto=thin>)
+        endif()
         get_target_property(target_type "${target}" TYPE)
         if(target_type STREQUAL "EXECUTABLE")
             target_link_options("${target}" PRIVATE
                 $<$<CONFIG:Release>:-Wl,--gc-sections>
                 $<$<CONFIG:Release>:-Wl,--icf=safe>
                 $<$<CONFIG:Release>:-Wl,-O2>)
+            if(IOT_ENGINE_THIN_LTO)
+                target_link_options("${target}" PRIVATE $<$<CONFIG:Release>:-flto=thin>)
+            endif()
         endif()
     endif()
 endfunction()

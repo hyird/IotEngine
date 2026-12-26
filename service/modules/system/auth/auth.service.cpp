@@ -238,6 +238,16 @@ ruvia::task<service::common::Result<void>> AuthService::requirePermission(
             .departmentPath = authority->departmentPath,
             .superadmin = authority->allows("*"),
         });
+        c.bindRequestDeviceActor(service::middleware::RequestDeviceActorSnapshot{
+            .userId = std::string(userId),
+            .departmentPath = authority->enabledDepartmentPath,
+            .superadmin = authority->superadmin,
+            .canEdit = authority->allows("iot:device:edit"),
+            .canDelete = authority->allows("iot:device:delete"),
+            .canShare = authority->allows("iot:device:share"),
+            .canCommand = authority->allows("iot:device:command"),
+            .canGroupShare = authority->allows("iot:device-group:share"),
+        });
         co_return authority->allows(permission);
     };
     const auto allowed = co_await c.authorization<service::common::Result<bool>>(

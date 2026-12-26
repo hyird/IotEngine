@@ -57,6 +57,17 @@ class AuthorizationCache final {
     std::uint64_t generation_ = 0;
 };
 
+struct RequestDeviceActorSnapshot final {
+    std::string userId;
+    std::string departmentPath;
+    bool superadmin{};
+    bool canEdit{};
+    bool canDelete{};
+    bool canShare{};
+    bool canCommand{};
+    bool canGroupShare{};
+};
+
 // Single-request authorization facts resolved during this HTTP request;
 // strictly bound to AuthMiddleware's coroutine frame and never shared across requests.
 struct RequestAclSnapshot final {
@@ -68,6 +79,7 @@ struct RequestAclSnapshot final {
 
 struct RequestAclSlot final {
     mutable std::optional<RequestAclSnapshot> value;
+    mutable std::optional<RequestDeviceActorSnapshot> deviceActor;
 };
 
 // Each operation binds its actor identity and cancellation scope on the accepting Worker.
@@ -153,6 +165,23 @@ class RequestContext {
         }
         if (const auto* slot = std::get<ruvia::context*>(connection_)->state().try_get<RequestAclSlot>()) {
             slot->value = std::move(snapshot);
+        }
+    }
+
+    [[nodiscard]] const RequestDeviceActorSnapshot* requestDeviceActor(std::string_view targetUserId) const noexcept {
+        if (authorizations_ != nullptr || !std::holds_alternative<ruvia::context*>(connection_)) {
+            return nullptr;
+        }
+        const auto* slot = std::get<ruvia::context*>(connection_)->state().try_get<RequestAclSlot>();
+        return slot && slot->deviceActor && slot->deviceActor->userId == targetUserId ? &*slot->deviceActor : nullptr;
+    }
+
+    void bindRequestDeviceActor(RequestDeviceActorSnapshot snapshot) const {
+        if (authorizations_ != nullptr || !std::holds_alternative<ruvia::context*>(connection_)) {
+            return;
+        }
+        if (const auto* slot = std::get<ruvia::context*>(connection_)->state().try_get<RequestAclSlot>()) {
+            slot->deviceActor = std::move(snapshot);
         }
     }
 

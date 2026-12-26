@@ -1,5 +1,6 @@
 #include "service/features/edge/edge.protocol.h"
 
+#include <charconv>
 #include <cmath>
 #include <utility>
 
@@ -20,14 +21,29 @@ ruvia::json_value decimalValue(std::string_view text) {
     return std::move(*number);
 }
 
+template <typename Int>
+ruvia::json_value integerJsonValue(Int value) {
+    char buffer[32];
+    const auto [end, ec] = std::to_chars(buffer, buffer + sizeof(buffer), value);
+    if (ec != std::errc{}) {
+        return ruvia::json_value::parse(ruvia::to_json(value)).value();
+    }
+    return ruvia::json_value::parse(std::string(buffer, static_cast<std::size_t>(end - buffer))).value();
+}
+
 ruvia::json_value projectedScalar(const pb::ScalarValue& value, bool nativeBoolean) {
+    static const auto kTrue = ruvia::json_value::parse("true").value();
+    static const auto kFalse = ruvia::json_value::parse("false").value();
+    static const auto kOne = ruvia::json_value::parse("1").value();
+    static const auto kZero = ruvia::json_value::parse("0").value();
     switch (value.value_case()) {
         case pb::ScalarValue::kBoolValue:
-            return ruvia::json_value::parse(nativeBoolean ? ruvia::to_json(value.bool_value()) : ruvia::to_json(int(value.bool_value()))).value();
+            return nativeBoolean ? (value.bool_value() ? kTrue.clone() : kFalse.clone())
+                                 : (value.bool_value() ? kOne.clone() : kZero.clone());
         case pb::ScalarValue::kSignedValue:
-            return ruvia::json_value::parse(ruvia::to_json(value.signed_value())).value();
+            return integerJsonValue(value.signed_value());
         case pb::ScalarValue::kUnsignedValue:
-            return ruvia::json_value::parse(ruvia::to_json(value.unsigned_value())).value();
+            return integerJsonValue(value.unsigned_value());
         case pb::ScalarValue::kDoubleValue:
             return ruvia::json_value::parse(ruvia::to_json(value.double_value())).value();
         case pb::ScalarValue::kStringValue:

@@ -829,15 +829,28 @@ class RequestAclProbeController final {
             .departmentPath = "/dept-1/",
             .superadmin = true,
         });
+        first.bindRequestDeviceActor({
+            .userId = first.userId,
+            .departmentPath = "/dept-1/",
+            .superadmin = false,
+            .canEdit = true,
+            .canDelete = false,
+            .canShare = true,
+            .canCommand = true,
+            .canGroupShare = false,
+        });
         service::middleware::RequestContext second(c, "018f0000-0000-7000-8000-000000000001");
         const auto* reused = second.requestAcl(second.userId);
         require(reused != nullptr && reused->departmentId == "dept-1" && reused->departmentPath == "/dept-1/" && reused->superadmin, "single-request ACL snapshot was not reused");
         require(second.requestAcl("018f0000-0000-7000-8000-000000000002") == nullptr, "request ACL leaked to a different user");
+        const auto* reusedDevice = second.requestDeviceActor(second.userId);
+        require(reusedDevice != nullptr && reusedDevice->departmentPath == "/dept-1/" && !reusedDevice->superadmin && reusedDevice->canEdit && !reusedDevice->canDelete && reusedDevice->canShare && reusedDevice->canCommand && !reusedDevice->canGroupShare, "single-request DeviceActor snapshot was not reused");
+        require(second.requestDeviceActor("018f0000-0000-7000-8000-000000000002") == nullptr, "request DeviceActor leaked to a different user");
 
         service::middleware::AuthorizationCache liveCache;
         service::middleware::RequestContext sse(c, "018f0000-0000-7000-8000-000000000001");
         sse.shareAuthorization(liveCache);
-        require(sse.requestAcl(sse.userId) == nullptr, "SSE context must bypass plain HTTP request ACL snapshot");
+        require(sse.requestAcl(sse.userId) == nullptr && sse.requestDeviceActor(sse.userId) == nullptr, "SSE context must bypass plain HTTP request ACL snapshot");
         co_return c.text("ok");
     }
 };

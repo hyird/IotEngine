@@ -2,16 +2,15 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <iomanip>
 #include <map>
 #include <optional>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -87,10 +86,18 @@ inline std::vector<std::uint8_t> encodeValue(const ElementDefinition& element, s
             throw std::invalid_argument("command_invalid: SL651 data definition is invalid");
         }
         const auto capacity = length - (parsed < 0 ? 1 : 0);
-        std::ostringstream decimal;
-        decimal.imbue(std::locale::classic());
-        decimal << std::fixed << std::setprecision(static_cast<int>(element.digits)) << std::abs(parsed);
-        auto decimalValue = decimal.str();
+        char buffer[128];
+        const auto [end, ec] = std::to_chars(
+            buffer,
+            buffer + sizeof(buffer),
+            std::abs(parsed),
+            std::chars_format::fixed,
+            static_cast<int>(element.digits)
+        );
+        if (ec != std::errc{}) {
+            throw std::invalid_argument("command_invalid: SL651 BCD is too long");
+        }
+        std::string decimalValue(buffer, static_cast<std::size_t>(end - buffer));
         std::erase(decimalValue, '.');
         if (decimalValue.size() > capacity * 2) {
             throw std::invalid_argument("command_invalid: SL651 BCD is too long");

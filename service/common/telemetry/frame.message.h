@@ -42,7 +42,10 @@ class Frame final {
     std::int64_t receivedAt{};
     std::shared_ptr<const FrameLayout> layout;
 
-    void reserve(std::size_t count) { offsets_.reserve(count); }
+    void reserve(std::size_t count) {
+        offsets_.reserve(count);
+        values_.reserve(count * 8U + 2U);
+    }
 
     // 按布局顺序追加一个 JSON 值。只保存原文，数值字面量不经浮点转换。
     void append(std::string_view token) {

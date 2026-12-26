@@ -188,11 +188,18 @@ std::string DigestAuth::makeNonce(const std::string& secret) {
             std::chrono::system_clock::now().time_since_epoch()
         )
             .count();
-    std::ostringstream payload;
-    payload << std::hex << timestamp << '.';
-    auto value = std::move(payload).str();
+    std::string value;
+    value.reserve(16 + 1 + bytes.size() * 2 + 1 + 64);
+    char hexTime[24];
+    const auto [end, ec] = std::to_chars(hexTime, hexTime + sizeof(hexTime), static_cast<std::uint64_t>(timestamp), 16);
+    if (ec == std::errc{}) {
+        value.append(hexTime, static_cast<std::size_t>(end - hexTime));
+    }
+    value.push_back('.');
     ruvia::append_lower_hex(value, bytes);
-    return value + "." + hmacSha256Hex(secret, value);
+    value.push_back('.');
+    value.append(hmacSha256Hex(secret, std::string_view(value.data(), value.size() - 1)));
+    return value;
 }
 
 std::optional<DigestAuth::Proof>
@@ -301,25 +308,38 @@ std::optional<SipMessage> SipMessage::parse(std::string_view raw) {
     auto lines = raw.substr(0, headerEnd);
     message.startLine.assign(takeLine(lines));
 
-    std::istringstream start(message.startLine);
-    if (message.startLine.rfind("SIP/2.0", 0) == 0) {
-        std::string version;
-        std::string status;
-        start >> version >> status;
+    const auto nextToken = [](std::string_view& text) -> std::string_view {
+        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
+            text.remove_prefix(1);
+        }
+        std::size_t pos = 0;
+        while (pos < text.size() && !std::isspace(static_cast<unsigned char>(text[pos]))) {
+            ++pos;
+        }
+        const auto token = text.substr(0, pos);
+        text.remove_prefix(pos);
+        return token;
+    };
+    std::string_view rest = message.startLine;
+    if (rest.starts_with("SIP/2.0")) {
+        const auto version = nextToken(rest);
+        const auto status = nextToken(rest);
         const auto code = ruvia::parse_integer<int>(status);
         if (version != "SIP/2.0" || !code || *code < 100 || *code > 699) {
             return std::nullopt;
         }
         message.statusCode = *code;
-        std::getline(start, message.reasonPhrase);
-        message.reasonPhrase = trim(message.reasonPhrase);
+        message.reasonPhrase = trim(std::string(rest));
     } else {
-        std::string version;
-        std::string extra;
-        start >> message.method >> message.requestUri >> version;
-        if (version != "SIP/2.0" || (start >> extra)) {
+        const auto method = nextToken(rest);
+        const auto requestUri = nextToken(rest);
+        const auto version = nextToken(rest);
+        const auto extra = nextToken(rest);
+        if (method.empty() || requestUri.empty() || version != "SIP/2.0" || !extra.empty()) {
             return std::nullopt;
         }
+        message.method.assign(method);
+        message.requestUri.assign(requestUri);
     }
 
     if (message.method.empty() && message.statusCode == 0) {

@@ -54,9 +54,34 @@ service::common::Result<DeviceAccessLevel> requireLevel(std::int64_t rank, Devic
 } // namespace
 
 ruvia::task<service::common::Result<DeviceActor>> DeviceAccessService::actor(service::middleware::RequestContext& c) {
-    return c.authorization<service::common::Result<DeviceActor>>("device-actor:" + c.userId, [&c]() {
+    if (const auto* cached = c.requestDeviceActor(c.userId)) {
+        co_return DeviceActor{
+            .userId = cached->userId,
+            .departmentPath = cached->departmentPath,
+            .superadmin = cached->superadmin,
+            .canEdit = cached->canEdit,
+            .canDelete = cached->canDelete,
+            .canShare = cached->canShare,
+            .canCommand = cached->canCommand,
+            .canGroupShare = cached->canGroupShare,
+        };
+    }
+    auto loaded = co_await c.authorization<service::common::Result<DeviceActor>>("device-actor:" + c.userId, [&c]() {
         return resolveActor(c);
     });
+    if (loaded) {
+        c.bindRequestDeviceActor(service::middleware::RequestDeviceActorSnapshot{
+            .userId = loaded->userId,
+            .departmentPath = loaded->departmentPath,
+            .superadmin = loaded->superadmin,
+            .canEdit = loaded->canEdit,
+            .canDelete = loaded->canDelete,
+            .canShare = loaded->canShare,
+            .canCommand = loaded->canCommand,
+            .canGroupShare = loaded->canGroupShare,
+        });
+    }
+    co_return loaded;
 }
 
 ruvia::task<service::common::Result<void>> DeviceAccessService::requireGroupOwner(service::middleware::RequestContext& c, std::string_view groupId) {

@@ -31,9 +31,15 @@ class Deadlines final {
     [[nodiscard]] std::vector<std::string> take(std::int64_t now, std::size_t limit);
 
   private:
+    struct StringHash final {
+        using is_transparent = void;
+
+        std::size_t operator()(std::string_view value) const noexcept { return std::hash<std::string_view>{}(value); }
+    };
+
     using Timers = std::multimap<std::int64_t, std::string>;
     Timers timers_;
-    std::unordered_map<std::string, Timers::iterator> devices_;
+    std::unordered_map<std::string, Timers::iterator, StringHash, std::equal_to<>> devices_;
 };
 
 // 派生定义仍与触发样本一致的设备。设备停报期间可能已改配置或停用，到期前须核对。

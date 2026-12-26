@@ -312,7 +312,7 @@ ruvia::db_predicate matchesBinding() {
 RUVIA_MODEL(Binding, RUVIA_REQUIRED_FIELD(rule_id, ruvia::uuid), RUVIA_REQUIRED_FIELD(device_id, ruvia::uuid), RUVIA_REQUIRED_FIELD(version, ruvia::model_string));
 
 // 改绑不能继承另一设备的活动告警或静默期；也不能让旧目录读到已改绑规则的新进度。
-ruvia::task<void> loadProgress(ruvia::db_executor database, const ruvia::model_array<Binding>& missing, std::unordered_map<std::string, Progress>& progress) {
+ruvia::task<void> loadProgress(ruvia::db_executor database, const ruvia::model_array<Binding>& missing, AlertEngine::ProgressMap& progress) {
     const ruvia::pg_source_column columns[]{ { "rule_id", { Type::uuid } }, { "device_id", { Type::uuid } }, { "version", { Type::text } } };
     auto query = database.repository<Record>().query_builder("a");
     const auto triggered = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, Expr::max(Record::column<"triggered_at">("a").to_expr())) * 1000;
@@ -357,8 +357,15 @@ PointValues pointValues(const DeviceRules& rules, const std::map<std::string, te
             continue;
         }
         const auto token = found->second.value();
+        if (token.empty()) {
+            continue;
+        }
         if (token.front() == '"') {
-            result.emplace(key, scalarText(ruvia::json_value::parse(token).value()));
+            if (token.size() >= 2 && token.back() == '"' && token.find('\\') == std::string_view::npos) {
+                result.emplace(key, token.substr(1, token.size() - 2));
+            } else {
+                result.emplace(key, scalarText(ruvia::json_value::parse(token).value()));
+            }
         } else if (token.front() != 'n' && token.front() != '{' && token.front() != '[') {
             result.emplace(key, token);
         }
@@ -514,7 +521,7 @@ void AlertEngine::bind(const std::shared_ptr<const RuleIndex>& rules) {
         return;
     }
     // 只有内容未变的规则保留触发进度。
-    std::unordered_map<std::string, Progress> kept;
+    AlertEngine::ProgressMap kept;
     for (const auto& [id, device] : *rules) {
         const auto previous = rules_->find(id);
         if (previous == rules_->end()) {

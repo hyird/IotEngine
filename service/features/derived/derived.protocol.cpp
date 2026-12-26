@@ -1,6 +1,7 @@
 #include "service/features/derived/derived.protocol.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <iterator>
@@ -273,8 +274,20 @@ RUVIA_MODEL(WindowRecord, RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string, RUVIA_
 RUVIA_MODEL(StateRecordView, RUVIA_OPTIONAL_FIELD(latest, ruvia::json_object, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(windows, ruvia::json_object, RUVIA_NULLABLE));
 
 ruvia::json_value scalarToken(const Sample& sample) {
+    static const auto kTrue = ruvia::json_value::parse("true").value();
+    static const auto kFalse = ruvia::json_value::parse("false").value();
     if (sample.scalar) {
-        return std::visit([](auto number) {
+        return std::visit([](auto number) -> ruvia::json_value {
+            using Value = std::decay_t<decltype(number)>;
+            if constexpr (std::is_same_v<Value, bool>) {
+                return number ? kTrue.clone() : kFalse.clone();
+            } else if constexpr (std::is_integral_v<Value>) {
+                char buffer[32];
+                const auto [end, ec] = std::to_chars(buffer, buffer + sizeof(buffer), number);
+                if (ec == std::errc{}) {
+                    return ruvia::json_value::parse(std::string(buffer, static_cast<std::size_t>(end - buffer))).value();
+                }
+            }
             return ruvia::json_value::parse(ruvia::to_json(number)).value();
         },
                           *sample.scalar);
