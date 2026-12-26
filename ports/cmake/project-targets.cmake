@@ -3,7 +3,7 @@ include_guard(GLOBAL)
 option(IOT_ENGINE_OPTIMIZE_LINK
     "Enable Release section GC, hidden visibility, and LLD ICF on non-MSVC Clang builds" ON)
 option(IOT_ENGINE_THIN_LTO
-    "Enable Release ThinLTO on non-MSVC Clang builds" OFF)
+    "Enable Release ThinLTO on non-MSVC Clang builds" ON)
 
 function(iot_engine_configure_target target)
     if(MSVC)
@@ -26,7 +26,10 @@ function(iot_engine_configure_target target)
                 $<$<CONFIG:Release>:-Wl,--icf=safe>
                 $<$<CONFIG:Release>:-Wl,-O2>)
             if(IOT_ENGINE_THIN_LTO)
-                target_link_options("${target}" PRIVATE $<$<CONFIG:Release>:-flto=thin>)
+                target_link_options("${target}" PRIVATE
+                    $<$<CONFIG:Release>:-flto=thin>
+                    $<$<CONFIG:Release>:-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/.thinlto-cache>
+                    $<$<CONFIG:Release>:-Wl,--thinlto-cache-policy=cache_size_bytes=2g>)
             endif()
         endif()
     endif()
