@@ -208,17 +208,42 @@ try {
         assert.deepEqual(competing.map((m) => m.code).sort(), [0, 18009]);
         assert.equal((await db`SELECT id FROM device_group WHERE name=${sameName}`).length, 1);
 
-        // Opposite moves must observe a complete, acyclic tree after a lock wait.
-        const moves = await Promise.all(
-            groups.map((id, index) =>
-                send('PUT', `/v1/devices/groups/${id}`, { parent_id: groups[1 - index] })
-            )
-        );
+        // Queue the first move behind its source row, then let the opposite move
+        // reach the same lock chain before releasing either request.
+        const pending: Promise<{ code: number }>[] = [];
+        await db.begin(async (tx) => {
+            await tx`SELECT id FROM device_group WHERE id=${groups[0]} FOR UPDATE`;
+            for (const [index, id] of groups.entries()) {
+                pending.push(
+                    send('PUT', `/v1/devices/groups/${id}`, { parent_id: groups[1 - index] })
+                );
+                await until(
+                    async () =>
+                        (
+                            await tx`SELECT count(DISTINCT pid)::int AS waiting FROM pg_locks
+                                WHERE NOT granted AND pid IN (
+                                    SELECT pid FROM pg_locks
+                                    WHERE granted AND relation='device_group'::regclass
+                                )`
+                        )[0].waiting === pending.length,
+                    'opposite group moves did not reach the row lock barrier',
+                    3000
+                );
+            }
+        });
+        const moves = await Promise.all(pending);
         assert.deepEqual(moves.map((m) => m.code).sort(), [0, 18009]);
         const moved = moves.findIndex((m) => m.code === 0);
         const [child] = await db`SELECT parent_id FROM device_group WHERE id=${groups[moved]}`;
         assert.equal(child.parent_id, groups[1 - moved]);
-        await request('PUT', `/v1/devices/groups/${groups[moved]}`, { parent_id: '' });
+        await request('PUT', `/v1/devices/groups/${groups[moved]}`, {
+            parent_id: '',
+            remark: 'detached',
+        });
+        const [root] =
+            await db`SELECT parent_id,remark FROM device_group WHERE id=${groups[moved]}`;
+        assert.equal(root.parent_id, null);
+        assert.equal(root.remark, 'detached');
 
         await request('PUT', direct, {
             shares: [{ ...share, subject_id: viewer.toUpperCase() }],

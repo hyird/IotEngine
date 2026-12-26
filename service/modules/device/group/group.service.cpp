@@ -236,35 +236,41 @@ ruvia::task<service::common::Result<void>> DeviceGroupService::update(service::m
         co_return service::common::err(next.error());
     }
     const auto updated = co_await infra::database::commitAndNotify(infra::database::onRow<Group>(c, id), [&](ruvia::db_transaction& tx) -> ruvia::task<service::common::Result<bool>> {
-        auto currentQuery = tx.repository<Group>().query_builder();
-        currentQuery.where(sql::activeId<Group>(id)).lock({ .mode_ = ruvia::db_row_lock::update });
-        const auto current = co_await currentQuery.get_first();
-        if (!current) {
-            co_return service::common::err(kGroupNotFoundErrorCode, "设备分组不存在", 404);
+        // 移动时源分组也必须按 UUID 顺序取锁，不能先单独锁住它。
+        bool moved = false;
+        if (parent) {
+            const auto locked = co_await lockParentChange(tx, id, *next);
+            if (!locked) {
+                co_return service::common::err(locked.error());
+            }
+            moved = *locked;
         }
         auto patch = changes.clone();
-        service::common::discardUnchangedColumns(patch, *current);
-        if (const auto& name = body.get<"name">(); name && patch.is_set<"name">()) {
-            if (auto available = co_await ensureNameAvailable(tx, name->view(), id); !available) {
-                co_return service::common::err(std::move(available.error()));
+        if (patch.is_dirty()) {
+            auto currentQuery = tx.repository<Group>().query_builder();
+            currentQuery.where(sql::activeId<Group>(id));
+            if (!parent) {
+                currentQuery.lock({ .mode_ = ruvia::db_row_lock::update });
+            }
+            const auto current = co_await currentQuery.get_first();
+            if (!current) {
+                co_return service::common::err(kGroupNotFoundErrorCode, "设备分组不存在", 404);
+            }
+            service::common::discardUnchangedColumns(patch, *current);
+            if (const auto& name = body.get<"name">(); name && patch.is_set<"name">()) {
+                if (auto available = co_await ensureNameAvailable(tx, name->view(), id); !available) {
+                    co_return service::common::err(std::move(available.error()));
+                }
             }
         }
-        bool moved = false;
-        const bool parentChanged = parent &&
-            (next->empty() ? current->has_value<"parent_id">() : (!current->has_value<"parent_id">() || current->get<"parent_id">() != *next));
-        if (!patch.is_dirty() && !parentChanged) {
+        if (!patch.is_dirty() && !moved) {
             co_return false;
         }
         auto update = tx.repository<Group>().update_builder();
         if (patch.is_dirty()) {
             update.set(patch);
         }
-        if (parentChanged) {
-            const auto movedResult = co_await lockParentChange(tx, id, *next);
-            if (!movedResult) {
-                co_return service::common::err(movedResult.error());
-            }
-            moved = *movedResult;
+        if (moved) {
             update.set(Group::column<"parent_id">().set_null_if_empty(*next));
         }
         update.set(Group::column<"updated_at">().set_now()).where(sql::activeId<Group>(id));

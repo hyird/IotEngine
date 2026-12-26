@@ -800,6 +800,15 @@ try {
     await request('GET', modbusPoints, undefined, 18001, user);
     await request('POST', modbusCommand, write, 18001, user);
     await request('GET', `${modbusEvents},${device}`, undefined, 10002, user);
+    await request(
+        'GET',
+        `${modbusCommandEvents},${commandIds[0].toUpperCase()}`,
+        undefined,
+        10002,
+        user
+    );
+    await request('GET', modbusEvents, undefined, 10005, user);
+    await request('GET', modbusCommandEvents, undefined, 10005, user);
     const modbus = await subscribe(modbusEvents, user);
     const modbusView: View = new Map([['realtime', await snapshot(modbus, 'realtime')]]);
     assert.deepEqual(rowsOf(modbusView, 'realtime'), []);

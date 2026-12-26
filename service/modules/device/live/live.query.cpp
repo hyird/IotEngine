@@ -398,14 +398,14 @@ ruvia::task<void> DeviceLiveQuery::serve(ruvia::stream_context& c, const DeviceE
 }
 
 ruvia::task<void> ModbusDeviceLiveQuery::serve(ruvia::stream_context& c, const ModbusDevicesQuery& query) {
-    auto live = service::middleware::EventStreamRequest::negotiate(c);
-    if (!live) {
-        c.respond(service::common::errorResponse(c, live.error()));
-        co_return;
-    }
     const auto ids = validatedIds(query.get<"deviceIds">().view(), 128);
     if (!ids) {
         c.respond(service::common::errorResponse(c, ids.error()));
+        co_return;
+    }
+    auto live = service::middleware::EventStreamRequest::negotiate(c);
+    if (!live) {
+        c.respond(service::common::errorResponse(c, live.error()));
         co_return;
     }
     const auto& telemetry = c.worker_state<common::TelemetryPort>();
@@ -421,14 +421,14 @@ ruvia::task<void> ModbusDeviceLiveQuery::serve(ruvia::stream_context& c, const M
 }
 
 ruvia::task<void> ModbusDeviceLiveQuery::serveCommands(ruvia::stream_context& c, const service::command::ModbusCommandEventsQuery& query) {
-    auto live = service::middleware::EventStreamRequest::negotiate(c);
-    if (!live) {
-        c.respond(service::common::errorResponse(c, live.error()));
-        co_return;
-    }
     const auto ids = validatedIds(query.get<"commandIds">().view(), 256);
     if (!ids) {
         c.respond(service::common::errorResponse(c, ids.error()));
+        co_return;
+    }
+    auto live = service::middleware::EventStreamRequest::negotiate(c);
+    if (!live) {
+        c.respond(service::common::errorResponse(c, live.error()));
         co_return;
     }
     const auto scope = service::message::live::joinIds(*ids);
