@@ -183,4 +183,60 @@ describe('device history chart series', () => {
         expect(getHistoryChartValue(data.outlet, time)).toBeUndefined();
         expect(getHistoryChartValue([], time)).toBeUndefined();
     });
+
+    test('matches points by label when column keys only carry configured ids and handles 50k sparse multi-stream records', () => {
+        const renamed = [
+            record('2026-01-01T00:00:00Z', {
+                legacy_temp: { name: '温度', unit: '℃', value: 16.2, value_type: 'number' },
+            }),
+        ];
+        const customColumns: Device.HistoryPointColumn[] = [
+            { key: 'temp_col', keys: ['missing_id'], label: '温度', order: 0, unit: '℃' },
+        ];
+        const matchedPoints = getHistoryChartPoints(renamed, customColumns);
+        expect(matchedPoints.map((p) => [p.key, p.kind])).toEqual([['temp_col', 'number']]);
+        const matchedSeries = buildHistoryChartSeries(renamed, matchedPoints);
+        expect(matchedSeries.series[0]?.data).toEqual([[Date.parse('2026-01-01T00:00:00Z'), 16.2]]);
+
+        const sparseDevice = {
+            elements: [
+                ...Array.from({ length: 8 }, (_, idx) =>
+                    element({ id: `m${idx}`, name: `主点位${idx}`, unit: 'kPa' })
+                ),
+                ...Array.from({ length: 4 }, (_, idx) =>
+                    element({ id: `d${idx}`, name: `派生${idx}`, unit: 'm3/h' })
+                ),
+            ],
+        };
+        const baseMs = Date.UTC(2026, 0, 1);
+        const bulkRecords: Device.HistoryRecord[] = new Array(50_000);
+        for (let i = 0; i < 50_000; ++i) {
+            const values: Record<string, Device.HistoryPointValue> =
+                i % 2 === 0
+                    ? {
+                          m0: number(i),
+                          m1: number(i + 1),
+                          m2: number(null),
+                          m3: number(10),
+                          m4: number(20),
+                          m5: number(30),
+                          m6: number(40),
+                          m7: number(50),
+                      }
+                    : {
+                          d0: number(i * 0.5),
+                          d1: number(100),
+                          d2: { value: i % 3 === 0 ? 1 : 0, value_type: 'boolean' },
+                          d3: { value: 'TEXT', value_type: 'string' },
+                      };
+            bulkRecords[i] = record(new Date(baseMs + i * 1000).toISOString(), values);
+        }
+        const cols = buildHistoryPointColumns(sparseDevice, bulkRecords);
+        const pts = getHistoryChartPoints(bulkRecords, cols);
+        // m2 has only null values and d3 is text, leaving 7 primary + 3 derived plottable points.
+        expect(pts.length).toBe(10);
+        const built = buildHistoryChartSeries(bulkRecords, pts);
+        expect(built.series[0]?.data.length).toBe(25_000);
+        expect(built.series[7]?.data.length).toBe(25_000);
+    });
 });

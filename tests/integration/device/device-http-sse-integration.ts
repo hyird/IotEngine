@@ -643,15 +643,35 @@ try {
         18001
     );
     // One record over the limit rejects the unpaged range instead of truncating it; paging the same range still works.
+    // Span 21+ days across compressed and uncompressed 7-day chunks to exercise chunk-aware deep jumps too.
     const bulkStart = new Date(Date.UTC(2026, 2, 1));
+    const bulkEnd = new Date(bulkStart.getTime() + 22 * 86400000);
     const widePoints = { message: historyPoint('Message', 'string', 'x'.repeat(64 * 1024)) };
     await insertHistory(new Date(bulkStart.getTime() + 1000).toISOString(), widePoints);
     const emptyLayout = await insertHistory(new Date(bulkStart.getTime() + 2000).toISOString(), {});
     await db`INSERT INTO telemetry_frame(device_id,report_time,id,layout_id,received_at,readings)
-        SELECT ${device}::uuid, ${bulkStart}::timestamptz + n * interval '1 second', gen_random_uuid(),
-               ${emptyLayout}::uuid, ${bulkStart}::timestamptz + n * interval '1 second', '[]'
+        SELECT ${device}::uuid, ${bulkStart}::timestamptz + n * interval '36 seconds', gen_random_uuid(),
+               ${emptyLayout}::uuid, ${bulkStart}::timestamptz + n * interval '36 seconds', '[]'
         FROM generate_series(3, 50001) AS n`;
-    const bulkRange = `startTime=${encodeURIComponent(bulkStart.toISOString())}&endTime=${encodeURIComponent(new Date(bulkStart.getTime() + 86400000).toISOString())}`;
+    await db`SELECT compress_chunk(format('%I.%I', chunk_schema, chunk_name)::regclass)
+        FROM timescaledb_information.chunks
+        WHERE hypertable_name = 'telemetry_frame'
+          AND NOT is_compressed
+          AND range_start >= ${bulkStart}::timestamptz
+          AND range_end <= ${new Date(bulkStart.getTime() + 10 * 86400000)}::timestamptz`;
+    const bulkRange = `startTime=${encodeURIComponent(bulkStart.toISOString())}&endTime=${encodeURIComponent(bulkEnd.toISOString())}`;
+    const reversedRange = `startTime=${encodeURIComponent(bulkEnd.toISOString())}&endTime=${encodeURIComponent(bulkStart.toISOString())}`;
+    assert.deepEqual(await request('GET', `/v1/devices/${device}/history?${reversedRange}`), {
+        list: [],
+        total: 0,
+        page: 1,
+        pageSize: 0,
+        totalPages: 0,
+    });
+    assert.deepEqual(
+        await request('GET', `/v1/devices/${device}/history?${reversedRange}&page=1&pageSize=20`),
+        { list: [], total: 0, page: 1, pageSize: 20, totalPages: 0 }
+    );
     const overLimit = await fetch(`${apiBase}/v1/devices/${device}/history?${bulkRange}`, {
         headers: { Accept: 'application/json', Authorization: `Bearer ${token(admin)}` },
         signal: AbortSignal.timeout(15000),
@@ -665,6 +685,38 @@ try {
         `/v1/devices/${device}/history?${bulkRange}&page=1&pageSize=100`
     );
     assert.deepEqual([bulkPage.total, bulkPage.list.length], [50001, 100]);
+    // Place the 14-day recent probe boundary on an exact row timestamp so the first page must stitch 5 probe rows + 95 older rows without duplicates or gaps.
+    const probeBoundaryEnd = new Date(
+        Date.parse(bulkPage.list[4].reportTime) + 14 * 86400000
+    ).toISOString();
+    const probeStitchedRange = `startTime=${encodeURIComponent(bulkStart.toISOString())}&endTime=${encodeURIComponent(probeBoundaryEnd)}`;
+    assert.deepEqual(
+        await request(
+            'GET',
+            `/v1/devices/${device}/history?${probeStitchedRange}&page=1&pageSize=100`
+        ),
+        bulkPage,
+        '14-day recent probe fallback duplicated or dropped rows at probeStart'
+    );
+    // Deep jump into the middle (skip >= 20000 across multiple compressed + uncompressed chunks) must match cursor continuation.
+    const bulkMidPrev = await request(
+        'GET',
+        `/v1/devices/${device}/history?${bulkRange}&page=250&pageSize=100`
+    );
+    const bulkMidJump = await request(
+        'GET',
+        `/v1/devices/${device}/history?${bulkRange}&page=251&pageSize=100`
+    );
+    const bulkMidCursor = await request(
+        'GET',
+        `/v1/devices/${device}/history?${bulkRange}&page=251&pageSize=100&${after(bulkMidPrev.list.at(-1))}`
+    );
+    assert.equal(bulkMidJump.list.length, 100);
+    assert.deepEqual(
+        bulkMidJump,
+        bulkMidCursor,
+        'chunk-aware deep jump diverged from cursor continuation'
+    );
     const bulkLast = await request(
         'GET',
         `/v1/devices/${device}/history?${bulkRange}&page=501&pageSize=100`
@@ -688,6 +740,12 @@ try {
             `/v1/devices/${device}/history?${bulkRange}&page=501&pageSize=100&${deepCursor}`
         ),
         bulkLast
+    );
+    await request(
+        'GET',
+        `/v1/devices/${device}/history?${reversedRange}&page=2&pageSize=100&${deepCursor}`,
+        undefined,
+        18002
     );
     assert.deepEqual(bulkLast.list[0].values, widePoints);
     await db`DELETE FROM telemetry_frame WHERE device_id=${device} AND id=${bulkPage.list[0].id} AND report_time=${bulkPage.list[0].reportTime}`;

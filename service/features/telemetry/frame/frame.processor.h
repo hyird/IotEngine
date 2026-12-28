@@ -43,6 +43,7 @@ class LayoutCache final {
     void markStored(const FrameLayout& layout);
     // 恢复快照和历史期间持有返回值，跨挂起点也能由 find 取回同一份布局。
     [[nodiscard]] ruvia::task<std::vector<LayoutPtr>> load(ruvia::db_executor database, std::span<const std::string> ids);
+    [[nodiscard]] ruvia::task<std::vector<LayoutPtr>> load(ruvia::db_executor database, std::span<const std::string_view> ids);
 
   private:
     static constexpr std::size_t kRecentLimit = 1024;

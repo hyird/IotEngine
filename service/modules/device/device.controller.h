@@ -88,7 +88,8 @@ class DeviceController final {
 
     ruvia::task<ruvia::http_response> history(ruvia::buffered_context& c, const DeviceIdParams& params, const DeviceHistoryQuery& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return service::common::respondData(c, co_await DeviceHistoryService::list(request, params.get<"id">().view(), query));
+        auto result = co_await DeviceHistoryService::list(request, params.get<"id">().view(), query);
+        co_return result ? c.json_raw(std::move(*result)) : service::common::errorResponse(c, result.error());
     }
 
     ruvia::task<ruvia::http_response> create(ruvia::buffered_context& c, const CreateDeviceBody& body) {

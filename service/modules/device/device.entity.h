@@ -31,7 +31,24 @@ RUVIA_DB_PROJECTION(ExternalIoNode, RUVIA_DB_COLUMN(node, std::string), RUVIA_DB
 RUVIA_DB_PROJECTION(DeviceRuntimeIdentity, RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(link_id, std::string), RUVIA_DB_COLUMN(mode, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(protocol, std::string), RUVIA_DB_COLUMN(target, std::string), RUVIA_DB_COLUMN(slave, std::int64_t), RUVIA_DB_COLUMN(registration_mode, std::string), RUVIA_DB_COLUMN(registration_key, std::string), RUVIA_DB_COLUMN(heartbeat_mode, std::string));
 
 inline constexpr std::string_view kDisableHistoryJit = "SET LOCAL jit = off";
+inline constexpr std::string_view kHistoryForceCustomPlan = "SET LOCAL plan_cache_mode = force_custom_plan";
+inline constexpr std::string_view kHistoryDisableParallel = "SET LOCAL max_parallel_workers_per_gather = 0";
 
-RUVIA_DB_PROJECTION(HistoryFrameRow, RUVIA_DB_COLUMN(id, ruvia::uuid), RUVIA_DB_COLUMN(report_time, ruvia::utc_microseconds), RUVIA_DB_COLUMN(received_at, ruvia::utc_microseconds), RUVIA_DB_COLUMN(layout_id, std::string), RUVIA_DB_COLUMN(readings, std::string), RUVIA_DB_COLUMN(quality, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(raw_payloads, std::string));
+inline constexpr std::string_view kHistoryChunkRangesSql =
+    "SELECT (quote_ident(chunk_schema) || '.' || quote_ident(chunk_name))::regclass::oid::bigint AS oid, "
+    "range_start, range_end "
+    "FROM timescaledb_information.chunks "
+    "WHERE hypertable_schema = 'public' AND hypertable_name = 'telemetry_frame' "
+    "AND range_start IS NOT NULL AND range_end IS NOT NULL";
+
+RUVIA_DB_PROJECTION(HistoryChunkCountRow, RUVIA_DB_COLUMN(oid, std::int64_t), RUVIA_DB_COLUMN(cnt, std::int64_t));
+
+RUVIA_DB_PROJECTION(HistoryChunkRangeRow, RUVIA_DB_COLUMN(oid, std::int64_t), RUVIA_DB_COLUMN(range_start, ruvia::utc_microseconds), RUVIA_DB_COLUMN(range_end, ruvia::utc_microseconds));
+
+RUVIA_DB_PROJECTION(HistoryPointFrameRow, RUVIA_DB_COLUMN(id, ruvia::uuid), RUVIA_DB_COLUMN(report_time, ruvia::utc_microseconds), RUVIA_DB_COLUMN(received_at, ruvia::utc_microseconds), RUVIA_DB_COLUMN(layout_id, std::string), RUVIA_DB_COLUMN(readings, std::string), RUVIA_DB_COLUMN(quality, std::string, ruvia::db_column_options{ .nullable_ = true }));
+
+RUVIA_DB_PROJECTION(HistoryFrameRow, RUVIA_DB_COLUMN(id, ruvia::uuid), RUVIA_DB_COLUMN(report_time, ruvia::utc_microseconds), RUVIA_DB_COLUMN(received_at, ruvia::utc_microseconds), RUVIA_DB_COLUMN(layout_id, std::string), RUVIA_DB_COLUMN(readings, std::string), RUVIA_DB_COLUMN(quality, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(raw_packets, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(packet_id, ruvia::uuid, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(raw_payloads, std::string, ruvia::db_column_options{ .nullable_ = true }));
+
+RUVIA_DB_PROJECTION(SharedHistoryPacketRow, RUVIA_DB_COLUMN(id, ruvia::uuid), RUVIA_DB_COLUMN(payload, ruvia::model_bytes));
 
 } // namespace service::device::entities

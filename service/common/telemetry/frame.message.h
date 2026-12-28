@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <ruvia/decimal_text.h>
+#include <ruvia/json_codec.h>
 #include <ruvia/model_json.h>
 
 namespace service::message::telemetry {
@@ -93,12 +94,18 @@ class Frame final {
 
     // 读回 values / quality 两列；点位数必须与布局一致。
     void restore(std::string_view values, std::string_view quality) {
-        const auto readings = ruvia::json_value_view::parse(values).value();
-        const bool array = readings.for_each_element([this](const ruvia::json_value_view& value) {
-            append(value.view());
-            return true;
+        std::string_view remaining = values;
+        const bool array = ruvia::consume_json_array_elements(remaining, 0, [this](std::string_view& element) {
+            ruvia::skip_json_whitespace(element);
+            const auto start = element;
+            if (!ruvia::skip_json_value(element, 1)) {
+                return false;
+            }
+            append(start.substr(0, start.size() - element.size()));
+            return size() <= layout->points.size();
         });
-        if (!array || size() != layout->points.size()) {
+        ruvia::skip_json_whitespace(remaining);
+        if (!array || !remaining.empty() || size() != layout->points.size()) {
             throw std::runtime_error("telemetry frame does not match its layout");
         }
         if (quality.empty()) {

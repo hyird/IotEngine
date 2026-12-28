@@ -2,7 +2,7 @@ import type { Device } from '../device.types';
 
 export const EMPTY_HISTORY_RECORDS: Device.HistoryRecord[] = [];
 
-const HISTORY_VALUE_TYPES: Record<Device.HistoryValueType, true> = {
+export const HISTORY_VALUE_TYPES: Record<Device.HistoryValueType, true> = {
     number: true,
     boolean: true,
     string: true,
@@ -10,10 +10,23 @@ const HISTORY_VALUE_TYPES: Record<Device.HistoryValueType, true> = {
     json: true,
     media: true,
 };
-const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+export const isPlainHistoryPointRecord = (value: unknown): value is Record<string, unknown> =>
     typeof value === 'object' && value !== null && !Array.isArray(value);
+export const getRawHistoryPointName = (
+    rawPoint: unknown,
+    fallbackName?: string
+): string | undefined => {
+    if (
+        isPlainHistoryPointRecord(rawPoint) &&
+        typeof rawPoint.name === 'string' &&
+        rawPoint.name.trim()
+    ) {
+        return rawPoint.name;
+    }
+    return fallbackName;
+};
 const normalizeHistoryPoint = (point: unknown, fallbackName?: string): Device.HistoryPointValue => {
-    if (!isPlainRecord(point)) return { name: fallbackName, value: point };
+    if (!isPlainHistoryPointRecord(point)) return { name: fallbackName, value: point };
     return {
         name: typeof point.name === 'string' && point.name.trim() ? point.name : fallbackName,
         value: Object.hasOwn(point, 'value') ? point.value : point,
@@ -137,29 +150,52 @@ export const buildHistoryPointColumns = (
         if (label) configuredByName.set(label, meta);
     });
     const columns = new Map<string, Device.HistoryPointColumn>();
+    const columnKeySets = new Map<string, Set<string>>();
     let fallbackOrder = device.elements?.length ?? 0;
     for (const record of records) {
-        for (const [pointKey, rawPoint] of Object.entries(record.values ?? {})) {
-            if (hidden.has(pointKey)) continue;
-            const point = normalizeHistoryPoint(rawPoint, pointKey);
-            const label = point.name?.trim();
-            const configured =
-                configuredByKey.get(pointKey) || (label ? configuredByName.get(label) : undefined);
+        const values = record.values;
+        if (!values) continue;
+        for (const pointKey in values) {
+            if (!Object.hasOwn(values, pointKey) || hidden.has(pointKey)) continue;
+            const byKey = configuredByKey.get(pointKey);
+            if (byKey) {
+                const knownKeys = columnKeySets.get(byKey.key);
+                if (knownKeys) {
+                    if (!knownKeys.has(pointKey)) {
+                        knownKeys.add(pointKey);
+                        columns.get(byKey.key)?.keys.push(pointKey);
+                    }
+                    continue;
+                }
+            }
+            const rawPoint = values[pointKey];
+            const rawName = getRawHistoryPointName(rawPoint, pointKey);
+            const label = rawName?.trim();
+            const configured = byKey || (label ? configuredByName.get(label) : undefined);
             const key = configured?.key ?? pointKey;
-            const existing = columns.get(key);
-            if (existing) {
-                if (!existing.keys.includes(pointKey)) existing.keys.push(pointKey);
+            const existingKeys = columnKeySets.get(key);
+            if (existingKeys) {
+                if (!existingKeys.has(pointKey)) {
+                    existingKeys.add(pointKey);
+                    columns.get(key)?.keys.push(pointKey);
+                }
                 continue;
             }
+            const rawUnit =
+                isPlainHistoryPointRecord(rawPoint) && typeof rawPoint.unit === 'string'
+                    ? rawPoint.unit
+                    : undefined;
+            const keys = Array.from(new Set([...(configured?.keys ?? []), pointKey]));
+            columnKeySets.set(key, new Set(keys));
             columns.set(key, {
                 ...(configured ?? {
                     key,
-                    keys: [pointKey],
+                    keys,
                     label: label || pointKey,
                     order: fallbackOrder++,
                 }),
-                keys: Array.from(new Set([...(configured?.keys ?? []), pointKey])),
-                unit: point.unit ?? configured?.unit,
+                keys,
+                unit: rawUnit ?? configured?.unit,
             });
         }
     }

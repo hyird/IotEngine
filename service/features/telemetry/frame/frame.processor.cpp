@@ -145,20 +145,34 @@ void LayoutCache::markStored(const FrameLayout& layout) {
 }
 
 ruvia::task<std::vector<LayoutPtr>> LayoutCache::load(ruvia::db_executor database, std::span<const std::string> ids) {
-    std::vector<LayoutPtr> pinned;
-    std::vector<std::string_view> missing;
-    std::unordered_set<std::string_view> seen;
+    std::vector<std::string_view> views;
+    views.reserve(ids.size());
     for (const auto& id : ids) {
+        views.emplace_back(id);
+    }
+    co_return co_await load(database, std::span<const std::string_view>(views));
+}
+
+ruvia::task<std::vector<LayoutPtr>> LayoutCache::load(ruvia::db_executor database, std::span<const std::string_view> ids) {
+    std::vector<LayoutPtr> pinned;
+    std::vector<std::string> missingOwned;
+    std::unordered_set<std::string_view> seen;
+    for (const auto id : ids) {
         if (!seen.insert(id).second) {
             continue;
         }
         if (auto layout = find(id)) {
             pinned.push_back(std::move(layout));
         } else {
-            missing.push_back(id);
+            missingOwned.emplace_back(id);
         }
     }
-    if (!missing.empty()) {
+    if (!missingOwned.empty()) {
+        std::vector<std::string_view> missing;
+        missing.reserve(missingOwned.size());
+        for (const auto& id : missingOwned) {
+            missing.emplace_back(id);
+        }
         for (auto& layout : co_await device::DeviceHistoryService::layouts(database, missing)) {
             pinned.push_back(remember(std::move(layout), true));
         }

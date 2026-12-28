@@ -14,6 +14,7 @@
 #include "service/common/telemetry/latest.message.h"
 #include "service/common/telemetry/parsed.message.h"
 #include "service/features/telemetry/frame/frame.processor.h"
+#include "service/modules/device/history/history.service.h"
 
 #include "tests/fixtures/telemetry/frame.fixture.h"
 
@@ -228,6 +229,43 @@ void testObservedTime() {
     require(effectiveObservedAt(0, 1'000) == 1'000, "a missing device time was not replaced by the receive time");
 }
 
+void testHistoryTimeBoundsAndPacketHex() {
+    using service::device::DeviceHistoryService;
+
+    const auto whole = DeviceHistoryService::tryParseUtcBound("2026-02-01T00:13:00Z");
+    const auto micros = DeviceHistoryService::tryParseUtcBound("2026-02-01T00:13:00.123001Z");
+    const auto offset = DeviceHistoryService::tryParseUtcBound("2026-02-01T08:13:00.123001+08:00");
+    require(whole.has_value() && micros.has_value() && offset.has_value(), "standard RFC 3339 timestamps were not parsed");
+    require(*micros == *offset, "timezone offset timestamp did not normalize to identical UTC microseconds");
+    require((*micros - *whole).count() == 123'001, "subsecond precision was lost");
+
+    for (const std::string_view fallback : {
+             std::string_view{ "0000-01-01T00:00:00Z" },
+             std::string_view{ "2026-02-01T00:13:00.1234567Z" },
+             std::string_view{ "2026-02-01T00:13:00.Z" },
+             std::string_view{ "2026-02-01 00:13:00" },
+             std::string_view{ "2026-02-01" },
+             std::string_view{ "bad" },
+         }) {
+        require(!DeviceHistoryService::tryParseUtcBound(fallback).has_value(), "edge or invalid timestamp bypassed PostgreSQL fallback: " + std::string(fallback));
+    }
+
+    require(!DeviceHistoryService::encodeRawPacketsHexJson("{}").has_value(), "empty bytea[] did not fall back to shared/legacy packets");
+    require(DeviceHistoryService::encodeRawPacketsHexJson(R"({"\\x01030aFf"})") == std::optional<std::string>{ R"(["01030AFF"])" }, "single bytea packet hex mismatch");
+    require(DeviceHistoryService::encodeRawPacketsHexJson(R"({"\\x"})") == std::optional<std::string>{ R"([""])" }, "empty bytea element mismatch");
+    require(DeviceHistoryService::encodeRawPacketsHexJson(R"({"\\xfe","\\x000a"})") == std::optional<std::string>{ R"(["FE","000A"])" }, "multi-part bytea packet hex mismatch");
+    require(DeviceHistoryService::encodeRawPacketsHexJson(R"([2:3]={"\\x01","\\xab"})") == std::optional<std::string>{ R"(["01","AB"])" }, "custom array bounds bytea hex mismatch");
+    require(DeviceHistoryService::encodeRawPacketsHexJson(R"({{"\\x01"},{"\\x02"}})") == std::optional<std::string>{ R"(["01","02"])" }, "nested bytea array flatten mismatch");
+    require(DeviceHistoryService::encodeRawPacketsHexJson(R"({"\\x0a",NULL})") == std::optional<std::string>{ R"(["0A",null])" }, "NULL bytea element mismatch");
+    require(DeviceHistoryService::encodeRawPacketsHexJson(R"({"\\001\\377\\\\A"})") == std::optional<std::string>{ R"(["01FF5C41"])" }, "escape-format bytea hex mismatch");
+    for (const std::string_view malformed : { std::string_view{ "" }, std::string_view{ "[2:3]" }, std::string_view{ R"({"\\x0"})" } }) {
+        require(fails([&] {
+                    (void)DeviceHistoryService::encodeRawPacketsHexJson(malformed);
+                }),
+                "malformed bytea[] literal was accepted");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -240,6 +278,7 @@ int main() {
         testRejectedReports();
         testRestore();
         testObservedTime();
+        testHistoryTimeBoundsAndPacketHex();
         std::cout << "telemetry frame tests passed\n";
         return 0;
     } catch (const std::exception& error) {

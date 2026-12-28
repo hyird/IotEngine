@@ -549,6 +549,10 @@ std::unique_ptr<common::LiveSubscription> subscribe(ruvia::context& context) {
     return context.worker_state<LiveView>().subscribe();
 }
 
+ruvia::task<common::LayoutSnapshotList> loadLayouts(ruvia::context& context, std::span<const std::string_view> ids) {
+    return context.worker_state<LayoutCache>().load(ruvia::db(context), ids);
+}
+
 } // namespace
 
 ruvia::task<LiveBatch> readLive(ruvia::web_worker_context& context, std::span<const std::string_view> ids) {
@@ -556,7 +560,7 @@ ruvia::task<LiveBatch> readLive(ruvia::web_worker_context& context, std::span<co
 }
 
 common::TelemetryPort projectionPort() {
-    return common::TelemetryPort{ .readLive = &readRequest, .subscribe = &subscribe };
+    return common::TelemetryPort{ .readLive = &readRequest, .subscribe = &subscribe, .loadLayouts = &loadLayouts };
 }
 
 std::optional<std::chrono::milliseconds> deadlineWait(std::int64_t now, std::optional<std::int64_t> deadline) {
