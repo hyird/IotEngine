@@ -9,6 +9,7 @@
 #include <string>
 #include <utility>
 
+#include <ruvia/db_entity_codec.h>
 #include <ruvia/db_installer.h>
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_repository.h>
@@ -68,6 +69,15 @@ Expr timestamp(std::string_view value) {
 
 ruvia::db_predicate inRange(const HistoryRange& range) {
     return (Frame::column<"device_id">("f").to_expr() == sql::uuid(range.deviceId)) && Frame::column<"report_time">("f").to_expr().between(timestamp(range.start), timestamp(range.end));
+}
+
+// 分块多时，JIT 编译可能比查询本身更慢。与首条查询一起发送，提交或回滚后自动恢复池连接设置。
+ruvia::task<ruvia::db_rows> startHistoryRead(ruvia::db_transaction& tx, const ruvia::db_query& query) {
+    auto pipeline = tx.pipeline();
+    pipeline.execute(entities::kDisableHistoryJit);
+    pipeline.query(query);
+    auto results = co_await pipeline.flush();
+    co_return std::move(results.back()).take_rows();
 }
 
 ruvia::db_query pageCount(const HistoryRange& range, const std::optional<HistoryCursor>& cursor) {
@@ -244,7 +254,16 @@ ruvia::task<service::common::Result<HistoryPageDto>> readRange(ruvia::db_executo
     matching.select(Frame::column<"id">("f").to_expr()).from(Frame::table_name(), "f").where(inRange(range)).limit(kHistoryRangeRecordLimit + 1);
     ruvia::db_query counted;
     counted.select(Expr::count()).from(std::move(matching), "matching");
-    const auto counts = co_await database.query(counted);
+    // 每段独立借用连接，解析点值和加载布局时不占用历史查询的事务槽位。
+    const auto read = [&database](const ruvia::db_query& query) {
+        return database.in_transaction(
+            [&query](ruvia::db_transaction& tx) {
+                return startHistoryRead(tx, query);
+            },
+            ruvia::db_transaction_options{ .access_mode_ = ruvia::db_transaction_access_mode::read_only }
+        );
+    };
+    const auto counts = co_await read(counted);
     const auto total = counts.front()[0].as<std::int64_t>().value();
     const auto tooMany = [] {
         return service::common::err(18002, "所选时间范围内历史记录超过 " + std::to_string(kHistoryRangeRecordLimit) + " 条，请缩小时间范围", 400);
@@ -262,7 +281,7 @@ ruvia::task<service::common::Result<HistoryPageDto>> readRange(ruvia::db_executo
         // 预计最后一段多取一条，避免整段结束时再发空查询，也检测计数后的补传。
         const auto limit = total - static_cast<std::int64_t>(list.size()) <= kRangeChunk ? kRangeChunk + 1 : kRangeChunk;
         selectRecords(query, range, ruvia::order_direction::asc, limit, cursor, &reader);
-        auto rows = co_await query.get_many<entities::HistoryFrameRow>();
+        auto rows = ruvia::decode_db_rows<entities::HistoryFrameRow>(co_await read(query.query()));
         if (list.size() + rows.size() > static_cast<std::size_t>(kHistoryRangeRecordLimit)) {
             co_return tooMany();
         }
@@ -289,7 +308,7 @@ ruvia::task<service::common::Result<HistoryPage>> DeviceHistoryService::page(ruv
     // 从较近的一端定位页边界。计数、定位和取页必须在同一快照，否则并发写入会移动反向偏移。
     auto rows = co_await database.in_transaction(
         [&](ruvia::db_transaction& tx) -> ruvia::task<FrameRows> {
-            const auto count = co_await tx.query(pageCount(range, cursor));
+            const auto count = co_await startHistoryRead(tx, pageCount(range, cursor));
             if (count.empty()) {
                 co_return FrameRows{};
             }
