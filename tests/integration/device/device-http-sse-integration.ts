@@ -565,6 +565,62 @@ try {
     await db`DELETE FROM telemetry_frame WHERE device_id=${device} AND id=${microId} AND report_time=${right}`;
     await request('GET', microNext, undefined, 18002);
 
+    // Jump from either end into a group tied at the same microsecond.
+    // The partial last page crosses a chunk boundary.
+    const oldestTime = '2026-01-03T00:00:00Z';
+    const tiedTime = '2026-01-16T00:15:00.000500Z';
+    await insertHistory(
+        oldestTime,
+        {},
+        {
+            id: '00000000-0000-7000-8000-000000000013',
+            rawPayloads: ['02'],
+        }
+    );
+    const jumpLayout = await insertHistory(
+        tiedTime,
+        {},
+        {
+            id: '00000000-0000-7000-8000-000000000000',
+            rawPayloads: ['01'],
+        }
+    );
+    await db`INSERT INTO telemetry_frame(device_id,report_time,id,layout_id,received_at,readings,raw_packets)
+        SELECT ${device}::uuid, ${tiedTime}::timestamptz,
+               ('00000000-0000-7000-8000-' || lpad(n::text,12,'0'))::uuid,
+               ${jumpLayout}::uuid, ${tiedTime}::timestamptz, '[]',
+               CASE WHEN n%2=0 THEN ARRAY[decode('ab00','hex')] ELSE ARRAY[decode('fe','hex'),decode('000a','hex')] END
+        FROM generate_series(1,12) AS n`;
+    const jumpPath = `/v1/devices/${device}/history?startTime=${oldestTime}&endTime=${tiedTime}&pageSize=3`;
+    for (const [page, expected] of [
+        [2, [9, 8, 7]],
+        [3, [6, 5, 4]],
+        [4, [3, 2, 1]],
+        [5, [0, 13]],
+        [6, []],
+    ] as const) {
+        const jumped = await request('GET', `${jumpPath}&page=${page}`);
+        assert.deepEqual([jumped.total, jumped.totalPages], [14, 5]);
+        assert.deepEqual(
+            jumped.list.map((row: HistoryRow) => [
+                Number(row.id.slice(-12)),
+                row.reportTime,
+                row.rawPayloadHex,
+            ]),
+            expected.map((n) =>
+                n === 13
+                    ? [n, oldestTime, ['02']]
+                    : [n, tiedTime, n === 0 ? ['01'] : n % 2 ? ['FE', '000A'] : ['AB00']]
+            )
+        );
+    }
+    const jumpAnchor = (await request('GET', `${jumpPath}&page=4`)).list.at(-1);
+    assert.deepEqual(
+        (await request('GET', `${jumpPath}&page=99&${after(jumpAnchor)}`)).list,
+        (await request('GET', `${jumpPath}&page=5`)).list,
+        'cursor continuation takes precedence over an out-of-range page number'
+    );
+
     assert.deepEqual((await request('GET', tiedPath)).list, [
         lastPage.list[0],
         tiedPage.list[1],

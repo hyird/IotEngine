@@ -109,11 +109,15 @@ ruvia::task<service::common::Result<ruvia::json_value>> ExternalHistoryService::
     }
     using service::device::DeviceHistoryService;
     const service::device::HistoryRange range{ deviceId, start, end };
-    const auto total = co_await DeviceHistoryService::count(database, range);
+    const auto data = co_await DeviceHistoryService::page(database, range, *pagination);
+    if (!data) {
+        co_return service::common::err(data.error());
+    }
+    const auto total = data->total;
     HistoryPage page;
     auto& list = page.ensure<"list">();
-    const service::device::HistoryWindow window{ .limit = pagination->pageSize, .offset = pagination->offset, .after = {} };
-    for (const auto& record : co_await DeviceHistoryService::records(database, range, window)) {
+    list.reserve(data->records.size());
+    for (const auto& record : data->records) {
         auto& item = list.emplace_back();
         item.set<"device">(wire::deviceReference(deviceId, device->get<"code">(), device->get<"name">()));
         append(item.ensure<"points">(), *record.frame);

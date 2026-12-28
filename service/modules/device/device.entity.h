@@ -29,6 +29,6 @@ RUVIA_DB_PROJECTION(ExternalIoNode, RUVIA_DB_COLUMN(node, std::string), RUVIA_DB
 
 RUVIA_DB_PROJECTION(DeviceRuntimeIdentity, RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(link_id, std::string), RUVIA_DB_COLUMN(mode, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(protocol, std::string), RUVIA_DB_COLUMN(target, std::string), RUVIA_DB_COLUMN(slave, std::int64_t), RUVIA_DB_COLUMN(registration_mode, std::string), RUVIA_DB_COLUMN(registration_key, std::string), RUVIA_DB_COLUMN(heartbeat_mode, std::string));
 
-RUVIA_DB_PROJECTION(HistoryFrameRow, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(at, std::int64_t), RUVIA_DB_COLUMN(received, std::int64_t), RUVIA_DB_COLUMN(report_time, std::string), RUVIA_DB_COLUMN(layout_id, std::string), RUVIA_DB_COLUMN(readings, std::string), RUVIA_DB_COLUMN(quality, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(raw_payloads, std::string));
+RUVIA_DB_PROJECTION(HistoryFrameRow, RUVIA_DB_COLUMN(id, ruvia::uuid), RUVIA_DB_COLUMN(report_time, ruvia::utc_microseconds), RUVIA_DB_COLUMN(received_at, ruvia::utc_microseconds), RUVIA_DB_COLUMN(layout_id, std::string), RUVIA_DB_COLUMN(readings, std::string), RUVIA_DB_COLUMN(quality, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(raw_payloads, std::string));
 
 } // namespace service::device::entities

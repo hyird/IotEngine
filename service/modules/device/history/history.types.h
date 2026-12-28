@@ -2,9 +2,9 @@
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <ruvia/model_json.h>
 
@@ -23,24 +23,20 @@ struct HistoryRange final {
 };
 
 struct HistoryCursor final {
-    std::string_view reportTime;
-    std::string_view id;
-};
-
-struct HistoryWindow final {
-    bool ascending{};
-    std::int64_t limit{};
-    std::int64_t offset{};
-    // 从该记录之后继续，不含它本身。
-    std::optional<HistoryCursor> after;
+    ruvia::utc_microseconds reportTime;
+    ruvia::uuid id;
 };
 
 struct HistoryRecord final {
     std::shared_ptr<const message::telemetry::Frame> frame;
-    // UTC 时间；非整秒带六位小数，可直接作为续页游标。
-    std::string reportTime;
+    ruvia::utc_microseconds reportTime;
     // 原始报文的 JSON 数组。
     std::string rawPayloads;
+};
+
+struct HistoryPage final {
+    std::int64_t total{};
+    std::vector<HistoryRecord> records;
 };
 
 } // namespace service::device

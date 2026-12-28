@@ -760,13 +760,17 @@ try {
     const historyStart = new Date(Date.parse(historyEnd) - 1000)
         .toISOString()
         .replace('.000Z', 'Z');
+    // Timestamps round to the nearest millisecond before the public API emits whole seconds.
+    const halfMillisecond = new Date(Date.parse(historyStart) - 1000)
+        .toISOString()
+        .replace('.000Z', '.999500Z');
     const [lowerId, higherId] = [crypto.randomUUID(), crypto.randomUUID()].sort();
     const camera = { id: 'camera', name: 'Camera', unit: '', type: 'JPEG' };
     const pump = { id: pointId, name: 'Pump', unit: '' };
     // Each pair ties on time. The same acquisition IDs may recur at a different time.
     for (const [time, id, points, readings, quality] of [
-        [historyStart, lowerId, [pump], [false], null],
-        [historyStart, higherId, [], [], null],
+        [halfMillisecond, lowerId, [pump], [false], null],
+        [halfMillisecond, higherId, [], [], null],
         [historyEnd, lowerId, [camera], ['photo.jpg'], null],
         [
             historyEnd,
@@ -790,7 +794,7 @@ try {
                 ${quality && JSON.stringify(quality)}::text::jsonb)`;
     }
     const historyHeaders = { 'X-Access-Key': keyTwo.accessKey };
-    const historyRange = `startTime=${historyStart}&endTime=${historyEnd}`;
+    const historyRange = `startTime=${halfMillisecond}&endTime=${historyEnd}`;
     await statusRequest(
         'GET',
         `/open-api/device/history?deviceId=${deviceOne}&${historyRange}`,
@@ -834,6 +838,17 @@ try {
         totalPages: 2,
         list: [],
     });
+    const singleRowUrl = `/open-api/device/history?deviceId=${deviceTwo}&${historyRange}&pageSize=1`;
+    for (const page of [2, 3]) {
+        const middle = await publicSnapshot(`${singleRowUrl}&page=${page}`, historyHeaders);
+        assert.deepEqual(middle, {
+            total: 4,
+            page,
+            pageSize: 1,
+            totalPages: 4,
+            list: [{ device: publicDevice, points: [] }],
+        });
+    }
     console.log(
         'PASS public history pages whole frames, preserving empty frames and filtering media'
     );

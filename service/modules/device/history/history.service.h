@@ -23,10 +23,8 @@ class DeviceHistoryService final {
   public:
     static ruvia::task<service::common::Result<HistoryPageDto>> list(service::middleware::RequestContext& c, std::string_view id, const DeviceHistoryQuery& body);
 
-    // limit 非空时最多数到该值。
-    static ruvia::task<std::int64_t> count(ruvia::db_executor database, HistoryRange range, std::optional<std::int64_t> limit = std::nullopt);
-    // 不带管理端身份的读取只取点值，不读取报文。
-    static ruvia::task<std::vector<HistoryRecord>> records(ruvia::db_executor database, HistoryRange range, HistoryWindow window, const DeviceActor* reader = nullptr);
+    // 总数与页内容取自同一快照。不带管理端身份只取点值，不读取报文。
+    static ruvia::task<service::common::Result<HistoryPage>> page(ruvia::db_executor database, HistoryRange range, service::common::Page pagination, const DeviceActor* reader = nullptr, std::optional<HistoryCursor> cursor = std::nullopt);
     static ruvia::task<std::vector<message::telemetry::FrameLayout>> layouts(ruvia::db_executor database, std::span<const std::string_view> ids);
 };
 
