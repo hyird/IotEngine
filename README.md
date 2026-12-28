@@ -88,5 +88,6 @@ cmake -E copy_directory build/web build/Release/web
 - 设备点位数据同步规则：[docs/data_sync.md](docs/data_sync.md)
 - WireGuard VPN Hub 内核隔离与调度：[docs/vpn.md](docs/vpn.md)
 - EdgeNode 外部 IO、Modbus TCP 网关、原始采集与流量边界：[docs/edge_external_io.md](docs/edge_external_io.md)、[docs/edge_modbus_gateway.md](docs/edge_modbus_gateway.md)、[docs/edge_raw_acquisition.md](docs/edge_raw_acquisition.md)、[docs/edge_command_deadline.md](docs/edge_command_deadline.md)、[docs/edge_traffic.md](docs/edge_traffic.md)
+- [D700Tm 的 LuatOS EdgeNode](clients/luatos/d700tm/README.md) 包含 Y100E 旧板核对、三路 RS485 配置与 LuaTools 打包说明。
 - Windows 客户端与 Modbus Server 网关：[clients/windows/README.md](clients/windows/README.md)、[clients/windows/modbus_server/README.md](clients/windows/modbus_server/README.md)
 - 前端视觉系统与仓库工程规范：[DESIGN.md](DESIGN.md)、[AGENTS.md](AGENTS.md)
